@@ -40,15 +40,15 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: |
-            ghcr.io/nulcraft/boxwatchr:${{ steps.version.outputs.version }}
-            ghcr.io/nulcraft/boxwatchr:latest
-            nulcraft/boxwatchr:${{ steps.version.outputs.version }}
-            nulcraft/boxwatchr:latest
+            ghcr.io/riddix/boxwatchr:${{ steps.version.outputs.version }}
+            ghcr.io/riddix/boxwatchr:latest
+            riddix/boxwatchr:${{ steps.version.outputs.version }}
+            riddix/boxwatchr:latest
 
       - name: Update Docker Hub description
         uses: peter-evans/dockerhub-description@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: nulcraft/boxwatchr
+          repository: riddix/boxwatchr
           readme-filepath: ./DOCKER_HUB.md
