@@ -16,19 +16,19 @@
                 </tr>
                 <tr>
                     <td class="detail-label">Sender</td>
-                    <td>{{ email.sender or "—" }}</td>
+                    <td>{{ email.sender or "-" }}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Recipients</td>
-                    <td>{{ email.recipients or "—" }}</td>
+                    <td>{{ email.recipients or "-" }}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Subject</td>
-                    <td>{{ email.subject or "—" }}</td>
+                    <td>{{ email.subject or "-" }}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Date Received</td>
-                    <td>{{ email.date_received or "—" }}</td>
+                    <td>{{ email.date_received or "-" }}</td>
                 </tr>
                 {% if email.account_name %}
                 <tr>
@@ -46,7 +46,7 @@
                 </tr>
                 <tr>
                     <td class="detail-label">Message Size</td>
-                    <td>{% if email.message_size %}{{ "{:,}".format(email.message_size) }} bytes{% else %}—{% endif %}</td>
+                    <td>{% if email.message_size %}{{ "{:,}".format(email.message_size) }} bytes{% else %}-{% endif %}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Spam Score</td>
@@ -54,7 +54,7 @@
                         {% if email.spam_score is not none %}
                         <span class="{{ email.score_class }}">{{ "%.2f"|format(email.spam_score) }}</span>
                         {% else %}
-                        —
+                        -
                         {% endif %}
                     </td>
                 </tr>
@@ -70,11 +70,11 @@
                 </tr>
                 <tr>
                     <td class="detail-label">Processed At</td>
-                    <td>{{ email.processed_at | localtime or "—" }}</td>
+                    <td>{{ email.processed_at | localtime or "-" }}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Notes</td>
-                    <td>{{ email.processed_notes or "—" }}</td>
+                    <td>{{ email.processed_notes or "-" }}</td>
                 </tr>
                 {% if email.rule %}
                 <tr>
@@ -139,9 +139,9 @@
             <tbody>
                 {% for a in email.attachments %}
                 <tr>
-                    <td>{{ a.name or "—" }}</td>
-                    <td>{{ a.extension or "—" }}</td>
-                    <td>{{ a.content_type or "—" }}</td>
+                    <td>{{ a.name or "-" }}</td>
+                    <td>{{ a.extension or "-" }}</td>
+                    <td>{{ a.content_type or "-" }}</td>
                 </tr>
                 {% endfor %}
             </tbody>

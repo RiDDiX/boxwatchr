@@ -1,6 +1,54 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / {% if rule.id %}Edit Rule{% else %}New Rule{% endif %}{% endblock %}
 
+{% macro condition_field_options(selected) %}
+<optgroup label="Sender">
+    <option value="sender" {% if selected == "sender" %}selected{% endif %}>Full address</option>
+    <option value="sender_local" {% if selected == "sender_local" %}selected{% endif %}>Username</option>
+    <option value="sender_domain" {% if selected == "sender_domain" %}selected{% endif %}>Full domain</option>
+    <option value="sender_domain_name" {% if selected == "sender_domain_name" %}selected{% endif %}>Subdomain + domain</option>
+    <option value="sender_domain_root" {% if selected == "sender_domain_root" %}selected{% endif %}>Domain (no subdomain)</option>
+    <option value="sender_domain_tld" {% if selected == "sender_domain_tld" %}selected{% endif %}>TLD</option>
+</optgroup>
+<optgroup label="Recipient">
+    <option value="recipient" {% if selected == "recipient" %}selected{% endif %}>Full address</option>
+    <option value="recipient_local" {% if selected == "recipient_local" %}selected{% endif %}>Username</option>
+    <option value="recipient_domain" {% if selected == "recipient_domain" %}selected{% endif %}>Full domain</option>
+    <option value="recipient_domain_name" {% if selected == "recipient_domain_name" %}selected{% endif %}>Subdomain + domain</option>
+    <option value="recipient_domain_root" {% if selected == "recipient_domain_root" %}selected{% endif %}>Domain (no subdomain)</option>
+    <option value="recipient_domain_tld" {% if selected == "recipient_domain_tld" %}selected{% endif %}>TLD</option>
+</optgroup>
+<optgroup label="Message">
+    <option value="subject" {% if selected == "subject" %}selected{% endif %}>Subject</option>
+    <option value="raw_headers" {% if selected == "raw_headers" %}selected{% endif %}>Raw headers</option>
+</optgroup>
+<optgroup label="Attachment">
+    <option value="attachment_name" {% if selected == "attachment_name" %}selected{% endif %}>Attachment file name</option>
+    <option value="attachment_extension" {% if selected == "attachment_extension" %}selected{% endif %}>Attachment extension</option>
+    <option value="attachment_content_type" {% if selected == "attachment_content_type" %}selected{% endif %}>Attachment content type</option>
+</optgroup>
+<optgroup label="rspamd verdict">
+    <option value="rspamd_score" {% if selected == "rspamd_score" %}selected{% endif %}>rspamd score</option>
+    <option value="rspamd_action" {% if selected == "rspamd_action" %}selected{% endif %}>rspamd action</option>
+    <option value="rspamd_symbol" {% if selected == "rspamd_symbol" %}selected{% endif %}>rspamd symbol</option>
+</optgroup>
+<optgroup label="Header">
+    <option value="header_from" {% if selected == "header_from" %}selected{% endif %}>From</option>
+    <option value="header_reply_to" {% if selected == "header_reply_to" %}selected{% endif %}>Reply-To</option>
+    <option value="header_list_id" {% if selected == "header_list_id" %}selected{% endif %}>List-Id</option>
+    <option value="header_list_unsubscribe" {% if selected == "header_list_unsubscribe" %}selected{% endif %}>List-Unsubscribe</option>
+    <option value="header_return_path" {% if selected == "header_return_path" %}selected{% endif %}>Return-Path</option>
+    <option value="header_authentication_results" {% if selected == "header_authentication_results" %}selected{% endif %}>Authentication-Results</option>
+    <option value="header_received" {% if selected == "header_received" %}selected{% endif %}>Received</option>
+</optgroup>
+<optgroup label="Allow / block list">
+    <option value="sender_in_allowlist" {% if selected == "sender_in_allowlist" %}selected{% endif %}>Sender on allowlist</option>
+    <option value="sender_in_blocklist" {% if selected == "sender_in_blocklist" %}selected{% endif %}>Sender on blocklist</option>
+    <option value="sender_domain_in_allowlist" {% if selected == "sender_domain_in_allowlist" %}selected{% endif %}>Sender domain on allowlist</option>
+    <option value="sender_domain_in_blocklist" {% if selected == "sender_domain_in_blocklist" %}selected{% endif %}>Sender domain on blocklist</option>
+</optgroup>
+{% endmacro %}
+
 {% block content %}
 <h1 class="h4 fw-semibold mb-4 page-title">{% if rule.id %}<i class="bi bi-pencil-fill page-title-icon"></i>Edit Rule{% else %}<i class="bi bi-plus-lg page-title-icon"></i>New Rule{% endif %}</h1>
 
@@ -46,42 +94,17 @@
                     <li><strong>Domain (no subdomain):</strong> the domain only, no subdomain or TLD (<code>example</code>)</li>
                     <li><strong>TLD:</strong> top-level domain only (<code>com</code>)</li>
                 </ul>
-                <p class="text-secondary small mb-0"><strong>Username</strong>, <strong>Subdomain + domain</strong>, and <strong>Domain (no subdomain)</strong> ignore punctuation when matching — hyphens, dots, and other non-alphanumeric characters are stripped from both the address and your value before comparing. <strong>Full address</strong>, <strong>Full domain</strong>, and <strong>TLD</strong> match the exact text, so your value must include any hyphens or dots as they appear.</p>
+                <p class="text-secondary small mb-0"><strong>Username</strong>, <strong>Subdomain + domain</strong>, and <strong>Domain (no subdomain)</strong> ignore punctuation when matching - hyphens, dots, and other non-alphanumeric characters are stripped from both the address and your value before comparing. <strong>Full address</strong>, <strong>Full domain</strong>, and <strong>TLD</strong> match the exact text, so your value must include any hyphens or dots as they appear.</p>
             </div>
 
             <div id="conditions-container">
+                {% set bool_fields = ["sender_in_allowlist", "sender_in_blocklist", "sender_domain_in_allowlist", "sender_domain_in_blocklist"] %}
                 {% for c in rule.conditions %}
                 {% set is_numeric = c.field == "rspamd_score" %}
+                {% set is_bool = c.field in bool_fields %}
                 <div class="condition-row d-flex gap-2 align-items-start mb-2 flex-wrap flex-sm-nowrap">
                     <select name="condition_field" class="form-select cond-field">
-                        <optgroup label="Sender">
-                            <option value="sender" {% if c.field == "sender" %}selected{% endif %}>Full address</option>
-                            <option value="sender_local" {% if c.field == "sender_local" %}selected{% endif %}>Username</option>
-                            <option value="sender_domain" {% if c.field == "sender_domain" %}selected{% endif %}>Full domain</option>
-                            <option value="sender_domain_name" {% if c.field == "sender_domain_name" %}selected{% endif %}>Subdomain + domain</option>
-                            <option value="sender_domain_root" {% if c.field == "sender_domain_root" %}selected{% endif %}>Domain (no subdomain)</option>
-                            <option value="sender_domain_tld" {% if c.field == "sender_domain_tld" %}selected{% endif %}>TLD</option>
-                        </optgroup>
-                        <optgroup label="Recipient">
-                            <option value="recipient" {% if c.field == "recipient" %}selected{% endif %}>Full address</option>
-                            <option value="recipient_local" {% if c.field == "recipient_local" %}selected{% endif %}>Username</option>
-                            <option value="recipient_domain" {% if c.field == "recipient_domain" %}selected{% endif %}>Full domain</option>
-                            <option value="recipient_domain_name" {% if c.field == "recipient_domain_name" %}selected{% endif %}>Subdomain + domain</option>
-                            <option value="recipient_domain_root" {% if c.field == "recipient_domain_root" %}selected{% endif %}>Domain (no subdomain)</option>
-                            <option value="recipient_domain_tld" {% if c.field == "recipient_domain_tld" %}selected{% endif %}>TLD</option>
-                        </optgroup>
-                        <optgroup label="Message">
-                            <option value="subject" {% if c.field == "subject" %}selected{% endif %}>Subject</option>
-                            <option value="raw_headers" {% if c.field == "raw_headers" %}selected{% endif %}>Raw headers</option>
-                        </optgroup>
-                        <optgroup label="Attachment">
-                            <option value="attachment_name" {% if c.field == "attachment_name" %}selected{% endif %}>Attachment — file name</option>
-                            <option value="attachment_extension" {% if c.field == "attachment_extension" %}selected{% endif %}>Attachment — extension</option>
-                            <option value="attachment_content_type" {% if c.field == "attachment_content_type" %}selected{% endif %}>Attachment — content type</option>
-                        </optgroup>
-                        <optgroup label="Spam Score">
-                            <option value="rspamd_score" {% if c.field == "rspamd_score" %}selected{% endif %}>rspamd score</option>
-                        </optgroup>
+                        {{ condition_field_options(c.field) }}
                     </select>
                     <select name="condition_operator" class="form-select cond-operator">
                         {% if is_numeric %}
@@ -89,6 +112,8 @@
                         <option value="less_than" {% if c.operator == "less_than" %}selected{% endif %}>less than</option>
                         <option value="greater_than_or_equal" {% if c.operator == "greater_than_or_equal" %}selected{% endif %}>greater than or equal</option>
                         <option value="less_than_or_equal" {% if c.operator == "less_than_or_equal" %}selected{% endif %}>less than or equal</option>
+                        {% elif is_bool %}
+                        <option value="equals" selected>equals</option>
                         {% else %}
                         <option value="equals" {% if c.operator == "equals" %}selected{% endif %}>equals</option>
                         <option value="not_equals" {% if c.operator == "not_equals" %}selected{% endif %}>does not equal</option>
@@ -97,10 +122,16 @@
                         <option value="is_empty" {% if c.operator == "is_empty" %}selected{% endif %}>is empty</option>
                         {% endif %}
                     </select>
-                    <input name="condition_value" type="text" class="form-control value-text flex-grow-1" placeholder="Value" value="{{ c.value if c.operator != 'is_empty' else '' }}" {% if c.operator == "is_empty" %}disabled{% endif %}>
-                    <select name="condition_value" class="form-select value-bool flex-grow-1 {% if c.operator != 'is_empty' or is_numeric %}d-none{% endif %}" {% if c.operator != "is_empty" or is_numeric %}disabled{% endif %}>
+                    {% set show_text = not is_bool and c.operator != 'is_empty' %}
+                    <input name="condition_value" type="text" class="form-control value-text flex-grow-1{% if not show_text %} d-none{% endif %}" placeholder="Value" value="{{ c.value if show_text else '' }}" {% if not show_text %}disabled{% endif %}>
+                    <select name="condition_value" class="form-select value-bool flex-grow-1 {% if show_text %}d-none{% endif %}" {% if show_text %}disabled{% endif %}>
+                        {% if is_bool %}
+                        <option value="true" {% if c.value == "true" %}selected{% endif %}>yes</option>
+                        <option value="false" {% if c.value == "false" %}selected{% endif %}>no</option>
+                        {% else %}
                         <option value="true" {% if c.value == "true" %}selected{% endif %}>is empty</option>
                         <option value="false" {% if c.value == "false" %}selected{% endif %}>is not empty</option>
+                        {% endif %}
                     </select>
                     <button type="button" class="btn btn-outline-danger flex-shrink-0" data-action="remove-condition">&times;</button>
                 </div>
@@ -132,7 +163,7 @@
                     </select>
                     {% if folders %}
                     <select name="action_destination" class="form-select action-dest flex-grow-1{% if a.type != 'move' %} d-none{% endif %}"{% if a.type != 'move' %} disabled{% endif %}>
-                        <option value="">— Select folder —</option>
+                        <option value="">- Select folder -</option>
                         {% if a.type == 'move' and a.destination and a.destination not in folders %}
                         <option value="{{ a.destination }}" selected>{{ a.destination }} (not found on server)</option>
                         {% endif %}
@@ -176,34 +207,7 @@
 <template id="condition-template">
     <div class="condition-row d-flex gap-2 align-items-start mb-2 flex-wrap flex-sm-nowrap">
         <select name="condition_field" class="form-select cond-field">
-            <optgroup label="Sender">
-                <option value="sender">Full address</option>
-                <option value="sender_local">Username</option>
-                <option value="sender_domain">Full domain</option>
-                <option value="sender_domain_name">Subdomain + domain</option>
-                <option value="sender_domain_root">Domain (no subdomain)</option>
-                <option value="sender_domain_tld">TLD</option>
-            </optgroup>
-            <optgroup label="Recipient">
-                <option value="recipient">Full address</option>
-                <option value="recipient_local">Username</option>
-                <option value="recipient_domain">Full domain</option>
-                <option value="recipient_domain_name">Subdomain + domain</option>
-                <option value="recipient_domain_root">Domain (no subdomain)</option>
-                <option value="recipient_domain_tld">TLD</option>
-            </optgroup>
-            <optgroup label="Message">
-                <option value="subject">Subject</option>
-                <option value="raw_headers">Raw headers</option>
-            </optgroup>
-            <optgroup label="Attachment">
-                <option value="attachment_name">Attachment — file name</option>
-                <option value="attachment_extension">Attachment — extension</option>
-                <option value="attachment_content_type">Attachment — content type</option>
-            </optgroup>
-            <optgroup label="Spam Score">
-                <option value="rspamd_score">rspamd score</option>
-            </optgroup>
+            {{ condition_field_options("") }}
         </select>
         <select name="condition_operator" class="form-select cond-operator">
             <option value="equals">equals</option>
@@ -234,7 +238,7 @@
         </select>
         {% if folders %}
         <select name="action_destination" class="form-select action-dest flex-grow-1 d-none" disabled>
-            <option value="">— Select folder —</option>
+            <option value="">- Select folder -</option>
             {% for folder in folders %}
             <option value="{{ folder }}">{{ folder }}</option>
             {% endfor %}

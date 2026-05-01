@@ -4,7 +4,7 @@ from boxwatchr import config
 from boxwatchr.database import get_presets, get_preset, get_account_presets, set_account_preset, get_all_accounts, upsert_preset, delete_preset as db_delete_preset
 from boxwatchr.presets import sync_preset_rules, BUILT_IN_PRESETS
 from boxwatchr.rules import load_rules
-from boxwatchr.web.app import app, _require_auth, _require_csrf, logger
+from boxwatchr.web.app import app, _require_auth, _require_csrf, _check_csrf, logger
 
 
 def _get_active_account_id():
@@ -109,6 +109,79 @@ def preset_toggle(preset_id):
     logger.info("User %s preset '%s' for account %s", label, row["name"], account_id)
     flash("Preset '%s' %s." % (row["name"], label), "success")
     return redirect(url_for("presets_list"))
+
+
+@app.route("/presets/<preset_id>/actions", methods=["GET", "POST"])
+@_require_auth
+def preset_actions_override(preset_id):
+    row = get_preset(preset_id)
+    if row is None:
+        abort(404)
+
+    account_id = _get_active_account_id()
+    if not account_id:
+        flash("Select an account first.", "danger")
+        return redirect(url_for("presets_list"))
+
+    account_presets = get_account_presets(account_id)
+    current_override = None
+    current_enabled = False
+    for ap in account_presets:
+        if ap["id"] == preset_id:
+            current_enabled = bool(ap["ap_enabled"])
+            current_override = ap["actions_override"]
+            break
+
+    default_actions = json.loads(row["default_actions"]) if isinstance(row["default_actions"], str) else row["default_actions"]
+
+    error = None
+    if request.method == "POST":
+        _check_csrf()
+        raw = request.form.get("actions_json", "").strip()
+        clear = request.form.get("clear", "") == "1"
+
+        if clear:
+            new_override = None
+        else:
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError("must be a JSON array")
+                new_override = json.dumps(parsed)
+            except Exception as e:
+                error = "Could not parse actions JSON: %s" % e
+                new_override = current_override
+
+        if not error:
+            set_account_preset(account_id, preset_id, current_enabled, new_override)
+            if current_enabled:
+                sync_preset_rules(account_id, preset_id, True, new_override)
+                load_rules(account_id)
+            logger.info("User updated actions_override for preset '%s' on account %s", row["name"], account_id)
+            flash("Saved actions for '%s'." % row["name"], "success")
+            return redirect(url_for("presets_list"))
+
+    if current_override:
+        try:
+            override_view = json.loads(current_override)
+        except Exception:
+            override_view = []
+    else:
+        override_view = default_actions
+
+    return render_template(
+        "preset_actions.html",
+        preset={
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+        },
+        default_actions_json=json.dumps(default_actions, indent=2),
+        actions_json=json.dumps(override_view, indent=2),
+        has_override=current_override is not None,
+        error=error,
+        show_logout=bool(config.WEB_PASSWORD),
+    )
 
 
 @app.route("/presets/<preset_id>/edit", methods=["GET", "POST"])

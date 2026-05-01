@@ -1,0 +1,39 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Preset actions / {{ preset.name }}{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center justify-content-between mb-4">
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions</h1>
+    <a href="/presets" class="btn btn-link btn-sm">back to presets</a>
+</div>
+
+<p class="text-secondary small mb-3">{{ preset.description }}</p>
+
+{% if error %}
+<div class="alert alert-danger small">{{ error }}</div>
+{% endif %}
+
+<div class="card mb-3">
+    <div class="card-body">
+        <h2 class="h6 fw-semibold">Default actions for this preset</h2>
+        <pre class="bg-body-tertiary p-2 small mb-0"><code>{{ default_actions_json }}</code></pre>
+    </div>
+</div>
+
+<form method="post">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+
+    <div class="mb-3">
+        <label class="form-label fw-semibold">Override for this account</label>
+        <textarea name="actions_json" class="form-control font-monospace" rows="10">{{ actions_json }}</textarea>
+        <div class="form-text">JSON array of action objects. Same shape as a rule's actions.</div>
+    </div>
+
+    <div class="d-flex gap-2">
+        <button type="submit" class="btn btn-primary btn-sm">Save override</button>
+        {% if has_override %}
+        <button type="submit" name="clear" value="1" class="btn btn-outline-secondary btn-sm">Reset to default</button>
+        {% endif %}
+    </div>
+</form>
+{% endblock %}

@@ -4,7 +4,12 @@ from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.spam")
 
-def get_rspamd_score(raw_message, email_id=None):
+def check_message(raw_message, email_id=None):
+    """POST the raw message to rspamd /checkv2 and return the parsed result.
+
+    Returns a dict with keys: score (float), action (str or None),
+    symbols (list of symbol names). On error returns None.
+    """
     url = "http://%s:%s/checkv2" % (config.RSPAMD_HOST, config.RSPAMD_PORT)
     logger.debug("Submitting message to rspamd at %s", url, extra={"email_id": email_id})
 
@@ -26,26 +31,26 @@ def get_rspamd_score(raw_message, email_id=None):
             return None
 
         result = response.json()
-        score = result.get("score", 0.0)
-        symbols = result.get("symbols", {})
+        score = float(result.get("score", 0.0))
+        action = result.get("action")
+        symbols_raw = result.get("symbols") or {}
+        symbol_names = sorted(symbols_raw.keys())
 
         logger.debug(
-            "rspamd score: %.2f, symbols fired: %s",
-            score,
-            len(symbols),
+            "rspamd score=%.2f action=%s symbols=%s",
+            score, action, len(symbol_names),
             extra={"email_id": email_id}
         )
 
-        if symbols:
-            for symbol, details in symbols.items():
-                logger.debug(
-                    "Symbol: %s (score: %.2f)",
-                    symbol,
-                    details.get("score", 0.0),
-                    extra={"email_id": email_id}
-                )
+        for sym, details in symbols_raw.items():
+            logger.debug(
+                "rspamd symbol %s score=%.2f",
+                sym,
+                float(details.get("score", 0.0)) if isinstance(details, dict) else 0.0,
+                extra={"email_id": email_id}
+            )
 
-        return score
+        return {"score": score, "action": action, "symbols": symbol_names}
 
     except requests.exceptions.Timeout:
         logger.error("rspamd request timed out", extra={"email_id": email_id})
@@ -56,8 +61,15 @@ def get_rspamd_score(raw_message, email_id=None):
         return None
 
     except Exception as e:
-        logger.error("Unexpected error during rspamd score check: %s", e, extra={"email_id": email_id})
+        logger.error("Unexpected error during rspamd check: %s", e, extra={"email_id": email_id})
         return None
+
+def get_rspamd_score(raw_message, email_id=None):
+    # Kept for callers that only want the score. Returns None on error.
+    result = check_message(raw_message, email_id=email_id)
+    if result is None:
+        return None
+    return result["score"]
 
 def learn_spam(raw_message, email_id=None):
     return _learn(raw_message, "spam", email_id)

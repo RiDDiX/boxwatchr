@@ -20,7 +20,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && wget -O- https://rspamd.com/apt-stable/gpg.key | gpg --dearmor | tee /etc/apt/keyrings/rspamd.gpg > /dev/null \
     && echo "deb [signed-by=/etc/apt/keyrings/rspamd.gpg] https://rspamd.com/apt-stable/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/rspamd.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends rspamd \
+    && apt-get install -y --no-install-recommends rspamd=4.0.1-1~8700333~trixie \
+    && apt-mark hold rspamd \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

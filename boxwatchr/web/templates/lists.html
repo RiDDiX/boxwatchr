@@ -1,0 +1,51 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Allow + Block lists{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center justify-content-between mb-4">
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists</h1>
+</div>
+
+<p class="text-secondary small">
+    Entries here turn into rule fields you can use: <code>sender_in_allowlist</code>,
+    <code>sender_in_blocklist</code>, <code>sender_domain_in_allowlist</code>,
+    <code>sender_domain_in_blocklist</code>. Lookups are case-insensitive.
+</p>
+
+{% for list in lists %}
+<div class="card mb-3">
+    <div class="card-body">
+        <div class="d-flex align-items-center justify-content-between mb-2">
+            <h2 class="h6 fw-semibold mb-0">{{ list.label }}</h2>
+            <span class="badge text-bg-secondary">{{ list.values|length }}</span>
+        </div>
+
+        <form method="post" action="/lists/add" class="d-flex gap-2 mb-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="kind" value="{{ list.kind }}">
+            <input type="text" name="value" class="form-control form-control-sm"
+                   placeholder="{% if 'domain' in list.kind %}example.com{% else %}user@example.com{% endif %}" required>
+            <button type="submit" class="btn btn-primary btn-sm">Add</button>
+        </form>
+
+        {% if list.values %}
+        <ul class="list-unstyled mb-0">
+            {% for value in list.values %}
+            <li class="d-flex align-items-center justify-content-between py-1">
+                <code class="small">{{ value }}</code>
+                <form method="post" action="/lists/remove" class="d-inline">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="kind" value="{{ list.kind }}">
+                    <input type="hidden" name="value" value="{{ value }}">
+                    <button type="submit" class="btn btn-link btn-sm text-danger p-0">remove</button>
+                </form>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="text-secondary small mb-0">empty</p>
+        {% endif %}
+    </div>
+</div>
+{% endfor %}
+{% endblock %}

@@ -55,6 +55,7 @@
                     </button>
                 </form>
                 <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
+                <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Actions</a>
                 {% if not preset.built_in %}
                 <form method="post" action="/presets/{{ preset.id }}/delete" onsubmit="return confirm('Delete this preset?');">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">

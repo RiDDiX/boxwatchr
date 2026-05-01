@@ -197,6 +197,117 @@ assert_eq(log_row["email_id"], None, "log email_id was detached on FK violation"
 assert_eq(database._flush_failures, 0, "flush did not increment failure counter")
 
 
+# ----- Test 4: schema is at v4 with the new columns and tables -----
+print("\n[4] schema v4")
+with database._db() as conn:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()}
+    has_lists = bool(conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='account_lists'"
+    ).fetchone())
+assert_eq(version, 4, "user_version is 4")
+assert_eq("rspamd_action" in cols, True, "emails has rspamd_action column")
+assert_eq("rspamd_symbols" in cols, True, "emails has rspamd_symbols column")
+assert_eq(has_lists, True, "account_lists table exists")
+
+
+# ----- Test 5: account list CRUD + delete cascade -----
+print("\n[5] account list CRUD")
+database.add_account_list_entry(acct_a, "block_sender", "spam@bad.example")
+database.add_account_list_entry(acct_a, "allow_domain", "example.com")
+grouped = database.get_account_lists(acct_a)
+assert_eq("spam@bad.example" in grouped["block_sender"], True, "block_sender stored")
+assert_eq("example.com" in grouped["allow_domain"], True, "allow_domain stored")
+
+database.remove_account_list_entry(acct_a, "block_sender", "spam@bad.example")
+grouped = database.get_account_lists(acct_a)
+assert_eq("spam@bad.example" not in grouped["block_sender"], True, "block_sender removed")
+
+
+# ----- Test 6: rule engine accepts and matches new fields -----
+print("\n[6] new rule fields evaluate")
+from boxwatchr import rules
+
+rule = {
+    "name": "Block listed sender",
+    "match": "all",
+    "conditions": [
+        {"field": "sender_in_blocklist", "operator": "equals", "value": "true"}
+    ],
+    "actions": [{"type": "mark_read"}],
+}
+validated = rules.validate_rule(rule)
+assert_eq(validated is not None, True, "sender_in_blocklist rule validates")
+
+email = {
+    "sender": "foo@bad.example",
+    "subject": "hi",
+    "recipients": ["me@example"],
+    "raw_headers": "",
+    "attachments": [],
+    "headers": {},
+}
+hit = rules.check_rule(
+    validated,
+    email,
+    spam_score=0.0,
+    list_flags={"sender_in_blocklist": True},
+)
+miss = rules.check_rule(
+    validated,
+    email,
+    spam_score=0.0,
+    list_flags={"sender_in_blocklist": False},
+)
+assert_eq(hit, True, "blocklist hit matches")
+assert_eq(miss, False, "blocklist miss does not match")
+
+# rspamd_symbol presence
+sym_rule = {
+    "name": "DMARC reject",
+    "match": "all",
+    "conditions": [
+        {"field": "rspamd_symbol", "operator": "contains", "value": "DMARC_POLICY_REJECT"}
+    ],
+    "actions": [{"type": "flag"}],
+}
+sym_validated = rules.validate_rule(sym_rule)
+assert_eq(sym_validated is not None, True, "rspamd_symbol rule validates")
+sym_hit = rules.check_rule(
+    sym_validated, email, spam_score=0.0,
+    rspamd_symbols=["DMARC_POLICY_REJECT", "MIME_GOOD"],
+)
+sym_miss = rules.check_rule(
+    sym_validated, email, spam_score=0.0,
+    rspamd_symbols=["MIME_GOOD"],
+)
+assert_eq(sym_hit, True, "rspamd_symbol present matches")
+assert_eq(sym_miss, False, "rspamd_symbol absent does not match")
+
+# header field
+header_rule = {
+    "name": "List newsletter",
+    "match": "all",
+    "conditions": [
+        {"field": "header_list_id", "operator": "contains", "value": "newsletter"}
+    ],
+    "actions": [{"type": "mark_read"}],
+}
+header_validated = rules.validate_rule(header_rule)
+assert_eq(header_validated is not None, True, "header_list_id rule validates")
+header_email = dict(email, headers={"list-id": "<newsletter.example.com>"})
+header_hit = rules.check_rule(header_validated, header_email, spam_score=0.0)
+assert_eq(header_hit, True, "header_list_id contains match")
+
+
+# ----- Cascade -----
+print("\n[7] delete_account cascade clears lists")
+database.add_account_list_entry(acct_b, "block_sender", "x@y")
+database.delete_account(acct_b)
+remaining = database.get_account_lists(acct_b)
+assert_eq(remaining["block_sender"], [], "lists are gone after delete_account")
+
+
 # ----- Result -----
 print("\n=== SUMMARY ===")
 if failed:

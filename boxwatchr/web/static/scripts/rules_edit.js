@@ -1,5 +1,12 @@
 var TEXT_OPERATORS_HTML = '<option value="equals">equals</option><option value="not_equals">does not equal</option><option value="contains">contains</option><option value="not_contains">does not contain</option><option value="is_empty">is empty</option>';
 var NUMERIC_OPERATORS_HTML = '<option value="greater_than">greater than</option><option value="less_than">less than</option><option value="greater_than_or_equal">greater than or equal</option><option value="less_than_or_equal">less than or equal</option>';
+var EQUALS_ONLY_HTML = '<option value="equals">equals</option>';
+var BOOL_FIELDS = {
+    sender_in_allowlist: true,
+    sender_in_blocklist: true,
+    sender_domain_in_allowlist: true,
+    sender_domain_in_blocklist: true
+};
 
 function onFieldChange(select) {
     var row = select.closest(".condition-row");
@@ -7,6 +14,19 @@ function onFieldChange(select) {
     var textInput = row.querySelector(".value-text");
     var boolSelect = row.querySelector(".value-bool");
     var isNumeric = select.value === "rspamd_score";
+    var isBool = BOOL_FIELDS[select.value] === true;
+
+    if (isBool) {
+        operatorSelect.innerHTML = EQUALS_ONLY_HTML;
+        textInput.disabled = true;
+        textInput.classList.add("d-none");
+        boolSelect.innerHTML = '<option value="true">yes</option><option value="false">no</option>';
+        boolSelect.disabled = false;
+        boolSelect.classList.remove("d-none");
+        return;
+    }
+
+    boolSelect.innerHTML = '<option value="true">is empty</option><option value="false">is not empty</option>';
 
     operatorSelect.innerHTML = isNumeric ? NUMERIC_OPERATORS_HTML : TEXT_OPERATORS_HTML;
 

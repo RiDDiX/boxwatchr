@@ -16,6 +16,28 @@ TERMINAL_ACTIONS = {"move"}
 _TEXT_OPERATORS = {"equals", "not_equals", "contains", "not_contains", "is_empty"}
 _NUMERIC_OPERATORS = {"greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal"}
 
+# Fixed header shortcuts users get in the UI dropdown. The arbitrary
+# header:<Name> form is also accepted so power users can target any header.
+_HEADER_SHORTCUTS = {
+    "header_from": "from",
+    "header_reply_to": "reply-to",
+    "header_list_id": "list-id",
+    "header_list_unsubscribe": "list-unsubscribe",
+    "header_return_path": "return-path",
+    "header_authentication_results": "authentication-results",
+    "header_received": "received",
+}
+
+_HEADER_NAME_RE = re.compile(r"^header:[A-Za-z0-9_-]+$")
+
+def _is_header_field(field):
+    return field in _HEADER_SHORTCUTS or _HEADER_NAME_RE.match(field) is not None
+
+def _header_lookup_name(field):
+    if field in _HEADER_SHORTCUTS:
+        return _HEADER_SHORTCUTS[field]
+    return field.split(":", 1)[1].lower()
+
 def load_rules(account_id=None):
     from boxwatchr import database
     if account_id is None:
@@ -77,7 +99,14 @@ def validate_rule(rule):
         "recipient_domain_root", "recipient_domain_tld",
         "subject", "raw_headers",
         "attachment_name", "attachment_extension", "attachment_content_type",
-        "rspamd_score",
+        "rspamd_score", "rspamd_action", "rspamd_symbol",
+        "sender_in_allowlist", "sender_in_blocklist",
+        "sender_domain_in_allowlist", "sender_domain_in_blocklist",
+    }
+    valid_fields.update(_HEADER_SHORTCUTS.keys())
+    bool_fields = {
+        "sender_in_allowlist", "sender_in_blocklist",
+        "sender_domain_in_allowlist", "sender_domain_in_blocklist",
     }
 
     valid_actions = {"move", "mark_read", "mark_unread", "flag", "unflag", "learn_spam", "learn_ham"}
@@ -97,7 +126,7 @@ def validate_rule(rule):
             logger.warning("Rule '%s' condition %s is missing an operator and will be skipped", name, i + 1)
             return None
 
-        if field not in valid_fields:
+        if field not in valid_fields and not _is_header_field(field):
             logger.warning("Rule '%s' condition %s has unknown field '%s' and will be skipped", name, i + 1, field)
             return None
 
@@ -114,6 +143,19 @@ def validate_rule(rule):
                 logger.warning(
                     "Rule '%s' condition %s: rspamd_score value must be a number (got %r) and will be skipped",
                     name, i + 1, value
+                )
+                return None
+        elif field in bool_fields:
+            if operator != "equals":
+                logger.warning(
+                    "Rule '%s' condition %s: %s requires the equals operator and will be skipped",
+                    name, i + 1, field
+                )
+                return None
+            if str(value).lower() not in ("true", "false"):
+                logger.warning(
+                    "Rule '%s' condition %s: %s value must be true or false and will be skipped",
+                    name, i + 1, field
                 )
                 return None
         else:
@@ -252,6 +294,9 @@ def _extract_fields(email):
         for a in raw_attachments
     ]
 
+    raw_headers_map = email.get("headers") or {}
+    headers_map = {k.lower(): (v or "").lower() for k, v in raw_headers_map.items()}
+
     return {
         "sender": sender_parts["full"],
         "sender_local": sender_parts["local"],
@@ -263,12 +308,67 @@ def _extract_fields(email):
         "subject": subject.lower(),
         "raw_headers": raw_headers.lower(),
         "attachments": attachment_parts,
+        "headers": headers_map,
     }
 
 def _match_condition(condition, fields, rule_name):
     field = condition["field"]
     operator = condition["operator"]
     value = condition["value"]
+
+    if field in ("sender_in_allowlist", "sender_in_blocklist",
+                 "sender_domain_in_allowlist", "sender_domain_in_blocklist"):
+        match_flags = fields.get("list_flags") or {}
+        present = bool(match_flags.get(field))
+        want = str(value).lower() == "true"
+        result = present == want
+        logger.debug(
+            "Rule '%s': condition field=%s value=%r present=%s => %s",
+            rule_name, field, value, present, result
+        )
+        return result
+
+    if field == "rspamd_action":
+        action = (fields.get("rspamd_action") or "").lower()
+        result = _apply_operator(operator, action, value.lower(), field, rule_name)
+        logger.debug(
+            "Rule '%s': condition field=rspamd_action operator=%s value=%r action=%r => %s",
+            rule_name, operator, value, action, result
+        )
+        return result
+
+    if field == "rspamd_symbol":
+        symbols = fields.get("rspamd_symbols") or []
+        target = value.strip().upper()
+        present = target in symbols
+        if operator in ("equals", "contains"):
+            result = present
+        elif operator in ("not_equals", "not_contains"):
+            result = not present
+        elif operator == "is_empty":
+            empty = len(symbols) == 0
+            result = empty if value.lower() == "true" else not empty
+        else:
+            logger.warning(
+                "Rule '%s': rspamd_symbol does not support operator '%s', skipping",
+                rule_name, operator
+            )
+            return False
+        logger.debug(
+            "Rule '%s': condition field=rspamd_symbol operator=%s value=%r symbols=%s => %s",
+            rule_name, operator, value, symbols, result
+        )
+        return result
+
+    if _is_header_field(field):
+        header_name = _header_lookup_name(field)
+        header_value = (fields.get("headers") or {}).get(header_name, "")
+        result = _apply_operator(operator, header_value, value.lower(), field, rule_name)
+        logger.debug(
+            "Rule '%s': condition field=%s (%s) operator=%s value=%r header=%r => %s",
+            rule_name, field, header_name, operator, value, header_value, result
+        )
+        return result
 
     if field == "rspamd_score":
         score = fields.get("rspamd_score")
@@ -397,13 +497,17 @@ def _apply_operator(operator, field_value, value, field_name, rule_name):
     if operator == "not_contains":
         return value not in field_value
 
-    logger.warning("Unknown operator %r in rule '%s' field %s — condition will not match", operator, rule_name, field_name)
+    logger.warning("Unknown operator %r in rule '%s' field %s - condition will not match", operator, rule_name, field_name)
     return False
 
-def check_rule(rule, email_data, spam_score=None, email_id=None):
+def check_rule(rule, email_data, spam_score=None, rspamd_action=None, rspamd_symbols=None,
+               list_flags=None, email_id=None):
     extra = {"email_id": email_id}
     fields = _extract_fields(email_data)
     fields["rspamd_score"] = spam_score
+    fields["rspamd_action"] = rspamd_action
+    fields["rspamd_symbols"] = list(rspamd_symbols or [])
+    fields["list_flags"] = dict(list_flags or {})
     conditions = rule["conditions"]
     results = [_match_condition(c, fields, rule["name"]) for c in conditions]
     logger.debug(
@@ -416,10 +520,14 @@ def check_rule(rule, email_data, spam_score=None, email_id=None):
         return any(results)
     return all(results)
 
-def evaluate(email, spam_score=None, email_id=None, account_id=None):
+def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
+             list_flags=None, email_id=None, account_id=None):
     extra = {"email_id": email_id}
     fields = _extract_fields(email)
     fields["rspamd_score"] = spam_score
+    fields["rspamd_action"] = rspamd_action
+    fields["rspamd_symbols"] = list(rspamd_symbols or [])
+    fields["list_flags"] = dict(list_flags or {})
     logger.debug(
         "Evaluating rules for email from %s (subject=%r)",
         fields.get("sender", "unknown"), email.get("subject", ""),

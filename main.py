@@ -10,7 +10,7 @@ from boxwatchr import config, imap, spam, rules, health, __version__
 from boxwatchr.web.app import start_dashboard
 from boxwatchr.imap import FatalImapError
 from boxwatchr.notes import action_sentence, failed_action_sentence, skipped_learn_sentence, build_notes_opener
-from boxwatchr.database import set_processing, clear_email_id_from_logs, enqueue_email, enqueue_email_update, get_known_uids, get_unprocessed_emails, get_email_by_content_hash, update_email_uid, compute_content_hash
+from boxwatchr.database import set_processing, clear_email_id_from_logs, enqueue_email, enqueue_email_update, get_known_uids, get_unprocessed_emails, get_email_by_content_hash, update_email_uid, compute_content_hash, get_account_lists
 from boxwatchr.rules import TERMINAL_ACTIONS
 from boxwatchr.logger import get_logger
 
@@ -72,6 +72,56 @@ def _decode(value):
         return str(make_header(decode_header(value)))
     except Exception:
         return value
+
+def _resolve_list_flags(account_id, sender):
+    # Compare the sender against the per-account allow / block lists and
+    # return a dict the rule engine can match against. Returns False for
+    # every flag if account_id is missing or no lists exist.
+    flags = {
+        "sender_in_allowlist": False,
+        "sender_in_blocklist": False,
+        "sender_domain_in_allowlist": False,
+        "sender_domain_in_blocklist": False,
+    }
+    if not account_id:
+        return flags
+    sender_lc = (sender or "").strip().lower()
+    if not sender_lc:
+        return flags
+    domain = sender_lc.rsplit("@", 1)[-1] if "@" in sender_lc else ""
+    try:
+        lists = get_account_lists(account_id)
+    except Exception as e:
+        logger.warning("Could not load lists for account %s: %s", account_id, e)
+        return flags
+    flags["sender_in_allowlist"] = sender_lc in set(lists.get("allow_sender", []))
+    flags["sender_in_blocklist"] = sender_lc in set(lists.get("block_sender", []))
+    if domain:
+        flags["sender_domain_in_allowlist"] = domain in set(lists.get("allow_domain", []))
+        flags["sender_domain_in_blocklist"] = domain in set(lists.get("block_domain", []))
+    return flags
+
+def _parse_headers(raw_headers):
+    # Split the header block into a name -> decoded-value map. Names are
+    # lowercased so rules can target headers case-insensitively (RFC 5322
+    # treats header names as case-insensitive). Repeated headers (Received,
+    # Authentication-Results) are joined with newlines so a single rule can
+    # search across all occurrences.
+    if not raw_headers:
+        return {}
+    headers = {}
+    try:
+        msg = message_from_string(raw_headers)
+        for name, value in msg.items():
+            decoded = _decode(value)
+            key = name.lower()
+            if key in headers:
+                headers[key] = headers[key] + "\n" + decoded
+            else:
+                headers[key] = decoded
+    except Exception as e:
+        logger.warning("Could not parse headers: %s", e)
+    return headers
 
 def _parse_attachments(raw_message):
     if not raw_message:
@@ -166,15 +216,32 @@ def reprocess_pending_emails(client, current_uids, account):
             continue
 
         stored_attachments = json.loads(row["attachments"] or "[]")
+        try:
+            stored_symbols = json.loads(row["rspamd_symbols"] or "[]")
+        except (KeyError, TypeError, ValueError):
+            stored_symbols = []
+        try:
+            stored_action = row["rspamd_action"]
+        except (KeyError, IndexError):
+            stored_action = None
         email_data = {
             "sender": row["sender"] or "",
             "subject": row["subject"] or "",
             "recipients": [r for r in row["recipients"].split(",") if r] if row["recipients"] else [],
             "raw_headers": row["raw_headers"] or "",
             "attachments": stored_attachments,
+            "headers": _parse_headers(row["raw_headers"] or ""),
         }
 
-        matched_rule = rules.evaluate(email_data, spam_score=spam_score, email_id=email_id, account_id=account_id)
+        matched_rule = rules.evaluate(
+            email_data,
+            spam_score=spam_score,
+            rspamd_action=stored_action,
+            rspamd_symbols=stored_symbols,
+            list_flags=_resolve_list_flags(account_id, row["sender"] or ""),
+            email_id=email_id,
+            account_id=account_id,
+        )
         rule_name = matched_rule["name"] if matched_rule else "none"
         logger.info(
             "[%s] Pending email UID %s re-evaluated: rule=%s",
@@ -362,21 +429,37 @@ def process_email(client, uid, message, account=None, current_uids=None):
             extra={"email_id": email_id}
         )
 
+        headers_map = _parse_headers(raw_headers)
+
         email_data = {
             "sender": sender,
             "subject": subject,
             "recipients": recipients,
             "raw_headers": raw_headers,
             "attachments": attachments,
+            "headers": headers_map,
         }
 
         logger.info("[%s] Processing email UID %s from %s", account_name, uid, sender, extra={"email_id": email_id})
 
-        spam_score = spam.get_rspamd_score(raw_message, email_id=email_id)
-        if spam_score is None:
+        rspamd_result = spam.check_message(raw_message, email_id=email_id)
+        if rspamd_result is None:
             raise RuntimeError("rspamd unreachable")
+        spam_score = rspamd_result["score"]
+        rspamd_action = rspamd_result["action"]
+        rspamd_symbols = rspamd_result["symbols"]
 
-        matched_rule = rules.evaluate(email_data, spam_score=spam_score, email_id=email_id, account_id=account_id)
+        list_flags = _resolve_list_flags(account_id, sender)
+
+        matched_rule = rules.evaluate(
+            email_data,
+            spam_score=spam_score,
+            rspamd_action=rspamd_action,
+            rspamd_symbols=rspamd_symbols,
+            list_flags=list_flags,
+            email_id=email_id,
+            account_id=account_id,
+        )
         rule_name = matched_rule["name"] if matched_rule else "none"
 
         actions = []
@@ -479,6 +562,8 @@ def process_email(client, uid, message, account=None, current_uids=None):
             rspamd_learned=rspamd_learned,
             account_id=account_id,
             content_hash=content_hash,
+            rspamd_action=rspamd_action,
+            rspamd_symbols=rspamd_symbols,
         )
 
         email_enqueued = True
@@ -554,12 +639,12 @@ class AccountWatcher:
                 )
 
             except FatalImapError as e:
-                logger.error("[%s] Fatal IMAP error: %s — watcher stopping", self.account_name, e)
+                logger.error("[%s] Fatal IMAP error: %s - watcher stopping", self.account_name, e)
                 break
             except Exception as e:
                 if self._stop_event.is_set():
                     break
-                logger.warning("[%s] IMAP connection dropped: %s — reconnecting in %ss", self.account_name, e, self._backoff)
+                logger.warning("[%s] IMAP connection dropped: %s - reconnecting in %ss", self.account_name, e, self._backoff)
                 self._stop_event.wait(self._backoff)
                 self._backoff = min(self._backoff * 2, self.BACKOFF_MAX)
 

@@ -1,14 +1,14 @@
 import os
 import logging
 
-# Infrastructure settings — read from environment, needed before the DB is available.
+# Infrastructure settings - read from environment, needed before the DB is available.
 # These are Docker/container-level concerns, not app config.
 RSPAMD_HOST = "127.0.0.1"
 RSPAMD_PORT = 11333
 RSPAMD_CONTROLLER_PORT = 11334
 RSPAMD_PASSWORD = os.environ.get("RSPAMD_PASSWORD", "")
 
-# App settings — defaults only. Overridden by load() after database.initialize().
+# App settings - defaults only. Overridden by load() after database.initialize().
 SETUP_COMPLETE = False
 
 ACCOUNT_ID = ""

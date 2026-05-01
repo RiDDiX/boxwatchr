@@ -17,7 +17,7 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "boxwatchr.db")
 
-CURRENT_VERSION = 3
+CURRENT_VERSION = 4
 
 _log_queue = collections.deque()
 _email_queue = collections.deque()
@@ -119,6 +119,21 @@ def _migrate_v2_to_v3(conn):
     seed_presets(conn)
     logger.info("Migration v2 to v3 complete")
 
+def _migrate_v3_to_v4(conn):
+    logger.info("Migrating database schema from v3 to v4 (rspamd action and symbols, account lists)")
+    conn.execute("ALTER TABLE emails ADD COLUMN rspamd_action TEXT")
+    conn.execute("ALTER TABLE emails ADD COLUMN rspamd_symbols TEXT NOT NULL DEFAULT '[]'")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS account_lists (
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            kind       TEXT NOT NULL,
+            value      TEXT NOT NULL,
+            PRIMARY KEY (account_id, kind, value)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_account_lists_kind ON account_lists (account_id, kind)")
+    logger.info("Migration v3 to v4 complete")
+
 def _create_schema(conn):
     logger.info("Creating database schema (v2)")
 
@@ -168,6 +183,8 @@ def _create_schema(conn):
             date_received TEXT,
             message_size INTEGER,
             spam_score REAL,
+            rspamd_action TEXT,
+            rspamd_symbols TEXT NOT NULL DEFAULT '[]',
             rule_matched TEXT,
             actions TEXT NOT NULL DEFAULT '[]',
             history TEXT NOT NULL DEFAULT '[]',
@@ -232,10 +249,21 @@ def _create_schema(conn):
     """)
     logger.debug("Account presets table created")
 
+    conn.execute("""
+        CREATE TABLE account_lists (
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            kind       TEXT NOT NULL,
+            value      TEXT NOT NULL,
+            PRIMARY KEY (account_id, kind, value)
+        )
+    """)
+    conn.execute("CREATE INDEX idx_account_lists_kind ON account_lists (account_id, kind)")
+    logger.debug("Account lists table created")
+
     from boxwatchr.presets import seed_presets
     seed_presets(conn)
 
-    logger.info("Database schema v3 created")
+    logger.info("Database schema v4 created")
 
 def initialize():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -267,6 +295,9 @@ def initialize():
 
             if current_version < 3:
                 _migrate_v2_to_v3(conn)
+
+            if current_version < 4:
+                _migrate_v3_to_v4(conn)
 
             _set_version(conn, CURRENT_VERSION)
             conn.commit()
@@ -543,9 +574,9 @@ def _flush():
                 conn.execute("""
                     INSERT INTO emails (
                         id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
-                        spam_score, rule_matched, actions, history, raw_headers, attachments,
+                        spam_score, rspamd_action, rspamd_symbols, rule_matched, actions, history, raw_headers, attachments,
                         processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(uid, folder, account_id) DO UPDATE SET
                         sender = excluded.sender,
                         recipients = excluded.recipients,
@@ -556,7 +587,8 @@ def _flush():
                 """, (
                     item["id"], item["account_id"], item["uid"], item["folder"], item["sender"],
                     item["recipients"], item["subject"], item["date_received"], item["message_size"],
-                    item["spam_score"], item["rule_matched"], item["actions"], item["history"],
+                    item["spam_score"], item.get("rspamd_action"), item.get("rspamd_symbols", "[]"),
+                    item["rule_matched"], item["actions"], item["history"],
                     item["raw_headers"], item["attachments"],
                     item["processed"], item["processed_at"], item["processed_notes"],
                     item["message_id"], item["rspamd_learned"], item.get("content_hash")
@@ -736,7 +768,8 @@ def update_email_uid(email_id, uid, account_id=None):
 def enqueue_email(uid, folder, sender, recipients, subject, date_received, message_size,
                   spam_score, rule_matched, actions, raw_headers, attachments, processed,
                   processed_at, processed_notes, email_id=None, history=None,
-                  message_id=None, rspamd_learned=None, account_id=None, content_hash=None):
+                  message_id=None, rspamd_learned=None, account_id=None, content_hash=None,
+                  rspamd_action=None, rspamd_symbols=None):
     with _queue_lock:
         _email_queue.append({
             "id": email_id,
@@ -749,6 +782,8 @@ def enqueue_email(uid, folder, sender, recipients, subject, date_received, messa
             "date_received": date_received,
             "message_size": message_size,
             "spam_score": spam_score,
+            "rspamd_action": rspamd_action,
+            "rspamd_symbols": json.dumps(rspamd_symbols) if rspamd_symbols is not None else "[]",
             "rule_matched": rule_matched,
             "actions": json.dumps(actions),
             "history": json.dumps(history or []),
@@ -900,6 +935,7 @@ def delete_account(account_id):
 
     try:
         with _db() as conn:
+            conn.execute("DELETE FROM account_lists WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM account_presets WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM rules WHERE account_id = ?", (account_id,))
             conn.execute("UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE account_id = ?)", (account_id,))
@@ -909,6 +945,93 @@ def delete_account(account_id):
     except sqlite3.Error as e:
         logger.error("Failed to delete account %s: %s", account_id, e)
         raise
+
+
+# ---------------------------------------------------------------------------
+# Per-account allow/block list helpers
+# ---------------------------------------------------------------------------
+
+# kind values must match what the multimap config and the rule engine expect.
+ACCOUNT_LIST_KINDS = (
+    "allow_sender",
+    "block_sender",
+    "allow_domain",
+    "block_domain",
+)
+
+def get_account_list(account_id, kind):
+    if kind not in ACCOUNT_LIST_KINDS:
+        raise ValueError("unknown list kind: %r" % kind)
+    try:
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT value FROM account_lists WHERE account_id = ? AND kind = ? ORDER BY value",
+                (account_id, kind),
+            ).fetchall()
+            return [row["value"] for row in rows]
+    except sqlite3.Error as e:
+        logger.error("Failed to fetch %s list for account %s: %s", kind, account_id, e)
+        return []
+
+def get_account_lists(account_id):
+    try:
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT kind, value FROM account_lists WHERE account_id = ? ORDER BY kind, value",
+                (account_id,),
+            ).fetchall()
+    except sqlite3.Error as e:
+        logger.error("Failed to fetch lists for account %s: %s", account_id, e)
+        return {k: [] for k in ACCOUNT_LIST_KINDS}
+    grouped = {k: [] for k in ACCOUNT_LIST_KINDS}
+    for row in rows:
+        if row["kind"] in grouped:
+            grouped[row["kind"]].append(row["value"])
+    return grouped
+
+def add_account_list_entry(account_id, kind, value):
+    if kind not in ACCOUNT_LIST_KINDS:
+        raise ValueError("unknown list kind: %r" % kind)
+    value = (value or "").strip().lower()
+    if not value:
+        return False
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO account_lists (account_id, kind, value) VALUES (?, ?, ?)",
+                (account_id, kind, value),
+            )
+            conn.commit()
+        return True
+    except sqlite3.Error as e:
+        logger.error("Failed to add %s entry %r for account %s: %s", kind, value, account_id, e)
+        raise
+
+def remove_account_list_entry(account_id, kind, value):
+    if kind not in ACCOUNT_LIST_KINDS:
+        raise ValueError("unknown list kind: %r" % kind)
+    value = (value or "").strip().lower()
+    try:
+        with _db() as conn:
+            conn.execute(
+                "DELETE FROM account_lists WHERE account_id = ? AND kind = ? AND value = ?",
+                (account_id, kind, value),
+            )
+            conn.commit()
+    except sqlite3.Error as e:
+        logger.error("Failed to remove %s entry %r for account %s: %s", kind, value, account_id, e)
+        raise
+
+def get_all_list_entries():
+    try:
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT account_id, kind, value FROM account_lists ORDER BY kind, account_id, value"
+            ).fetchall()
+            return [dict(row) for row in rows]
+    except sqlite3.Error as e:
+        logger.error("Failed to fetch all account lists: %s", e)
+        return []
 
 
 # ---------------------------------------------------------------------------

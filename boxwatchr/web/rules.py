@@ -25,6 +25,19 @@ _FIELD_LABELS = {
     "attachment_extension": "Extension",
     "attachment_content_type": "Content type",
     "rspamd_score": "Spam score",
+    "rspamd_action": "rspamd action",
+    "rspamd_symbol": "rspamd symbol",
+    "header_from": "Header: From",
+    "header_reply_to": "Header: Reply-To",
+    "header_list_id": "Header: List-Id",
+    "header_list_unsubscribe": "Header: List-Unsubscribe",
+    "header_return_path": "Header: Return-Path",
+    "header_authentication_results": "Header: Authentication-Results",
+    "header_received": "Header: Received",
+    "sender_in_allowlist": "Sender on allowlist",
+    "sender_in_blocklist": "Sender on blocklist",
+    "sender_domain_in_allowlist": "Sender domain on allowlist",
+    "sender_domain_in_blocklist": "Sender domain on blocklist",
 }
 
 _ACTION_LABELS = {

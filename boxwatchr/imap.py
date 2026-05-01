@@ -336,7 +336,7 @@ def move_message(client, uid, destination, email_id=None):
                 client.expunge([uid])
             else:
                 logger.warning(
-                    "UIDPLUS not available — using bare EXPUNGE for UID %s. "
+                    "UIDPLUS not available - using bare EXPUNGE for UID %s. "
                     "This will expunge ALL messages flagged \\Deleted in the folder, not just this one.",
                     uid, extra={"email_id": email_id}
                 )
