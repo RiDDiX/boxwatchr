@@ -241,6 +241,7 @@ def start_dashboard():
     import boxwatchr.web.accounts
     import boxwatchr.web.presets
     import boxwatchr.web.lists
+    import boxwatchr.web.training
     t = threading.Thread(target=_run_server, daemon=True, name="web-server")
     t.start()
     logger.debug("Web server started on port 80")
