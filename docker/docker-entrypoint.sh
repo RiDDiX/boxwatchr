@@ -62,6 +62,14 @@ fi
 cat > /etc/rspamd/local.d/classifier-bayes.conf << 'EOF'
 backend = "redis";
 new_schema = true;
+min_tokens = 11;
+min_learns = 200;
+autolearn {
+    spam_threshold = 6.0;
+    ham_threshold = -0.5;
+    check_balance = true;
+    min_balance = 0.9;
+}
 EOF
 
 cat > /etc/rspamd/local.d/redis.conf << 'EOF'
