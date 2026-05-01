@@ -6,10 +6,21 @@
     <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists</h1>
 </div>
 
-<p class="text-secondary small">
+<p class="text-secondary small mb-1">
     Entries here turn into rule fields you can use: <code>sender_in_allowlist</code>,
     <code>sender_in_blocklist</code>, <code>sender_domain_in_allowlist</code>,
     <code>sender_domain_in_blocklist</code>. Lookups are case-insensitive.
+</p>
+<p class="text-secondary small mb-3">
+    Active account:
+    {% for a in accounts %}
+        {% if a.id == active_account_id %}
+            <strong>{{ a.name }}</strong>
+        {% endif %}
+    {% endfor %}
+    {% if accounts|length > 1 %}
+    <span class="ms-1">(switch with the account picker in the navbar)</span>
+    {% endif %}
 </p>
 
 {% for list in lists %}
@@ -17,7 +28,7 @@
     <div class="card-body">
         <div class="d-flex align-items-center justify-content-between mb-2">
             <h2 class="h6 fw-semibold mb-0">{{ list.label }}</h2>
-            <span class="badge text-bg-secondary">{{ list.values|length }}</span>
+            <span class="badge text-bg-secondary">{{ list.entries|length }}</span>
         </div>
 
         <form method="post" action="/lists/add" class="d-flex gap-2 mb-3">
@@ -28,9 +39,9 @@
             <button type="submit" class="btn btn-primary btn-sm">Add</button>
         </form>
 
-        {% if list.values %}
+        {% if list.entries %}
         <ul class="list-unstyled mb-0">
-            {% for value in list.values %}
+            {% for value in list.entries %}
             <li class="d-flex align-items-center justify-content-between py-1">
                 <code class="small">{{ value }}</code>
                 <form method="post" action="/lists/remove" class="d-inline">

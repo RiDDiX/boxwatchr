@@ -4,6 +4,7 @@ from boxwatchr.database import (
     get_account_lists,
     add_account_list_entry,
     remove_account_list_entry,
+    get_all_accounts,
     ACCOUNT_LIST_KINDS,
 )
 from boxwatchr.web.app import app, _require_auth, _require_csrf, get_selected_account_id, logger
@@ -17,22 +18,38 @@ _LIST_LABELS = {
 }
 
 
+def _resolve_account_id():
+    # Lists are per-account. If the navbar is on "All accounts" we still
+    # need to pick one to show, so fall back to the first configured
+    # account (same pattern as the presets page).
+    acct = get_selected_account_id()
+    if acct:
+        return acct
+    rows = get_all_accounts()
+    if rows:
+        return rows[0]["id"]
+    return None
+
+
 @app.route("/lists")
 @_require_auth
 def lists_view():
-    account_id = get_selected_account_id()
+    account_id = _resolve_account_id()
     if not account_id:
-        flash("Pick a single account in the navbar to manage allow / block lists.", "warning")
+        flash("Add an account first to manage allow / block lists.", "warning")
         return redirect(url_for("accounts_list"))
 
     grouped = get_account_lists(account_id)
     lists = [
-        {"kind": kind, "label": _LIST_LABELS[kind], "values": grouped.get(kind, [])}
+        {"kind": kind, "label": _LIST_LABELS[kind], "entries": grouped.get(kind, [])}
         for kind in ACCOUNT_LIST_KINDS
     ]
+    accounts = [{"id": a["id"], "name": a["name"]} for a in get_all_accounts()]
     return render_template(
         "lists.html",
         lists=lists,
+        accounts=accounts,
+        active_account_id=account_id,
         show_logout=bool(config.WEB_PASSWORD),
     )
 
@@ -41,7 +58,7 @@ def lists_view():
 @_require_auth
 @_require_csrf
 def lists_add():
-    account_id = get_selected_account_id()
+    account_id = _resolve_account_id()
     if not account_id:
         return redirect(url_for("accounts_list"))
 
@@ -78,7 +95,7 @@ def lists_add():
 @_require_auth
 @_require_csrf
 def lists_remove():
-    account_id = get_selected_account_id()
+    account_id = _resolve_account_id()
     if not account_id:
         return redirect(url_for("accounts_list"))
 
