@@ -27,15 +27,22 @@ _flusher_lock = threading.Lock()
 _flusher_started = False
 _last_prune_time = 0.0
 _PRUNE_INTERVAL = 3600.0
-_processing_active = False
+_processing_count = 0
 _processing_lock = threading.Lock()
 _flush_failures = 0
 _MAX_FLUSH_FAILURES = 20
 
 def set_processing(active):
-    global _processing_active
+    # Refcounted because multiple account watcher threads can be inside
+    # process_email at the same time. A plain bool let one thread reset
+    # the flag while another was still mid-process, which let the flusher
+    # snapshot a half-built batch and trip a foreign-key error on the logs.
+    global _processing_count
     with _processing_lock:
-        _processing_active = active
+        if active:
+            _processing_count += 1
+        elif _processing_count > 0:
+            _processing_count -= 1
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH, timeout=5)
@@ -489,7 +496,7 @@ def _maybe_prune(conn):
 def _flush():
     global _flush_failures
     with _processing_lock:
-        if _processing_active:
+        if _processing_count > 0:
             return
 
     with _queue_lock:
@@ -525,29 +532,44 @@ def _flush():
                 _email_update_queue.appendleft(item)
         return
 
+    skipped_emails = 0
+    skipped_updates = 0
+    detached_logs = 0
+
     try:
         for item in emails_batch:
-            conn.execute("""
-                INSERT INTO emails (
-                    id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
-                    spam_score, rule_matched, actions, history, raw_headers, attachments,
-                    processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(uid, folder, account_id) DO UPDATE SET
-                    sender = excluded.sender,
-                    recipients = excluded.recipients,
-                    subject = excluded.subject,
-                    date_received = excluded.date_received,
-                    message_size = excluded.message_size,
-                    raw_headers = excluded.raw_headers
-            """, (
-                item["id"], item["account_id"], item["uid"], item["folder"], item["sender"],
-                item["recipients"], item["subject"], item["date_received"], item["message_size"],
-                item["spam_score"], item["rule_matched"], item["actions"], item["history"],
-                item["raw_headers"], item["attachments"],
-                item["processed"], item["processed_at"], item["processed_notes"],
-                item["message_id"], item["rspamd_learned"], item.get("content_hash")
-            ))
+            try:
+                conn.execute("SAVEPOINT email_row")
+                conn.execute("""
+                    INSERT INTO emails (
+                        id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
+                        spam_score, rule_matched, actions, history, raw_headers, attachments,
+                        processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid, folder, account_id) DO UPDATE SET
+                        sender = excluded.sender,
+                        recipients = excluded.recipients,
+                        subject = excluded.subject,
+                        date_received = excluded.date_received,
+                        message_size = excluded.message_size,
+                        raw_headers = excluded.raw_headers
+                """, (
+                    item["id"], item["account_id"], item["uid"], item["folder"], item["sender"],
+                    item["recipients"], item["subject"], item["date_received"], item["message_size"],
+                    item["spam_score"], item["rule_matched"], item["actions"], item["history"],
+                    item["raw_headers"], item["attachments"],
+                    item["processed"], item["processed_at"], item["processed_notes"],
+                    item["message_id"], item["rspamd_learned"], item.get("content_hash")
+                ))
+                conn.execute("RELEASE email_row")
+            except sqlite3.IntegrityError as ie:
+                conn.execute("ROLLBACK TO email_row")
+                conn.execute("RELEASE email_row")
+                skipped_emails += 1
+                logger.warning(
+                    "Dropped queued email (id=%s, account_id=%s): %s",
+                    item.get("id"), item.get("account_id"), ie
+                )
 
         for item in updates_batch:
             cols = [
@@ -571,19 +593,49 @@ def _flush():
                 cols.append("rspamd_learned = ?")
                 vals.append(item["rspamd_learned"])
             vals.append(item["id"])
-            conn.execute(
-                "UPDATE emails SET %s WHERE id = ?" % ", ".join(cols),
-                vals
-            )
+            try:
+                conn.execute("SAVEPOINT update_row")
+                conn.execute(
+                    "UPDATE emails SET %s WHERE id = ?" % ", ".join(cols),
+                    vals
+                )
+                conn.execute("RELEASE update_row")
+            except sqlite3.IntegrityError as ie:
+                conn.execute("ROLLBACK TO update_row")
+                conn.execute("RELEASE update_row")
+                skipped_updates += 1
+                logger.warning("Dropped queued email update (id=%s): %s", item.get("id"), ie)
 
         for item in logs_batch:
-            conn.execute("""
-                INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (
-                item["id"], item["level"], item["logger_name"],
-                item["message"], item["logged_at"], item["email_id"]
-            ))
+            try:
+                conn.execute("SAVEPOINT log_row")
+                conn.execute(
+                    "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        item["id"], item["level"], item["logger_name"],
+                        item["message"], item["logged_at"], item["email_id"]
+                    )
+                )
+                conn.execute("RELEASE log_row")
+            except sqlite3.IntegrityError:
+                # Log refers to an email_id that never made it to the DB
+                # (e.g. dedup skip, or processing aborted before the email
+                # row was queued). Keep the log message, drop the FK.
+                conn.execute("ROLLBACK TO log_row")
+                conn.execute("RELEASE log_row")
+                try:
+                    conn.execute(
+                        "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
+                        " VALUES (?, ?, ?, ?, ?, NULL)",
+                        (
+                            item["id"], item["level"], item["logger_name"],
+                            item["message"], item["logged_at"]
+                        )
+                    )
+                    detached_logs += 1
+                except sqlite3.Error as e:
+                    logger.error("Failed to insert log without email_id: %s", e)
 
         _maybe_prune(conn)
         conn.commit()
@@ -594,7 +646,10 @@ def _flush():
             "Failed to flush queued items to database: %s (%s/%s consecutive failures)",
             e, _flush_failures, _MAX_FLUSH_FAILURES
         )
-        conn.rollback()
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         with _queue_lock:
             for item in reversed(emails_batch):
                 _email_queue.appendleft(item)
@@ -605,10 +660,17 @@ def _flush():
 
     else:
         _flush_failures = 0
+        if skipped_emails or skipped_updates or detached_logs:
+            logger.warning(
+                "Flush had integrity issues: %s email(s) dropped, %s update(s) dropped, %s log(s) detached",
+                skipped_emails, skipped_updates, detached_logs
+            )
         if emails_batch or updates_batch:
             logger.debug(
                 "Flush complete: wrote %s email(s), %s update(s), %s log(s)",
-                len(emails_batch), len(updates_batch), len(logs_batch)
+                len(emails_batch) - skipped_emails,
+                len(updates_batch) - skipped_updates,
+                len(logs_batch)
             )
 
     finally:
@@ -634,11 +696,19 @@ def clear_email_id_from_logs(email_id):
             if entry.get("email_id") == email_id:
                 entry["email_id"] = None
 
-def get_email_by_content_hash(content_hash):
+def get_email_by_content_hash(content_hash, account_id=None):
+    # Dedup is per-account: the same message arriving on two accounts
+    # (shared IMAP host, mailing list, alias forwarding) should produce
+    # one record per account, not get collapsed into one.
     if not content_hash:
         return None
     try:
         with _db() as conn:
+            if account_id:
+                return conn.execute(
+                    "SELECT * FROM emails WHERE content_hash = ? AND account_id = ?",
+                    (content_hash, account_id)
+                ).fetchone()
             return conn.execute(
                 "SELECT * FROM emails WHERE content_hash = ?",
                 (content_hash,)
@@ -647,23 +717,16 @@ def get_email_by_content_hash(content_hash):
         logger.error("Failed to query email by content_hash: %s", e)
         return None
 
-def get_email_by_message_id(message_id):
-    if not message_id:
-        return None
+def update_email_uid(email_id, uid, account_id=None):
     try:
         with _db() as conn:
-            return conn.execute(
-                "SELECT * FROM emails WHERE message_id = ?",
-                (message_id,)
-            ).fetchone()
-    except sqlite3.Error as e:
-        logger.error("Failed to query email by message_id: %s", e)
-        return None
-
-def update_email_uid(email_id, uid):
-    try:
-        with _db() as conn:
-            conn.execute("UPDATE emails SET uid = ? WHERE id = ?", (uid, email_id))
+            if account_id:
+                conn.execute(
+                    "UPDATE emails SET uid = ? WHERE id = ? AND account_id = ?",
+                    (uid, email_id, account_id)
+                )
+            else:
+                conn.execute("UPDATE emails SET uid = ? WHERE id = ?", (uid, email_id))
             conn.commit()
             logger.debug("Updated UID to %s for email %s", uid, email_id)
     except sqlite3.Error as e:
@@ -824,6 +887,17 @@ def update_account_enabled(account_id, enabled):
         raise
 
 def delete_account(account_id):
+    # Drop in-memory queue entries for this account first. Otherwise the
+    # next flush would try to insert emails whose account row we are about
+    # to delete, and FK enforcement would reject them. Updates carry the
+    # email row id, not the account id; if any are left pointing at
+    # already-deleted rows after the cascade, the flusher drops them per
+    # row instead of failing the whole batch.
+    with _queue_lock:
+        kept = [item for item in _email_queue if item.get("account_id") != account_id]
+        _email_queue.clear()
+        _email_queue.extend(kept)
+
     try:
         with _db() as conn:
             conn.execute("DELETE FROM account_presets WHERE account_id = ?", (account_id,))

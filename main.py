@@ -272,6 +272,11 @@ def process_email(client, uid, message, account=None, current_uids=None):
     account_name = account["name"] if account else config.ACCOUNT_NAME
     folder = account["folder"] if account else config.IMAP_FOLDER
 
+    # An empty string would still get inserted into emails.account_id and
+    # then hit the FK as soon as the flusher runs. Treat it as missing.
+    if not account_id:
+        account_id = None
+
     email_id = None
     email_enqueued = False
     set_processing(True)
@@ -329,7 +334,7 @@ def process_email(client, uid, message, account=None, current_uids=None):
             extra={"email_id": email_id}
         )
 
-        existing = get_email_by_content_hash(content_hash)
+        existing = get_email_by_content_hash(content_hash, account_id=account_id)
         if existing is not None:
             clear_email_id_from_logs(email_id)
             existing_uid = int(existing["uid"])
@@ -346,7 +351,7 @@ def process_email(client, uid, message, account=None, current_uids=None):
                     extra={"email_id": existing["id"]}
                 )
                 email_id = existing["id"]
-                update_email_uid(email_id, str(uid))
+                update_email_uid(email_id, str(uid), account_id=account_id)
             email_enqueued = True
             return
 
