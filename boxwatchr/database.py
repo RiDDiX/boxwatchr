@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import random
 import sqlite3
 import os
@@ -16,7 +17,10 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 7
+CURRENT_VERSION = 8
+
+# config key that remembers an account's detected spam folder for the presets.
+ACCOUNT_SPAM_FOLDER_KEY = "spam_folder:%s"
 
 _log_queue = collections.deque()
 _email_queue = collections.deque()
@@ -159,8 +163,7 @@ def _migrate_v2_to_v3(conn):
             PRIMARY KEY (account_id, preset_id)
         )
     """)
-    from boxwatchr.presets import seed_presets
-    seed_presets(conn)
+    # The built-in presets are written by presets.refresh_builtins at startup.
     logger.info("Migration v2 to v3 complete")
 
 def _migrate_v3_to_v4(conn):
@@ -178,6 +181,30 @@ def _migrate_v3_to_v4(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_account_lists_kind ON account_lists (account_id, kind)")
     logger.info("Migration v3 to v4 complete")
 
+_BLOCKLIST_SOURCES_SQL = """
+    CREATE TABLE IF NOT EXISTS blocklist_sources (
+        id              TEXT PRIMARY KEY,
+        name            TEXT NOT NULL,
+        url             TEXT NOT NULL,
+        kind            TEXT NOT NULL CHECK(kind IN ('domain','sender','url_host')),
+        format          TEXT NOT NULL DEFAULT 'plain',
+        enabled         INTEGER NOT NULL DEFAULT 1,
+        refresh_hours   INTEGER NOT NULL DEFAULT 24,
+        last_fetched_at TEXT,
+        last_status     TEXT,
+        entry_count     INTEGER NOT NULL DEFAULT 0,
+        built_in        INTEGER NOT NULL DEFAULT 0
+    )
+"""
+_BLOCKLIST_ENTRIES_SQL = """
+    CREATE TABLE IF NOT EXISTS blocklist_entries (
+        source_id TEXT NOT NULL REFERENCES blocklist_sources(id) ON DELETE CASCADE,
+        value     TEXT NOT NULL,
+        PRIMARY KEY (source_id, value)
+    )
+"""
+_BLOCKLIST_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_blocklist_entries_value ON blocklist_entries (value)"
+
 # Shared by _create_schema and the v4 -> v5 migration so both end up with
 # the same shape.
 _V5_STATEMENTS = [
@@ -189,29 +216,9 @@ _V5_STATEMENTS = [
         PRIMARY KEY (account_id, folder)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS blocklist_sources (
-        id              TEXT PRIMARY KEY,
-        name            TEXT NOT NULL,
-        url             TEXT NOT NULL,
-        kind            TEXT NOT NULL CHECK(kind IN ('domain','sender')),
-        format          TEXT NOT NULL DEFAULT 'plain',
-        enabled         INTEGER NOT NULL DEFAULT 1,
-        refresh_hours   INTEGER NOT NULL DEFAULT 24,
-        last_fetched_at TEXT,
-        last_status     TEXT,
-        entry_count     INTEGER NOT NULL DEFAULT 0,
-        built_in        INTEGER NOT NULL DEFAULT 0
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS blocklist_entries (
-        source_id TEXT NOT NULL REFERENCES blocklist_sources(id) ON DELETE CASCADE,
-        value     TEXT NOT NULL,
-        PRIMARY KEY (source_id, value)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_blocklist_entries_value ON blocklist_entries (value)",
+    _BLOCKLIST_SOURCES_SQL,
+    _BLOCKLIST_ENTRIES_SQL,
+    _BLOCKLIST_INDEX_SQL,
     "CREATE INDEX IF NOT EXISTS idx_emails_account_folder ON emails (account_id, folder)",
     "CREATE INDEX IF NOT EXISTS idx_emails_account_processed ON emails (account_id, processed)",
     "CREATE INDEX IF NOT EXISTS idx_logs_email_id ON logs (email_id)",
@@ -227,12 +234,11 @@ def _migrate_v4_to_v5(conn):
     logger.info("Migration v4 to v5 complete")
 
 def _apply_v6(conn):
-    # Conditional GET state and the last error per feed.
+    # Conditional GET state and the last error per feed. The built-in feeds
+    # are seeded by _apply_v8, once the table takes every kind.
     _add_column(conn, "blocklist_sources", "etag", "TEXT")
     _add_column(conn, "blocklist_sources", "last_modified", "TEXT")
     _add_column(conn, "blocklist_sources", "last_error", "TEXT")
-    from boxwatchr.blocklists import seed_builtin_sources
-    seed_builtin_sources(conn)
 
 def _migrate_v5_to_v6(conn):
     logger.info("Migrating database schema from v5 to v6 (blocklist feed state, built-in feeds)")
@@ -256,6 +262,88 @@ def _migrate_v6_to_v7(conn):
     )
     logger.info("Migration v6 to v7 complete")
 
+def _widen_blocklist_kinds(conn):
+    # SQLite can't change a CHECK constraint, so a blocklist_sources table
+    # that predates url_host is rebuilt to accept it. Renaming the parent
+    # first points the old entries at the old table, so dropping both
+    # never cascades into the new ones.
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'blocklist_sources'"
+    ).fetchone()[0]
+    if "url_host" in sql:
+        return
+    conn.execute("ALTER TABLE blocklist_entries RENAME TO blocklist_entries_old")
+    conn.execute("ALTER TABLE blocklist_sources RENAME TO blocklist_sources_old")
+    conn.execute(_BLOCKLIST_SOURCES_SQL)
+    _apply_v6(conn)
+    conn.execute(_BLOCKLIST_ENTRIES_SQL)
+    columns = ", ".join(row[1] for row in conn.execute("PRAGMA table_info(blocklist_sources_old)"))
+    conn.execute("INSERT INTO blocklist_sources (%s) SELECT %s FROM blocklist_sources_old"  # noqa: S608 - our own column names
+                 % (columns, columns))
+    conn.execute("INSERT INTO blocklist_entries (source_id, value) SELECT source_id, value FROM blocklist_entries_old")
+    conn.execute("DROP TABLE blocklist_entries_old")
+    conn.execute("DROP TABLE blocklist_sources_old")
+    conn.execute(_BLOCKLIST_INDEX_SQL)
+
+def _apply_v8(conn):
+    _add_column(conn, "presets", "rules", "TEXT NOT NULL DEFAULT '[]'")
+    _add_column(conn, "presets", "risk", "TEXT NOT NULL DEFAULT 'medium'")
+    _add_column(conn, "presets", "notes", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "presets", "requires", "TEXT NOT NULL DEFAULT '[]'")
+    _add_column(conn, "accounts", "report_spam_folder", "TEXT")
+    _add_column(conn, "accounts", "report_ham_folder", "TEXT")
+    _add_column(conn, "accounts", "report_blocklist", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "accounts", "api_token_hash", "TEXT")
+    _add_column(conn, "accounts", "api_token_hint", "TEXT")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS report_state (
+            account_id  TEXT NOT NULL REFERENCES accounts(id),
+            folder      TEXT NOT NULL,
+            uidvalidity INTEGER,
+            last_uid    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, folder)
+        )
+    """)
+    _widen_blocklist_kinds(conn)
+    from boxwatchr.blocklists import seed_builtin_sources
+    seed_builtin_sources(conn)
+    _convert_preset_overrides(conn)
+
+def _convert_preset_overrides(conn):
+    # Old overrides are action lists; turn them into {"destination", "mode"}.
+    # One that neither moved nor flagged did nothing and is dropped.
+    from boxwatchr.presets import override_json, parse_override
+    rows = conn.execute(
+        "SELECT ap.account_id, ap.preset_id, ap.actions_override, p.name FROM account_presets ap"
+        " LEFT JOIN presets p ON p.id = ap.preset_id WHERE ap.actions_override IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            if isinstance(json.loads(row["actions_override"]), dict):
+                continue
+        except ValueError:
+            pass
+        parsed = parse_override(row["actions_override"], "preset '%s' on account %s"
+                                % (row["name"] or row["preset_id"], row["account_id"]))
+        conn.execute(
+            "UPDATE account_presets SET actions_override = ? WHERE account_id = ? AND preset_id = ?",
+            (override_json(parsed["destination"], parsed["mode"]) if parsed else None,
+             row["account_id"], row["preset_id"])
+        )
+
+def _migrate_v7_to_v8(conn):
+    logger.info("Migrating database schema from v7 to v8 (preset rules, report folders, API tokens, link host feeds)")
+    _apply_v8(conn)
+    # Each preset's patterns and default actions become its one rule. The
+    # old columns stay but are not read.
+    from boxwatchr.presets import preset_rules
+    rows = conn.execute("SELECT id, name, patterns, default_actions FROM presets WHERE rules = '[]'").fetchall()
+    for row in rows:
+        converted = preset_rules({k: row[k] for k in row.keys()})
+        if converted:
+            conn.execute("UPDATE presets SET rules = ? WHERE id = ?", (json.dumps(converted), row["id"]))
+    logger.info("Migration v7 to v8 complete")
+
 _MIGRATIONS = [
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
@@ -263,6 +351,7 @@ _MIGRATIONS = [
     (5, _migrate_v4_to_v5),
     (6, _migrate_v5_to_v6),
     (7, _migrate_v6_to_v7),
+    (8, _migrate_v7_to_v8),
 ]
 
 def _create_schema(conn):
@@ -397,7 +486,8 @@ def _create_schema(conn):
         conn.execute(statement)
     _apply_v6(conn)
     _apply_v7(conn)
-    logger.debug("Folder state and blocklist tables created")
+    _apply_v8(conn)
+    logger.debug("Folder state, blocklist and report tables created")
 
     from boxwatchr.presets import seed_presets
     seed_presets(conn)
@@ -1070,7 +1160,7 @@ def verify():
 
             expected_tables = {
                 "accounts", "rules", "emails", "logs", "config", "presets", "account_presets",
-                "account_lists", "folder_state", "blocklist_sources", "blocklist_entries",
+                "account_lists", "folder_state", "blocklist_sources", "blocklist_entries", "report_state",
             }
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             found_tables = {row["name"] for row in rows}
@@ -1359,6 +1449,8 @@ def delete_account(account_id):
         with _db() as conn:
             conn.execute("DELETE FROM account_lists WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM folder_state WHERE account_id = ?", (account_id,))
+            conn.execute("DELETE FROM report_state WHERE account_id = ?", (account_id,))
+            conn.execute("DELETE FROM config WHERE key = ?", (ACCOUNT_SPAM_FOLDER_KEY % account_id,))
             conn.execute("DELETE FROM account_presets WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM rules WHERE account_id = ?", (account_id,))
             conn.execute("UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE account_id = ?)", (account_id,))
@@ -1477,12 +1569,22 @@ def get_preset(preset_id):
         logger.error("Failed to fetch preset %s: %s", preset_id, e)
         return None
 
+def _json_text(value, default="[]"):
+    if value is None:
+        return default
+    return value if isinstance(value, str) else json.dumps(value)
+
 def upsert_preset(preset_id, name, description, category, patterns_json, default_actions_json, built_in=0, version=1):
+    # Old call shape: one rule made of patterns and default actions.
+    from boxwatchr.presets import preset_rules
+    rules_json = json.dumps(preset_rules({
+        "name": name, "patterns": patterns_json, "default_actions": default_actions_json,
+    }))
     try:
         with _db() as conn:
             conn.execute("""
-                INSERT INTO presets (id, name, description, category, patterns, default_actions, built_in, version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO presets (id, name, description, category, patterns, default_actions, built_in, version, rules)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
@@ -1490,11 +1592,52 @@ def upsert_preset(preset_id, name, description, category, patterns_json, default
                     patterns = excluded.patterns,
                     default_actions = excluded.default_actions,
                     built_in = excluded.built_in,
-                    version = excluded.version
-            """, (preset_id, name, description, category, patterns_json, default_actions_json, int(built_in), version))
+                    version = excluded.version,
+                    rules = excluded.rules
+            """, (preset_id, name, description, category, patterns_json, default_actions_json, int(built_in), version,
+                  rules_json))
             conn.commit()
     except sqlite3.Error as e:
         logger.error("Failed to upsert preset %s: %s", preset_id, e)
+        raise
+
+def insert_preset(name, description="", category="custom", rules=None, risk="medium", notes="", requires=None):
+    """Create a user preset. rules and requires are lists or JSON. Returns the new id."""
+    preset_id = str(uuid.uuid4())
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO presets (id, name, description, category, rules, risk, notes, requires, built_in, version)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1)",
+                (preset_id, name, description or "", category or "custom", _json_text(rules), risk or "medium",
+                 notes or "", _json_text(requires))
+            )
+            conn.commit()
+    except sqlite3.Error as e:
+        logger.error("Failed to insert preset %s: %s", name, e)
+        raise
+    return preset_id
+
+def update_preset(preset_id, name=None, description=None, category=None, rules=None, risk=None, notes=None,
+                  requires=None):
+    """Change the given fields of a preset; None keeps a field as it is."""
+    try:
+        with _db() as conn:
+            conn.execute("""
+                UPDATE presets SET
+                    name = COALESCE(?, name),
+                    description = COALESCE(?, description),
+                    category = COALESCE(?, category),
+                    rules = COALESCE(?, rules),
+                    risk = COALESCE(?, risk),
+                    notes = COALESCE(?, notes),
+                    requires = COALESCE(?, requires)
+                WHERE id = ?
+            """, (name, description, category, None if rules is None else _json_text(rules), risk, notes,
+                  None if requires is None else _json_text(requires), preset_id))
+            conn.commit()
+    except sqlite3.Error as e:
+        logger.error("Failed to update preset %s: %s", preset_id, e)
         raise
 
 def delete_preset(preset_id):
@@ -1536,43 +1679,167 @@ def set_account_preset(account_id, preset_id, enabled, actions_override=None):
         logger.error("Failed to set account preset %s/%s: %s", account_id, preset_id, e)
         raise
 
-def sync_preset_rules(account_id, preset_row, enabled, actions_override=None):
-    """Create, update or remove the rule generated from a preset for one
-    account. An existing rule is updated in place, so it keeps its position
-    and the user's enabled / continue choices instead of jumping to the end."""
-    from boxwatchr.presets import expand_preset_to_rule
-    preset_id = preset_row["id"]
+def _sync_preset_rules(conn, account_id, preset, enabled, actions_override, account_ctx):
+    from boxwatchr.presets import expand_preset
+    existing = conn.execute(
+        "SELECT id, name, position FROM rules WHERE account_id = ? AND preset_id = ? ORDER BY position ASC",
+        (account_id, preset["id"])
+    ).fetchall()
+    wanted, skipped = expand_preset(preset, actions_override, account_ctx, account_id) if enabled else ([], [])
+
+    # A rule with the same name keeps its row, then the rest are reused in
+    # order. Reused rows keep their id, position and the user's enabled /
+    # continue choices.
+    by_name = {}
+    for row in existing:
+        by_name.setdefault(row["name"], row)
+    pairs = []
+    used = set()
+    for rule in wanted:
+        row = by_name.get(rule["name"])
+        if row is not None and row["id"] not in used:
+            used.add(row["id"])
+            pairs.append([rule, row])
+        else:
+            pairs.append([rule, None])
+    spare = [row for row in existing if row["id"] not in used]
+    for pair in pairs:
+        if pair[1] is None and spare:
+            pair[1] = spare.pop(0)
+
+    new = []
+    for rule, row in pairs:
+        values = (rule["name"], rule["match"], json.dumps(rule["conditions"]), json.dumps(rule["actions"]))
+        if row is None:
+            new.append((rule, values))
+        else:
+            conn.execute("UPDATE rules SET name = ?, match = ?, conditions = ?, actions = ? WHERE id = ?",
+                         values + (row["id"],))
+    if spare:
+        conn.executemany("DELETE FROM rules WHERE id = ?", [(row["id"],) for row in spare])
+        _renumber_rule_positions(conn, account_id)
+    if new:
+        kept = [row["position"] for _rule, row in pairs if row is not None]
+        if kept:
+            # Right after the preset's other rules, so the preset stays in one block.
+            after = max(kept)
+            conn.execute("UPDATE rules SET position = position + ? WHERE account_id = ? AND position > ?",
+                         (len(new), account_id, after))
+        else:
+            after = conn.execute(
+                "SELECT COALESCE(MAX(position), 0) FROM rules WHERE account_id = ?", (account_id,)
+            ).fetchone()[0]
+        for offset, (rule, values) in enumerate(new, start=1):
+            conn.execute(
+                "INSERT INTO rules (id, account_id, position, name, match, conditions, actions, continue_processing,"
+                " preset_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), account_id, after + offset) + values
+                + (int(rule["continue_processing"]), preset["id"])
+            )
+    return skipped
+
+def sync_preset_rules(account_id, preset_row, enabled, actions_override=None, account_ctx=None):
+    """Create, update or remove the rules generated from a preset for one
+    account. Existing rules are updated in place, so they keep their
+    position and the user's enabled / continue choices instead of jumping
+    to the end. account_ctx holds the placeholder values (presets.
+    account_context); without it the remembered spam folder is used.
+    Returns a message per rule skipped for a missing placeholder value."""
+    if enabled and account_ctx is None:
+        from boxwatchr.presets import account_context
+        account = get_account(account_id)
+        account_ctx = account_context(account) if account is not None else {}
     try:
         with _db() as conn:
             with _transaction(conn):
-                existing = conn.execute(
-                    "SELECT id FROM rules WHERE account_id = ? AND preset_id = ? ORDER BY position ASC",
-                    (account_id, preset_id)
-                ).fetchall()
-                if not enabled:
-                    if existing:
-                        conn.execute("DELETE FROM rules WHERE account_id = ? AND preset_id = ?", (account_id, preset_id))
-                        _renumber_rule_positions(conn, account_id)
-                    return
-                rule = expand_preset_to_rule(dict(preset_row), actions_override=actions_override)
-                values = (rule["name"], rule["match"], json.dumps(rule["conditions"]), json.dumps(rule["actions"]))
-                if not existing:
-                    position = conn.execute(
-                        "SELECT COALESCE(MAX(position), 0) + 1 FROM rules WHERE account_id = ?", (account_id,)
-                    ).fetchone()[0]
-                    conn.execute(
-                        "INSERT INTO rules (id, account_id, position, name, match, conditions, actions, preset_id)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (str(uuid.uuid4()), account_id, position) + values + (preset_id,)
-                    )
-                    return
-                conn.execute(
-                    "UPDATE rules SET name = ?, match = ?, conditions = ?, actions = ? WHERE id = ?",
-                    values + (existing[0]["id"],)
-                )
-                if len(existing) > 1:
-                    conn.executemany("DELETE FROM rules WHERE id = ?", [(r["id"],) for r in existing[1:]])
-                    _renumber_rule_positions(conn, account_id)
+                return _sync_preset_rules(conn, account_id, dict(preset_row), enabled, actions_override, account_ctx)
     except sqlite3.Error as e:
-        logger.error("Failed to sync preset %s rules for account %s: %s", preset_id, account_id, e)
+        logger.error("Failed to sync preset %s rules for account %s: %s", preset_row["id"], account_id, e)
         raise
+
+def refresh_builtin_presets(contexts):
+    """Write new or newer built-in presets and re-sync the accounts where
+    one of them is on, in one transaction. contexts maps account ids to
+    their placeholder values. Returns (changed preset ids, re-synced account ids)."""
+    from boxwatchr.presets import seed_presets
+    synced = set()
+    try:
+        with _db() as conn:
+            with _transaction(conn):
+                changed = seed_presets(conn)
+                for preset_id in changed:
+                    preset = dict(conn.execute("SELECT * FROM presets WHERE id = ?", (preset_id,)).fetchone())
+                    on = conn.execute(
+                        "SELECT account_id, actions_override FROM account_presets WHERE preset_id = ? AND enabled = 1",
+                        (preset_id,)
+                    ).fetchall()
+                    for row in on:
+                        _sync_preset_rules(conn, row["account_id"], preset, True, row["actions_override"],
+                                           contexts.get(row["account_id"]))
+                        synced.add(row["account_id"])
+    except sqlite3.Error as e:
+        logger.error("Failed to refresh the built-in presets: %s", e)
+        raise
+    return changed, sorted(synced)
+
+
+# ---------------------------------------------------------------------------
+# Reporting: report folders, API tokens, folder positions
+# ---------------------------------------------------------------------------
+
+def set_account_report_settings(account_id, spam_folder, ham_folder, blocklist=True):
+    """Report folders of an account ("" turns one off, NULL means never
+    set) and whether reported senders go on its block / allow list."""
+    with _db() as conn:
+        conn.execute(
+            "UPDATE accounts SET report_spam_folder = ?, report_ham_folder = ?, report_blocklist = ? WHERE id = ?",
+            (spam_folder, ham_folder, int(bool(blocklist)), account_id)
+        )
+        conn.commit()
+
+update_account_report_settings = set_account_report_settings
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def set_api_token(account_id, token):
+    """Store the SHA-256 of an API token and its last four characters.
+    None revokes the token. The token itself is never stored."""
+    with _db() as conn:
+        conn.execute(
+            "UPDATE accounts SET api_token_hash = ?, api_token_hint = ? WHERE id = ?",
+            (_token_hash(token) if token else None, token[-4:] if token else None, account_id)
+        )
+        conn.commit()
+
+def find_account_by_token(token):
+    """The account row an API token belongs to, or None."""
+    if not token:
+        return None
+    wanted = _token_hash(token)
+    with _db() as conn:
+        rows = conn.execute("SELECT * FROM accounts WHERE api_token_hash IS NOT NULL").fetchall()
+    found = None
+    for row in rows:
+        if hmac.compare_digest(row["api_token_hash"], wanted):
+            found = row
+    return found
+
+def get_report_state(account_id, folder):
+    """(uidvalidity, last_uid) of a report folder, or None before the first poll."""
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT uidvalidity, last_uid FROM report_state WHERE account_id = ? AND folder = ?",
+            (account_id, folder)
+        ).fetchone()
+    return (row["uidvalidity"], row["last_uid"]) if row else None
+
+def set_report_state(account_id, folder, uidvalidity, last_uid):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO report_state (account_id, folder, uidvalidity, last_uid) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(account_id, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity,"
+            " last_uid = excluded.last_uid",
+            (account_id, folder, uidvalidity, last_uid)
+        )
+        conn.commit()

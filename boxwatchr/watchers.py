@@ -9,7 +9,7 @@ import imaplib
 import threading
 import time
 from datetime import datetime, timezone
-from boxwatchr import config, crypto, database, imap, rules
+from boxwatchr import config, crypto, database, imap, presets, reports, rules
 from boxwatchr.imap import FatalImapError
 from boxwatchr.logger import get_logger
 
@@ -129,11 +129,18 @@ class AccountWatcher:
             logger.info("[%s] All rule destination folders exist again", self.account_name)
         self.missing_destinations = missing
 
+    def _preset_folders(self, client, folder_names):
+        try:
+            return presets.ensure_preset_folders(self.account_id, client, folder_names)
+        except Exception as e:
+            logger.warning("[%s] Could not create a folder a preset moves mail to: %s", self.account_name, e)
+            return folder_names
+
     def _rescan(self, scan, reprocess, client, uidvalidity):
         self._set(state="scanning")
         try:
             # Folders created or rules changed since the connect.
-            self._refresh_destinations(imap.list_folder_names(client))
+            self._refresh_destinations(self._preset_folders(client, imap.list_folder_names(client)))
             current_uids = scan(client, self.account, uidvalidity=uidvalidity, stop_event=self._stop_event)
             # Retry failed actions / rspamd outages between reconnects too.
             # Dry-run rows stay pending on purpose, so skip them there.
@@ -163,6 +170,11 @@ class AccountWatcher:
                 rules.load_rules(self.account_id)
                 client = imap.connect(account=account)
                 folder_names = imap.list_folder_names(client)
+                try:
+                    presets.check_spam_folder(account, client, folder_names)
+                except Exception as e:
+                    logger.warning("[%s] Could not check the spam folder for the presets: %s", self.account_name, e)
+                folder_names = self._preset_folders(client, folder_names)
                 if folder not in folder_names:
                     logger.error("[%s] Watched folder %r does not exist on the server. Watcher stopping.", self.account_name, folder)
                     self._fail("stopped", "watched folder %r not found on the server" % folder, config_error=True)
@@ -341,7 +353,16 @@ def sync():
             "Watchers synced: %s started, %s stopped, %s restarted",
             len(actions["started"]), len(actions["stopped"]), len(actions["restarted"])
         )
+    _sync_reports()
     return actions
+
+
+def _sync_reports():
+    # Report folders hang off the same account settings.
+    try:
+        reports.sync()
+    except Exception as e:
+        logger.error("Could not sync the report folder watchers: %s", e)
 
 
 def restart(account_id):
@@ -353,10 +374,10 @@ def restart(account_id):
             old = _watchers.pop(account_id, None)
         if old is not None:
             _stop([old], SYNC_JOIN_TIMEOUT)
-        if account is None:
-            return False
-        _start_unless_running(old, account)
-        return True
+        if account is not None:
+            _start_unless_running(old, account)
+    _sync_reports()
+    return account is not None
 
 
 def stop_all(timeout=10.0):

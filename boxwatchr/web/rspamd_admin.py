@@ -7,13 +7,46 @@ _NUMBER_FIELDS = ("reject", "add_header", "greylist", "min_learns", "spam_thresh
 # Lua runs with rspamd's privileges and .include pulls in arbitrary files.
 _FORBIDDEN_CONTENT = re.compile(r"\.include|lua_script|rspamd_config", re.IGNORECASE)
 
+# Saved secrets are never sent back to the browser; an empty field keeps them.
+_SECRET_KEYS = ("apikey", "auth_string")
+
+
+def _antivirus_form(form):
+    """Antivirus settings from the form, checked by rspamd_admin.save_settings."""
+    stored = rspamd_admin.load_settings()["antivirus"]
+    av = {}
+    for scanner, defaults in rspamd_admin.ANTIVIRUS_DEFAULTS.items():
+        entry = {}
+        for key, default in defaults.items():
+            name = "av_%s_%s" % (scanner, key)
+            if isinstance(default, bool):
+                entry[key] = form.get(name) == "1"
+                continue
+            entry[key] = form.get(name, "").strip()
+            if not entry[key] and key in _SECRET_KEYS:
+                entry[key] = stored[scanner][key]
+        av[scanner] = entry
+    return av
+
+
+def _secret_hint(value):
+    """Placeholder for a saved secret: never the secret itself, at most its last four characters."""
+    if not value:
+        return ""
+    return "saved, ends in ...%s" % value[-4:] if len(value) >= 12 else "saved"
+
 
 def _render(code=200, settings=None, errors=(), result=None, editor=None):
+    saved = rspamd_admin.load_settings()
     return render_template(
         "rspamd.html",
         status=rspamd_admin.get_status(),
         dns_ok=netcheck.dns_status(),
-        settings=settings or rspamd_admin.load_settings(),
+        settings=settings or saved,
+        secret_hints={"%s_%s" % (scanner, key): _secret_hint(value)
+                      for scanner, entry in saved["antivirus"].items()
+                      for key, value in entry.items() if key in _SECRET_KEYS},
+        icap_products=rspamd_admin.ICAP_PRODUCTS,
         rbl_names=rspamd_admin.RBL_NAMES,
         files=rspamd_admin.list_custom_files(),
         local_d=config.RSPAMD_LOCAL_D,
@@ -59,11 +92,15 @@ def rspamd_settings_save():
     raw["check_balance"] = request.form.get("check_balance") == "1"
     enabled = set(request.form.getlist("rbl"))
     raw["disabled_rbls"] = [name for name in rspamd_admin.RBL_NAMES if name not in enabled]
+    raw["antivirus"] = _antivirus_form(request.form)
 
     ok, errors, output = rspamd_admin.save_settings(raw)
     if not ok:
         result = _result("Configuration test", False, output) if output else None
         return _render(400, settings=raw, errors=errors, result=result)
+    for name in rspamd_admin.foreign_scanner_files():
+        flash("%s in local.d was not written by boxwatchr, so it was left alone. The scanners on this page "
+              "are not used until you remove it." % name, "warning")
     if not rspamd_admin.configtest_available():
         flash("Settings saved. %s" % output, "warning")
     else:

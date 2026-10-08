@@ -1,9 +1,13 @@
 {% extends "app.html" %}
+{% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Preset actions / {{ preset.name }}{% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
+<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
+    <div class="d-flex align-items-center gap-3 flex-wrap">
+        <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions</h1>
+        <span class="badge account-badge"><i class="bi bi-person-fill me-1"></i>{{ account_name }}</span>
+    </div>
     <a href="/presets" class="btn btn-link btn-sm">back to presets</a>
 </div>
 
@@ -15,8 +19,8 @@
 
 <div class="card mb-3">
     <div class="card-body">
-        <h2 class="h6 fw-semibold">Default actions for this preset</h2>
-        <pre class="bg-body-tertiary p-2 small mb-0"><code>{{ default_actions_json }}</code></pre>
+        <h2 class="h6 fw-semibold">Rules of this preset</h2>
+        {{ rule_list(rules, action_labels) }}
     </div>
 </div>
 
@@ -24,25 +28,27 @@
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
 
+    {% if default_destination %}
     <div class="mb-3">
-        <label class="form-label fw-semibold">Move destination</label>
-        <select name="destination" class="form-select">
-            <option value="">(as written in the JSON below)</option>
-            {% for f in folders %}
-            <option value="{{ f }}"{% if f == current_destination %} selected{% endif %}>{{ f }}</option>
+        <label class="form-label fw-semibold" for="destination">Move destination</label>
+        <select name="destination" id="destination" class="form-select">
+            <option value="">{{ default_destination_label }} (default)</option>
+            {% for f in destinations %}
+            <option value="{{ f }}"{% if f == current.destination %} selected{% endif %}>{{ f }}</option>
             {% endfor %}
         </select>
-        <div class="form-text">{% if folders %}Applies to every move action below.{% else %}Could not read the folder list from the server.{% endif %}</div>
+        <div class="form-text">{% if folders %}Every move of this preset goes there.{% else %}Could not read the folder list from the server.{% endif %}</div>
     </div>
+    {% endif %}
 
-    <div class="mb-3">
-        <label class="form-label fw-semibold">Override for this account</label>
-        <textarea name="actions_json" class="form-control font-monospace" rows="10">{{ actions_json }}</textarea>
-        <div class="form-text">JSON array of action objects. Same shape as a rule's actions.</div>
+    <div class="form-check mb-3">
+        <input class="form-check-input" type="checkbox" name="flag_only" value="1" id="flag_only"{% if current.mode == "flag_only" %} checked{% endif %}>
+        <label class="form-check-label" for="flag_only">Flag only, never move or learn</label>
+        <div class="form-text">Matching mail is flagged and stays where it is, and rspamd is not trained with it.</div>
     </div>
 
     <div class="d-flex gap-2">
-        <button type="submit" class="btn btn-primary btn-sm">Save override</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save</button>
         {% if has_override %}
         <button type="submit" name="clear" value="1" class="btn btn-outline-secondary btn-sm">Reset to default</button>
         {% endif %}

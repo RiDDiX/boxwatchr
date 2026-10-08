@@ -1,10 +1,12 @@
 """Remote blocklist feeds.
 
 Sources live in the blocklist_sources table, their entries in
-blocklist_entries. The rule engine reads the entries through
-database.get_blocklist_hits (sender_in_blocklist /
+blocklist_entries. The rule engine reads the domain and sender entries
+through database.get_blocklist_hits (sender_in_blocklist /
 sender_domain_in_blocklist), and write_maps() publishes the enabled feeds to
 rspamd as multimap files so rspamd scores them as BW_BLOCKLIST_* symbols.
+Link host feeds (url_host) only go to rspamd, which checks the hosts of the
+links in the body against them.
 """
 
 import ipaddress
@@ -25,7 +27,7 @@ from boxwatchr.rspamd_admin import MANAGED_HEADER, write_atomic
 
 logger = get_logger("boxwatchr.blocklists")
 
-KINDS = ("domain", "sender")
+KINDS = ("domain", "sender", "url_host")
 MAX_ENTRIES = 300000
 MAX_BYTES = 20 * 1024 * 1024
 FETCH_TIMEOUT = 60
@@ -36,38 +38,58 @@ RETRY_AFTER_ERROR = timedelta(hours=1)
 
 DOMAIN_MAP = "blocklist_domains.map"
 SENDER_MAP = "blocklist_senders.map"
+URLHOST_MAP = "blocklist_urlhosts.map"
 MULTIMAP_FILE = "multimap.conf"
 
-BUILTIN_SOURCES = (
-    {
-        "id": "builtin-disposable",
-        "name": "Disposable email domains",
-        "url": "https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/main/disposable_email_blocklist.conf",
-        "enabled": 1,
-    },
-    {
-        "id": "builtin-sfs-toxic",
-        "name": "StopForumSpam toxic domains",
-        "url": "https://www.stopforumspam.com/downloads/toxic_domains_whole.txt",
-        "enabled": 1,
-    },
-    {
-        "id": "builtin-burner",
-        "name": "Burner email providers (wesbos)",
-        "url": "https://raw.githubusercontent.com/wesbos/burner-email-providers/master/emails.txt",
-        "enabled": 0,
-    },
-    {
-        "id": "builtin-disposable-extended",
-        "name": "Disposable email domains, extended (disposable/disposable-email-domains)",
-        "url": "https://raw.githubusercontent.com/disposable/disposable-email-domains/master/domains.txt",
-        "enabled": 0,
-    },
+
+def _builtin(source_id, name, url, kind="domain", enabled=1, refresh_hours=24, note=""):
+    return {"id": source_id, "name": name, "url": url, "kind": kind, "enabled": enabled,
+            "refresh_hours": refresh_hours, "note": note}
+
+
+BUILT_IN_SOURCES = (
+    _builtin("builtin-disposable", "Disposable email domains",
+             "https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/main/disposable_email_blocklist.conf"),
+    _builtin("builtin-sfs-toxic", "StopForumSpam toxic domains",
+             "https://www.stopforumspam.com/downloads/toxic_domains_whole.txt"),
+    _builtin("builtin-burner", "Burner email providers (wesbos)",
+             "https://raw.githubusercontent.com/wesbos/burner-email-providers/master/emails.txt", enabled=0),
+    _builtin("builtin-disposable-extended",
+             "Disposable email domains, extended (disposable/disposable-email-domains)",
+             "https://raw.githubusercontent.com/disposable/disposable-email-domains/master/domains.txt", enabled=0),
+    _builtin("builtin-blackbook", "Blackbook malware domains (stamparm)",
+             "https://raw.githubusercontent.com/stamparm/blackbook/master/blackbook.txt"),
+    _builtin("builtin-blp-scam", "Block List Project scam domains",
+             "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt", enabled=0),
+    _builtin("builtin-urlhaus", "URLhaus malware link hosts (abuse.ch)",
+             "https://urlhaus.abuse.ch/downloads/hostfile/", kind="url_host", refresh_hours=6),
+    _builtin("builtin-phishing-army", "Phishing Army link hosts",
+             "https://phishing.army/download/phishing_army_blocklist.txt", kind="url_host", enabled=0,
+             note="Licensed CC BY-NC 4.0: free for non-commercial use only."),
+    _builtin("builtin-threatfox", "ThreatFox malware link hosts (abuse.ch)",
+             "https://threatfox.abuse.ch/downloads/hostfile/", kind="url_host", enabled=0),
+)
+BUILTIN_SOURCES = BUILT_IN_SOURCES
+
+# Shared hosting and cloud domains: a feed listing one of these (or a host
+# under it) would block everybody who uses that service, so those entries
+# are dropped. Bare TLDs and IP addresses are never entries either.
+SKIP_SUFFIXES = (
+    "github.io", "amazonaws.com", "blogspot.com", "web.app", "000webhostapp.com", "cloudfront.net",
+    "googleusercontent.com", "sharepoint.com", "windows.net", "azurewebsites.net", "herokuapp.com",
+    "wixsite.com", "weebly.com", "godaddysites.com", "pages.dev", "netlify.app", "vercel.app",
+    "firebaseapp.com", "appspot.com", "web.core.windows.net",
 )
 
 _MAP_HEADER = MANAGED_HEADER + " from the enabled blocklist feeds. Changes here are overwritten.\n"
 
 _MULTIMAP_TEMPLATE = MANAGED_HEADER + """ for the blocklist feeds. Changes here are overwritten.
+BW_BLOCKLIST_URL {
+  type = "url";
+  map = "file://%(urlhosts)s";
+  score = 6.0;
+  description = "Link host is on a boxwatchr blocklist feed";
+}
 BW_BLOCKLIST_DOMAIN {
   type = "from";
   filter = "email:domain";
@@ -121,11 +143,11 @@ def _stamp(dt):
 def seed_builtin_sources(conn):
     """Add the built-in feeds that are not there yet. Existing rows keep the
     user's enabled choice."""
-    for source in BUILTIN_SOURCES:
+    for source in BUILT_IN_SOURCES:
         conn.execute(
             "INSERT OR IGNORE INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in)"
-            " VALUES (?, ?, ?, 'domain', 'plain', ?, 24, 1)",
-            (source["id"], source["name"], source["url"], source["enabled"])
+            " VALUES (?, ?, ?, ?, 'plain', ?, ?, 1)",
+            (source["id"], source["name"], source["url"], source["kind"], source["enabled"], source["refresh_hours"])
         )
 
 
@@ -181,16 +203,25 @@ def parse_line(line):
     return value if _DOMAIN_RE.match(value) else None
 
 
+def skipped(value):
+    """True for entries no feed may block: shared hosting domains and the
+    hosts under them, and bare public suffixes such as "com" or "co.uk"."""
+    host = value.rsplit("@", 1)[-1]
+    if any(host == s or host.endswith("." + s) for s in SKIP_SUFFIXES):
+        return True
+    return not rules._tldextract(host).domain
+
+
 def parse(text, kind):
-    """Entries for one source: domains for "domain" sources, addresses for
-    "sender" sources. Returns (sorted values, truncated) where truncated is
-    True when the feed had more than MAX_ENTRIES entries."""
+    """Entries for one source: domains for "domain" and "url_host" sources,
+    addresses for "sender" sources. Returns (sorted values, truncated) where
+    truncated is True when the feed had more than MAX_ENTRIES entries."""
     want_address = kind == "sender"
     values = set()
     truncated = False
     for line in text.splitlines():
         value = parse_line(line)
-        if value is None or ("@" in value) != want_address or value in values:
+        if value is None or ("@" in value) != want_address or value in values or skipped(value):
             continue
         if len(values) >= MAX_ENTRIES:
             truncated = True
@@ -387,6 +418,7 @@ def multimap_conf():
     return _MULTIMAP_TEMPLATE % {
         "domains": os.path.join(config.RSPAMD_MAPS_DIR, DOMAIN_MAP),
         "senders": os.path.join(config.RSPAMD_MAPS_DIR, SENDER_MAP),
+        "urlhosts": os.path.join(config.RSPAMD_MAPS_DIR, URLHOST_MAP),
     }
 
 
@@ -407,8 +439,8 @@ def _write_if_changed(path, content):
 
 
 def write_maps():
-    """Publish the enabled feeds to rspamd: the domain and sender map files
-    and multimap.conf. Only changed files are rewritten. rspamd picks up map
+    """Publish the enabled feeds to rspamd: the domain, sender and link host
+    map files and multimap.conf. Only changed files are rewritten. rspamd picks up map
     changes on its own within a minute; a new or changed multimap.conf needs
     one rspamd restart. Returns True when multimap.conf was written."""
     if not os.path.isdir(config.RSPAMD_MAPS_DIR) or not os.path.isdir(config.RSPAMD_LOCAL_D):
@@ -416,7 +448,7 @@ def write_maps():
         return False
     with _maps_lock:
         try:
-            for kind, filename in (("domain", DOMAIN_MAP), ("sender", SENDER_MAP)):
+            for kind, filename in (("domain", DOMAIN_MAP), ("sender", SENDER_MAP), ("url_host", URLHOST_MAP)):
                 values = database.get_enabled_blocklist_values(kind)
                 path = os.path.join(config.RSPAMD_MAPS_DIR, filename)
                 if _write_if_changed(path, _MAP_HEADER + "".join(v + "\n" for v in values)):

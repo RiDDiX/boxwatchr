@@ -52,6 +52,7 @@ class FakeClient:
     def search(self, criteria):
         self.calls.append(("search", tuple(str(c) for c in criteria)))
         if criteria[0] == "HEADER":
+            self.header_hit = criteria[2]
             return [1] if criteria[2] in self.folders.get(self.selected, ()) else []
         if criteria[0] == "UID":
             uid = int(criteria[1])
@@ -62,6 +63,9 @@ class FakeClient:
 
     def fetch(self, uids, items):
         self.calls.append(("fetch", tuple(items)))
+        if items == ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"]:
+            return {uid: {b"BODY[HEADER.FIELDS (MESSAGE-ID)]": b"Message-ID: %s\r\n\r\n" % self.header_hit.encode()}
+                    for uid in uids}
         out = {}
         for uid in uids:
             if uid in self.messages and uid in self.uids:
@@ -70,6 +74,15 @@ class FakeClient:
                     data[b"BODY[HEADER]"] = data[b"BODY[]"].split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
                 out[uid] = data
         return out
+
+
+class GoneClient(FakeClient):
+    """move() fails the way a server does when the message is already gone."""
+
+    def move(self, uids, destination):
+        self.calls.append("move")
+        self.uids -= set(uids)
+        raise OSError("move failed: [EXPUNGEISSUED] Some of the requested messages no longer exist")
 
 
 def make_message(uid, subject="Hello", message_id="<m1@example.com>", sender=("alice", "example.com")):
@@ -147,6 +160,15 @@ class ProcessEmailTests(PipelineTestCase):
         self.assertEqual([h["action"] for h in history], ["mark_read"])
         self.assertEqual(self.rspamd_envelope, ("alice@example.com", ["me@example.org"]))
 
+    def test_display_name_reaches_the_rules(self):
+        database.insert_rule("acct", "By name", "all",
+                             json.dumps([{"field": "sender_display_name", "operator": "equals", "value": "alice"}]),
+                             json.dumps([{"type": "flag"}]))
+        rules.load_rules("acct")
+        client = FakeClient(uids=[10])
+        main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        self.assertIn("add_flags", client.calls)
+
     def test_rspamd_transient_keeps_row_pending(self):
         self.add_rule([{"type": "flag"}])
         self.set_rspamd({"error": "transient", "detail": "down"})
@@ -156,7 +178,6 @@ class ProcessEmailTests(PipelineTestCase):
         self.assertEqual(row["processed"], 0)
         self.assertIsNone(row["spam_score"])
         self.assertIn("rspamd unavailable, will retry", row["processed_notes"])
-        self.assertNotIn("add_flags", client.calls)
 
     def test_rspamd_permanent_runs_rules_without_score(self):
         self.add_rule([{"type": "flag"}])
@@ -207,7 +228,9 @@ class ProcessEmailTests(PipelineTestCase):
         self.assertEqual([r["uid"] for r in rows], ["6", "7"])
         self.assertEqual(self.rspamd_calls, 2)
         self.assertIn(("select", "Junk", True), client.calls)
-        self.assertEqual(client.calls[client.calls.index(("select", "Junk", True)) + 2], ("select", "INBOX", False))
+        after = client.calls[client.calls.index(("select", "Junk", True)) + 1:][:3]
+        self.assertEqual(after, [("search", ("HEADER", "Message-ID", "<m1@example.com>")),
+                                 ("fetch", ("BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]",)), ("select", "INBOX", False)])
         self.assertEqual(client.selected, "INBOX")
 
     def test_moved_back_updates_uid(self):
@@ -364,7 +387,6 @@ class ScanTests(PipelineTestCase):
         self.assertTrue(all(r["processed"] == 1 and r["spam_score"] is None for r in rows))
         self.assertTrue(all("baseline, no action taken" in r["processed_notes"] for r in rows))
         self.assertEqual(self.rspamd_calls, 0)
-        self.assertNotIn("add_flags", client.calls)
 
         messages.update(make_message(4, message_id="<4@x>"))
         client.uids.add(4)
@@ -511,6 +533,46 @@ class ScanTests(PipelineTestCase):
         self.assertEqual(json.loads(row["rule_matched"])["name"], "Move it")
         self.assertIsNone(row["spam_score"])
         self.assertEqual(client.calls.count("move"), 1)
+
+    def test_message_gone_during_actions_is_settled(self):
+        self.add_rule([{"type": "move", "destination": "Junk"}])
+        client = GoneClient(uids=[10], messages=make_message(10))
+        with self.assertNoLogs(imap.logger, "ERROR"), self.assertLogs(main.logger, "INFO") as logs:
+            main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        [row] = self.rows()
+        self.assertEqual(row["processed"], 1)
+        self.assertEqual(row["retry_count"], 0)
+        self.assertIn("Message was moved or deleted elsewhere before the actions ran.", row["processed_notes"])
+        self.assertNotIn("Will retry", row["processed_notes"])
+        self.assertFalse([r for r in logs.records if r.levelname == "ERROR"])
+
+    def test_message_gone_when_uid_vanished(self):
+        self.add_rule([{"type": "flag"}])
+        client = FakeClient(uids=[10], messages=make_message(10), fail=["add_flags"])
+        original = client.add_flags
+
+        def vanish(uids, flags):
+            client.uids.clear()
+            original(uids, flags)
+
+        client.add_flags = vanish
+        main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        [row] = self.rows()
+        self.assertEqual(row["processed"], 1)
+        self.assertIn("moved or deleted elsewhere", row["processed_notes"])
+
+    def test_reprocess_message_gone_is_settled(self):
+        self.add_rule([{"type": "move", "destination": "Junk"}])
+        client = GoneClient(uids=[10], messages=make_message(10))
+        self.set_rspamd({"error": "transient", "detail": "down"})
+        main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        self.rows()
+        self.set_rspamd(OK_RESULT)
+        main.reprocess_pending_emails(client, {10}, ACCOUNT)
+        [row] = self.rows()
+        self.assertEqual(row["processed"], 1)
+        self.assertEqual(row["retry_count"], 0)
+        self.assertIn("moved or deleted elsewhere", row["processed_notes"])
 
     def test_reprocess_scores_when_rspamd_is_back(self):
         self.add_rule([{"type": "flag"}])

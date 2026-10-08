@@ -134,6 +134,60 @@ class ConditionTests(unittest.TestCase):
         self.assertTrue(self.check("attachment_name", "is_empty", "true", email=no_attachments))
         self.assertFalse(self.check("attachment_name", "is_empty", "true"))
 
+    def test_contains_any(self):
+        self.assertTrue(self.check("subject", "contains_any", "nope| THERE |x"))
+        self.assertFalse(self.check("subject", "contains_any", "nope|x"))
+        self.assertTrue(self.check("subject", "not_contains_any", "nope|x"))
+        self.assertFalse(self.check("subject", "not_contains_any", "x|hello"))
+        # Symbols and extensions are whole items: "js" is not a .json file.
+        symbols = ["DMARC_POLICY_REJECT", "R_SPF_FAIL"]
+        self.assertTrue(self.check("rspamd_symbol", "contains_any", "arc_allow|dmarc_policy_reject", rspamd_symbols=symbols))
+        self.assertFalse(self.check("rspamd_symbol", "contains_any", "DMARC_POLICY", rspamd_symbols=symbols))
+        self.assertTrue(self.check("rspamd_symbol", "not_contains_any", "ARC_ALLOW|MAILLIST", rspamd_symbols=symbols))
+        self.assertFalse(self.check("rspamd_symbol", "not_contains_any", "MAILLIST|R_SPF_FAIL", rspamd_symbols=symbols))
+        json_only = dict(EMAIL, attachments=[{"name": "a.json", "extension": "json", "content_type": "application/json"}])
+        self.assertFalse(self.check("attachment_extension", "contains_any", "js|exe", email=json_only))
+        self.assertTrue(self.check("attachment_extension", "contains_any", "js|exe"))
+        self.assertTrue(self.check("attachment_extension", "not_contains_any", "zip|iso"))
+        self.assertFalse(self.check("attachment_extension", "not_contains_any", "zip|exe"))
+        self.assertTrue(self.check("attachment_name", "not_contains_any", "zip", email=dict(EMAIL, attachments=[])))
+        # Negated: no recipient may match any item.
+        self.assertTrue(self.check("recipient_domain", "contains_any", "z.net|y.org"))
+        self.assertFalse(self.check("recipient_domain", "not_contains_any", "z.net|y.org"))
+        self.assertTrue(self.check("sender_domain_root", "contains_any", "ex-ample|other"))
+        self.assertTrue(self.check("rspamd_action", "contains_any", "reject|add header", rspamd_action="add header"))
+        self.assertFalse(self.check("rspamd_action", "contains_any", "reject", rspamd_action="no action"))
+
+    def test_sender_display_name(self):
+        self.assertTrue(self.check("sender_display_name", "contains", "alice",
+                                   email=dict(EMAIL, sender_display_name="Alice Example")))
+        # Without the key it comes from the raw From header.
+        raw = "From: =?utf-8?q?Al=C3=AFce?= <alice@mail.example.com>"
+        self.assertTrue(self.check("sender_display_name", "equals", "alïce", email=dict(EMAIL, raw_headers=raw)))
+        self.assertTrue(self.check("sender_display_name", "is_empty", "true"))
+
+    def test_display_name_is_split_off_before_decoding(self):
+        cases = {
+            "From: =?utf-8?q?M=C3=BCller=2C_Hans?= <x@y.com>": "Müller, Hans",
+            "From: Müller, Hans <x@y.com>": "Müller, Hans",
+            'From: "Müller, Hans" <x@y.com>': "Müller, Hans",
+            "From: =?utf-8?b?Ym9zc0BleGFtcGxlLm9yZw==?= <evil@evil.com>": "boss@example.org",
+            "From: =?utf-8?q?boss=40example=2Eorg?= <evil@evil.com>": "boss@example.org",
+            "From: boss@example.org <evil@evil.com>": "boss@example.org",
+            "From: =?utf-8?q?CEO_=3Cceo=40example=2Eorg=3E?= <evil@evil.com>": "CEO <ceo@example.org>",
+            "From: a@b.c (Alice)": "Alice",
+            "From: Alice <a@b.c>\r\nFrom: Bob <b@c.d>": "Alice",
+            "From: <a@b.c>": "",
+            "Subject: no sender": "",
+            "": "",
+        }
+        for raw, name in cases.items():
+            self.assertEqual(rules.sender_display_name(raw), name, raw)
+
+    def test_rspamd_action_items_are_whole_values(self):
+        self.assertFalse(self.check("rspamd_action", "contains_any", "reject", rspamd_action="soft reject"))
+        self.assertTrue(self.check("rspamd_action", "contains_any", "soft reject|add header", rspamd_action="soft reject"))
+
     def test_rspamd_symbol_case_insensitive(self):
         self.assertTrue(self.check("rspamd_symbol", "contains", "dmarc_policy_reject", rspamd_symbols=["DMARC_POLICY_REJECT"]))
         self.assertTrue(self.check("rspamd_symbol", "equals", "DMARC_POLICY_REJECT", rspamd_symbols=["dmarc_policy_reject"]))
@@ -159,6 +213,16 @@ class ValidateTests(unittest.TestCase):
         self.assertIsNotNone(self.rule(conditions=[{"field": "sender_local", "operator": "equals", "value": "a.b"}]))
         # Not a normalized field, so punctuation is a fine value there.
         self.assertIsNotNone(self.rule(conditions=[{"field": "subject", "operator": "contains", "value": "!"}]))
+
+    def test_list_operators_need_items(self):
+        for value in ("|", " | ", ""):
+            self.assertIsNone(self.rule(conditions=[{"field": "subject", "operator": "contains_any", "value": value}]))
+        self.assertIsNone(self.rule(conditions=[{"field": "sender_local", "operator": "contains_any", "value": "ok|.."}]))
+        self.assertIsNotNone(self.rule(conditions=[{"field": "rspamd_symbol", "operator": "not_contains_any", "value": "A|B"}]))
+        self.assertIsNotNone(self.rule(conditions=[{"field": "sender_display_name", "operator": "contains", "value": "x"}]))
+        self.assertEqual(rules.split_items(" A | |b "), ["a", "b"])
+        self.assertIn("contains_any", rules.TEXT_OPERATORS)
+        self.assertEqual(rules.LIST_OPERATORS, ("contains_any", "not_contains_any"))
 
     def test_bad_types_are_rejected_not_raised(self):
         self.assertIsNone(rules.validate_rule("not a dict"))

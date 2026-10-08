@@ -2,8 +2,9 @@
 {% block title %}boxwatchr / Allow + Block lists{% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
+<div class="d-flex align-items-center gap-3 mb-4 flex-wrap">
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists</h1>
+    {% include "_account_switch.html" %}
 </div>
 
 <div class="card mb-3">

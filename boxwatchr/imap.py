@@ -1,5 +1,8 @@
+import imaplib
+import re
 import time
 import threading
+from email import message_from_bytes
 from imapclient import IMAPClient
 from imapclient.exceptions import LoginError
 from boxwatchr import config
@@ -11,6 +14,7 @@ IDLE_TIMEOUT = 1740  # 29 minutes, RFC 2177 recommended maximum before server-si
 RESCAN_INTERVAL = 300  # 5 minutes
 _FOLDER_CACHE_TTL = 30.0
 HEADER_FETCH_BATCH = 200
+_MESSAGE_ID_RE = re.compile(r'<[^\s(){}%*"\\<>]+>')
 
 # Server responses that mean the credentials are wrong. Anything else a
 # login can fail with (throttling, maintenance, "try again later") is
@@ -51,6 +55,22 @@ def get_folder_list(account):
 
 class FatalImapError(Exception):
     pass
+
+class MessageGone(imaplib.IMAP4.error):
+    """The message is no longer in the folder, moved or deleted elsewhere."""
+
+_GONE_MARKERS = ("expungeissued", "no longer exist", "invalid messageset", "message doesn't exist")
+
+def _raise_if_gone(client, uid, error):
+    text = str(error).lower()
+    gone = any(marker in text for marker in _GONE_MARKERS)
+    if not gone:
+        try:
+            gone = not client.search(["UID", str(uid)])
+        except Exception:
+            return
+    if gone:
+        raise MessageGone("UID %s is gone: %s" % (uid, error)) from error
 
 def is_auth_failure(error):
     text = str(error).lower()
@@ -131,6 +151,32 @@ def fetch_headers(client, uids):
         result.update(client.fetch(batch, ["BODY.PEEK[HEADER]", "RFC822.SIZE", "ENVELOPE"]))
     return result
 
+def clean_message_id(value):
+    """The Message-ID when it is one <...> token of printable ASCII without
+    spaces, quotes, parentheses, braces or IMAP wildcards, else "". Only such
+    a value is ever put into an IMAP SEARCH: a folded line or a {n} literal
+    from a crafted header would otherwise reach the server as a command."""
+    value = (value or "").strip() if isinstance(value, str) else ""
+    if len(value) <= 998 and value.isascii() and value.isprintable() and _MESSAGE_ID_RE.fullmatch(value):
+        return value
+    return ""
+
+def search_message_id(client, message_id):
+    """UIDs in the selected folder whose Message-ID is exactly message_id.
+    SEARCH HEADER matches substrings, so each hit's header is fetched and
+    compared. [] for a Message-ID clean_message_id does not accept."""
+    if not message_id or clean_message_id(message_id) != message_id:
+        return []
+    uids = client.search(["HEADER", "Message-ID", message_id])
+    if not uids:
+        return []
+    found = []
+    for uid, data in client.fetch(uids, ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"]).items():
+        block = next((v for k, v in data.items() if k.upper().startswith(b"BODY[HEADER.FIELDS")), b"")
+        if isinstance(block, bytes) and str(message_from_bytes(block).get("Message-ID") or "").strip() == message_id:
+            found.append(uid)
+    return sorted(found)
+
 def uid_exists(client, uid):
     return bool(client.search(["UID", str(uid)]))
 
@@ -147,6 +193,39 @@ def list_folder_names(client):
     except Exception as e:
         logger.error("Failed to list IMAP folders: %s", e)
         raise
+
+
+# RFC 6154 special-use flags, keyed by their lowercase form since servers
+# vary the case.
+SPECIAL_USE_FLAGS = {f.lower(): f for f in ("\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Trash")}
+
+def special_use_folders(client):
+    """{flag: folder name} for the special-use flags in the LIST response,
+    e.g. {"\\Junk": "Spam", "\\Trash": "Deleted Items"}."""
+    result = {}
+    for flags, _delim, name in client.list_folders():
+        for flag in flags or ():
+            flag = flag.decode("ascii", errors="replace") if isinstance(flag, bytes) else str(flag)
+            canonical = SPECIAL_USE_FLAGS.get(flag.lower())
+            if canonical:
+                result.setdefault(canonical, name)
+    return result
+
+def ensure_folder(client, name):
+    """Create the folder unless it exists. Returns True when it was created."""
+    if client.folder_exists(name):
+        return False
+    try:
+        client.create_folder(name)
+    except Exception:
+        # Created in the meantime by someone else is fine.
+        if client.folder_exists(name):
+            return False
+        raise
+    with _folder_cache_lock:
+        _folder_cache.clear()
+    logger.info("Created folder %s", name)
+    return True
 
 
 def get_existing_uids(client):
@@ -286,6 +365,7 @@ def flag_message(client, uid, email_id=None):
         client.add_flags([uid], [b"\\Flagged"])
         logger.debug("Flagged UID %s", uid, extra={"email_id": email_id})
     except Exception as e:
+        _raise_if_gone(client, uid, e)
         logger.error("Failed to flag UID %s: %s", uid, e, extra={"email_id": email_id})
         raise
 
@@ -298,6 +378,7 @@ def unflag_message(client, uid, email_id=None):
         client.remove_flags([uid], [b"\\Flagged"])
         logger.debug("Unflagged UID %s", uid, extra={"email_id": email_id})
     except Exception as e:
+        _raise_if_gone(client, uid, e)
         logger.error("Failed to unflag UID %s: %s", uid, e, extra={"email_id": email_id})
         raise
 
@@ -310,6 +391,7 @@ def mark_read(client, uid, email_id=None):
         client.add_flags([uid], [b"\\Seen"])
         logger.debug("Marked UID %s as read", uid, extra={"email_id": email_id})
     except Exception as e:
+        _raise_if_gone(client, uid, e)
         logger.error("Failed to mark UID %s as read: %s", uid, e, extra={"email_id": email_id})
         raise
 
@@ -322,6 +404,7 @@ def mark_unread(client, uid, email_id=None):
         client.remove_flags([uid], [b"\\Seen"])
         logger.debug("Marked UID %s as unread", uid, extra={"email_id": email_id})
     except Exception as e:
+        _raise_if_gone(client, uid, e)
         logger.error("Failed to mark UID %s as unread: %s", uid, e, extra={"email_id": email_id})
         raise
 
@@ -350,6 +433,7 @@ def move_message(client, uid, destination, email_id=None):
                 client.expunge()
         logger.debug("Moved UID %s to %s successfully", uid, destination, extra={"email_id": email_id})
     except Exception as e:
+        _raise_if_gone(client, uid, e)
         logger.error("Failed to move UID %s to %s: %s", uid, destination, e, extra={"email_id": email_id})
         raise
 

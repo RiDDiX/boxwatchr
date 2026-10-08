@@ -160,6 +160,119 @@ class SettingsTests(AdminTestCase):
         self.assertEqual(rspamd_admin.configtest()[0], None)
 
 
+class AntivirusTests(AdminTestCase):
+    KEY = "0123456789abcdef" * 4
+
+    def av(self, **scanners):
+        return form(antivirus=scanners)
+
+    def test_defaults_write_disabled_files(self):
+        files = rspamd_admin.render_files(rspamd_admin.load_settings())
+        self.assertEqual(files["antivirus.conf"], HEADER + "enabled = false;\n")
+        self.assertEqual(files["external_services.conf"], HEADER + "enabled = false;\n")
+        self.assertEqual(rspamd_admin.load_settings()["antivirus"], rspamd_admin.ANTIVIRUS_DEFAULTS)
+        self.assertEqual([p[0] for p in rspamd_admin.ICAP_PRODUCTS][-1], "custom")
+
+    def test_render_every_scanner(self):
+        settings, errors = rspamd_admin.validate_settings(self.av(
+            clamav={"enabled": True, "servers": "clamav:3310"},
+            icap={"enabled": True, "product": "eset", "servers": "10.0.0.5:1344", "scheme": ""},
+            kaspersky_se={"enabled": "on", "servers": "kse.lan:9999", "use_https": "", "auth_string": "dXNlcjpwdw=="},
+            virustotal={"enabled": True, "apikey": self.KEY, "minimum_engines": "5"},
+            metadefender={"enabled": True, "apikey": "abc123"},
+            oletools={"enabled": True, "servers": "[fd00::5]:10050"},
+        ))
+        self.assertEqual(errors, [])
+        files = rspamd_admin.render_files(settings)
+        self.assertEqual(files["antivirus.conf"], HEADER + (
+            'clamav {\n  type = "clamav";\n  servers = "clamav:3310";\n  symbol = "CLAM_VIRUS";\n'
+            "  scan_mime_parts = true;\n  max_size = 20000000;\n}\n"
+            'icap {\n  type = "icap";\n  scheme = "scan";\n  servers = "10.0.0.5:1344";\n  symbol = "ICAP_VIRUS";\n}\n'
+            'kaspersky_se {\n  type = "kaspersky_se";\n  servers = "kse.lan:9999";\n  use_https = false;\n'
+            '  symbol = "KASPERSKY_VIRUS";\n  auth_string = "dXNlcjpwdw==";\n}\n'
+            'virustotal {\n  type = "virustotal";\n  apikey = "%s";\n  minimum_engines = 5;\n}\n'
+            'metadefender {\n  type = "metadefender";\n  apikey = "abc123";\n}\n' % self.KEY
+        ))
+        self.assertEqual(files["external_services.conf"], HEADER + (
+            'oletools {\n  type = "oletools";\n  servers = "[fd00::5]:10050";\n  scan_mime_parts = true;\n'
+            '  timeout = 5.0;\n}\n'))
+        self.assertNotIn("action", files["antivirus.conf"])
+
+    def test_validation(self):
+        cases = [
+            (dict(clamav={"enabled": True, "servers": ""}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav:99999"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav:\u00b3"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav:\u0663\u0663\u0661\u0660"}), "ClamAV servers"),
+            (dict(clamav={"enabled": True, "servers": "clamav:0"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav:003310"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": 'clamav:3310"; .include "/x'}), "ClamAV servers"),
+            (dict(oletools={"enabled": False, "servers": "olefy"}), "oletools servers must be host:port"),
+            (dict(virustotal={"enabled": True, "apikey": ""}), "VirusTotal needs an API key."),
+            (dict(metadefender={"enabled": True, "apikey": 'k"; x'}), "contains characters that are not allowed"),
+            (dict(virustotal={"enabled": True, "apikey": KEY_WITH_DOLLAR}), "contains characters that are not allowed"),
+            (dict(virustotal={"enabled": True, "apikey": "k", "minimum_engines": "0"}), "minimum engines"),
+            (dict(icap={"enabled": True, "servers": "icap:1344", "product": "nope"}), "Pick an ICAP product."),
+            (dict(icap={"enabled": True, "servers": "icap:1344", "product": "custom", "scheme": ""}), "ICAP scheme"),
+            (dict(icap={"enabled": True, "servers": "icap:1344", "scheme": "av respmod;"}), "ICAP scheme"),
+        ]
+        for scanners, message in cases:
+            _settings, errors = rspamd_admin.validate_settings(self.av(**scanners))
+            self.assertTrue(any(message in e for e in errors), (scanners, errors))
+            self.assertFalse(any("k\"; x" in e or "$" in e for e in errors), errors)
+
+        # Disabled and empty is fine; the product fills in its scheme.
+        settings, errors = rspamd_admin.validate_settings(self.av(
+            virustotal={"enabled": False, "apikey": "", "minimum_engines": "many"},
+            icap={"enabled": True, "servers": "192.168.1.2:1344", "product": "c-icap"},
+        ))
+        self.assertEqual(errors, [])
+        self.assertEqual(settings["antivirus"]["icap"]["scheme"], "squidclamav")
+        self.assertEqual(settings["antivirus"]["virustotal"]["minimum_engines"], 3)
+
+    def test_scanner_files_only_when_used_or_managed(self):
+        # Nothing enabled and no file yet: none is created.
+        self.assertTrue(rspamd_admin.save_settings(form())[0])
+        self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf")))
+        self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "external_services.conf")))
+        clamav = {"enabled": True, "servers": "clamav:3310"}
+        self.assertTrue(rspamd_admin.save_settings(self.av(clamav=clamav))[0])
+        self.assertIn("clamav {", self.read("antivirus.conf"))
+        self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "external_services.conf")))
+        # A managed file is switched off again.
+        self.assertTrue(rspamd_admin.save_settings(form())[0])
+        self.assertEqual(self.read("antivirus.conf"), HEADER + "enabled = false;\n")
+
+        # The user's own file is left alone, with a warning.
+        mine = 'clamav { servers = "10.0.0.9:3310"; }\n'
+        with open(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf"), "w") as f:
+            f.write(mine)
+        with self.assertLogs("boxwatchr.rspamd_admin", "WARNING") as cm:
+            self.assertTrue(rspamd_admin.save_settings(self.av(clamav=clamav))[0])
+        self.assertTrue(any("leaving it alone" in m for m in cm.output))
+        self.assertEqual(self.read("antivirus.conf"), mine)
+        self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf.bak")))
+        self.assertEqual(rspamd_admin.foreign_scanner_files(), ["antivirus.conf"])
+        os.remove(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf"))
+        self.assertEqual(rspamd_admin.restore_managed_files(), ["antivirus.conf"])
+        self.assertIn("clamav {", self.read("antivirus.conf"))
+
+    def test_save_writes_scanners_and_never_logs_keys(self):
+        with self.assertLogs("boxwatchr.rspamd_admin", "INFO") as cm:
+            ok, errors, _output = rspamd_admin.save_settings(self.av(
+                virustotal={"enabled": True, "apikey": self.KEY}, oletools={"enabled": True, "servers": "olefy:10050"}))
+        self.assertTrue(ok, errors)
+        self.assertIn(self.KEY, self.read("antivirus.conf"))
+        self.assertIn("oletools {", self.read("external_services.conf"))
+        self.assertNotIn(self.KEY, "\n".join(cm.output))
+        self.assertTrue(any("scanners: virustotal, oletools" in m for m in cm.output))
+        self.assertEqual(rspamd_admin.load_settings()["antivirus"]["virustotal"]["apikey"], self.KEY)
+
+
+KEY_WITH_DOLLAR = "abc$HOME"
+
+
 class CustomFileTests(AdminTestCase):
     def test_names(self):
         for name in ("phishing.conf", "my_rule-2.inc", "a.b.conf"):

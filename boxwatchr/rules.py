@@ -4,6 +4,7 @@ import json
 import threading
 from email import message_from_string
 from email.header import decode_header, make_header
+from email.utils import parseaddr
 import tldextract
 from boxwatchr import config, database
 from boxwatchr.logger import get_logger
@@ -31,13 +32,21 @@ _OPPOSITE_ACTIONS = {
     "move": "keep", "keep": "move",
 }
 
-_TEXT_OPERATORS = {"equals", "not_equals", "contains", "not_contains", "is_empty"}
-_NEGATED_OPERATORS = {"not_equals", "not_contains"}
+# In the order the rule form lists them.
+TEXT_OPERATORS = ("equals", "not_equals", "contains", "not_contains", "contains_any", "not_contains_any", "is_empty")
+# The value of these is a list: "a|b|c".
+LIST_OPERATORS = ("contains_any", "not_contains_any")
+NUMERIC_OPERATORS = ("greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal")
+
+_TEXT_OPERATORS = set(TEXT_OPERATORS)
+_NEGATED_OPERATORS = {"not_equals", "not_contains", "not_contains_any"}
 _NORMALIZED_FIELDS = {
     "sender_local", "sender_domain_name", "sender_domain_root",
     "recipient_local", "recipient_domain_name", "recipient_domain_root"
 }
-_NUMERIC_OPERATORS = {"greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal"}
+_NUMERIC_OPERATORS = set(NUMERIC_OPERATORS)
+# List items are whole values here, so "js" does not match a .json attachment.
+_EXACT_ITEM_FIELDS = {"rspamd_symbol", "attachment_extension", "rspamd_action"}
 
 # Fixed header shortcuts users get in the UI dropdown. The arbitrary
 # header:<Name> form is also accepted so power users can target any header.
@@ -60,6 +69,10 @@ def _header_lookup_name(field):
     if field in _HEADER_SHORTCUTS:
         return _HEADER_SHORTCUTS[field]
     return field.split(":", 1)[1].lower()
+
+def split_items(value):
+    """The items of a contains_any / not_contains_any value, trimmed and lowercased."""
+    return [item.strip().lower() for item in str(value or "").split("|") if item.strip()]
 
 def load_rules(account_id=None):
     if account_id is None:
@@ -155,7 +168,7 @@ def validate_rule(rule):
         "sender_domain_root", "sender_domain_tld",
         "recipient", "recipient_local", "recipient_domain", "recipient_domain_name",
         "recipient_domain_root", "recipient_domain_tld",
-        "subject", "raw_headers",
+        "sender_display_name", "subject", "raw_headers",
         "attachment_name", "attachment_extension", "attachment_content_type",
         "rspamd_score", "rspamd_action", "rspamd_symbol",
         "sender_in_allowlist", "sender_in_blocklist",
@@ -249,9 +262,17 @@ def validate_rule(rule):
                 )
                 return None
 
+            items = split_items(value) if operator in LIST_OPERATORS else [value]
+            if not items:
+                logger.warning(
+                    "Rule '%s' condition %s: %s needs at least one item (a|b|c) and will be skipped",
+                    name, i + 1, operator
+                )
+                return None
+
             # These fields are compared with punctuation stripped, so a value
             # like "." would match everything (or nothing).
-            if field in _NORMALIZED_FIELDS and operator != "is_empty" and not _normalize(value):
+            if field in _NORMALIZED_FIELDS and operator != "is_empty" and not all(_normalize(item) for item in items):
                 logger.warning(
                     "Rule '%s' condition %s: value %r has no letters or digits to compare against %s and will be skipped",
                     name, i + 1, value, field
@@ -382,9 +403,13 @@ def _extract_fields(email):
 
     raw_headers_map = email.get("headers") or {}
     headers_map = {k.lower(): (v or "").lower() for k, v in raw_headers_map.items()}
+    display_name = email.get("sender_display_name")
+    if display_name is None:
+        display_name = sender_display_name(raw_headers)
 
     return {
         "sender": sender_parts["full"],
+        "sender_display_name": display_name.lower(),
         "sender_local": sender_parts["local"],
         "sender_domain": sender_parts["domain"],
         "sender_domain_name": sender_parts["domain_name"],
@@ -431,6 +456,9 @@ def _match_condition(condition, fields, rule_name):
             result = present
         elif operator in ("not_equals", "not_contains"):
             result = not present
+        elif operator in LIST_OPERATORS:
+            hit = any(item.upper() in symbols for item in split_items(value))
+            result = hit if operator == "contains_any" else not hit
         elif operator == "is_empty":
             empty = len(symbols) == 0
             result = empty if value.lower() == "true" else not empty
@@ -544,6 +572,17 @@ def _apply_operator(operator, field_value, value, field_name, rule_name):
     if operator == "is_empty":
         is_empty = field_value == ""
         return is_empty if value == "true" else not is_empty
+
+    if operator in LIST_OPERATORS:
+        items = split_items(value)
+        if field_name in _EXACT_ITEM_FIELDS:
+            hit = field_value in items
+        elif field_name in _NORMALIZED_FIELDS:
+            normalized_field = _normalize(field_value)
+            hit = any(_normalize(item) in normalized_field for item in items)
+        else:
+            hit = any(item in field_value for item in items)
+        return hit if operator == "contains_any" else not hit
 
     if field_name in _NORMALIZED_FIELDS:
         normalized_field = _normalize(field_value)
@@ -697,6 +736,58 @@ def decode_header_value(value):
         return str(make_header(decode_header(value)))
     except Exception:
         return value
+
+def header_block(raw_message):
+    """Header block as text, cut on the raw bytes. Decoding the whole block
+    joins its lines; parse_headers decodes each value on its own."""
+    if isinstance(raw_message, str):
+        raw_message = raw_message.encode("utf-8", errors="replace")
+    ends = [i for i in (raw_message.find(b"\r\n\r\n"), raw_message.find(b"\n\n")) if i >= 0]
+    block = raw_message[:min(ends)] if ends else raw_message
+    return block.decode("utf-8", errors="replace")
+
+def sender_display_name(raw_headers):
+    """Display name of the first From header of a raw header block, or "".
+    The address is split off before the name is decoded, so an encoded name
+    such as "boss@example.org" or "Mueller, Hans" stays the name. When the
+    header does not parse, the text before the last "<" is the name."""
+    try:
+        value = message_from_string(raw_headers or "").get("From")
+    except Exception:
+        return ""
+    value = str(value or "").strip()
+    name = parseaddr(value)[0]
+    if not name and "<" in value:
+        name = value[:value.rindex("<")].strip().strip('"').strip()
+    return decode_header_value(name).strip()
+
+def envelope_fields(envelope):
+    """Return (sender, subject, date_received, recipients) from an IMAP ENVELOPE."""
+    if envelope is None:
+        return "", "", "", []
+
+    sender = ""
+    if envelope.from_:
+        addr = envelope.from_[0]
+        mailbox = decode_header_value(addr.mailbox) if addr.mailbox else ""
+        host = decode_header_value(addr.host) if addr.host else ""
+        sender = "%s@%s" % (mailbox, host) if host else mailbox
+
+    subject = decode_header_value(envelope.subject)
+
+    date_received = ""
+    if envelope.date:
+        date_received = envelope.date.strftime("%Y-%m-%d %H:%M:%S")
+
+    recipients = []
+    for addr_list in (envelope.to, envelope.cc):
+        if addr_list:
+            for addr in addr_list:
+                mailbox = decode_header_value(addr.mailbox) if addr.mailbox else ""
+                host = decode_header_value(addr.host) if addr.host else ""
+                if mailbox and host:
+                    recipients.append("%s@%s" % (mailbox, host))
+    return sender, subject, date_received, recipients
 
 def parse_headers(raw_headers):
     # Names are case-insensitive. Repeated headers are joined with newlines

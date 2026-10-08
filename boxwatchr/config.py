@@ -95,25 +95,29 @@ def load():
 def reload():
     load()
 
+def account_dict(row):
+    """One accounts row as a plain dict with the decrypted password."""
+    from boxwatchr.crypto import decrypt_password
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "host": row["host"],
+        "port": int(row["port"]),
+        "username": row["username"],
+        "password": decrypt_password(row["password"]),
+        "folder": row["folder"],
+        "poll_interval": int(row["poll_interval"]),
+        "tls_mode": row["tls_mode"],
+        "enabled": row["enabled"],
+        "report_spam_folder": row["report_spam_folder"] or "",
+        "report_ham_folder": row["report_ham_folder"] or "",
+        "report_blocklist": bool(row["report_blocklist"]),
+    }
+
 def get_all_account_dicts():
     """Return all enabled accounts as plain dicts with decrypted passwords."""
     from boxwatchr.database import get_enabled_accounts
-    from boxwatchr.crypto import decrypt_password
-    accounts = []
-    for row in get_enabled_accounts():
-        accounts.append({
-            "id": row["id"],
-            "name": row["name"],
-            "host": row["host"],
-            "port": int(row["port"]),
-            "username": row["username"],
-            "password": decrypt_password(row["password"]),
-            "folder": row["folder"],
-            "poll_interval": int(row["poll_interval"]),
-            "tls_mode": row["tls_mode"],
-            "enabled": row["enabled"],
-        })
-    return accounts
+    return [account_dict(row) for row in get_enabled_accounts()]
 
 def _update_log_level():
     global LOG_LEVEL

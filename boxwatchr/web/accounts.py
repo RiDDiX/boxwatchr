@@ -1,7 +1,8 @@
+import secrets
 import uuid
 from urllib.parse import urlparse
 from flask import render_template, request, redirect, url_for, abort, session, flash
-from boxwatchr import config, imap, watchers
+from boxwatchr import config, database, imap, presets, rules, watchers
 from boxwatchr.crypto import encrypt_password
 from boxwatchr.database import get_all_accounts, get_account, upsert_account, delete_account, update_account_enabled
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _check_csrf, get_account_dict, _TLS_MODES, KEY_MISSING_MESSAGE, logger
@@ -97,6 +98,44 @@ def account_new():
     )
 
 
+def _spam_folder(row, folders):
+    # The remembered one (the watcher stores the folder flagged \Junk); never stored from here.
+    return presets.account_context(row, folders, remember=False)["spam_folder"]
+
+
+def _report_view(row, folders):
+    """Report settings for the form. Reporting is off until the user picks
+    a folder; the account's spam folder is marked (auto) in the list."""
+    return {
+        "spam_folder": row["report_spam_folder"] or "",
+        "ham_folder": row["report_ham_folder"] or "",
+        "blocklist": bool(row["report_blocklist"]),
+        "auto_folder": _spam_folder(row, folders),
+        "token_hint": row["api_token_hint"] or "",
+    }
+
+
+def _save_report_settings(account_id, form, folders, watch_folder, spam_folder):
+    """Store the report folders from the form. Returns an error message or None.
+    Skipped when the form had no folder list to choose from."""
+    if "report_spam_folder" not in form:
+        return None
+    report_spam = form.get("report_spam_folder", "").strip()
+    report_ham = form.get("report_ham_folder", "").strip()
+    chosen = [f for f in (report_spam, report_ham) if f]
+    if any(f not in folders for f in chosen):
+        return "A report folder does not exist on the server."
+    if watch_folder in chosen:
+        return "A report folder can't be the watched folder: every message in it would be reported."
+    if report_spam and report_spam == report_ham:
+        return "The spam and the not-spam report folder must differ."
+    if report_ham and report_ham == spam_folder:
+        return ("The not-spam report folder can't be the spam folder (%s): everything filed there "
+                "would be reported as not spam." % spam_folder)
+    database.set_account_report_settings(account_id, report_spam, report_ham, form.get("report_blocklist") == "1")
+    return None
+
+
 @app.route("/accounts/<account_id>/edit", methods=["GET", "POST"])
 @_require_auth
 def account_edit(account_id):
@@ -105,22 +144,8 @@ def account_edit(account_id):
         abort(404)
 
     error = None
-    account = {
-        "id": row["id"],
-        "name": row["name"],
-        "host": row["host"],
-        "port": row["port"],
-        "username": row["username"],
-        "folder": row["folder"],
-        "tls_mode": row["tls_mode"],
-        "poll_interval": row["poll_interval"],
-    }
-
-    folders = []
-    try:
-        folders = imap.get_folder_list(get_account_dict(account_id))
-    except Exception as e:
-        logger.debug("Could not list folders for account '%s': %s", row["name"], e)
+    account = _account_view(row)
+    folders = _folders(row)
 
     if request.method == "POST":
         _check_csrf()
@@ -136,6 +161,9 @@ def account_edit(account_id):
             except RuntimeError:
                 error = KEY_MISSING_MESSAGE
         if not error:
+            error = _save_report_settings(account_id, request.form, folders, account["folder"],
+                                          _spam_folder(row, folders))
+        if not error:
             upsert_account(
                 account_id=account_id,
                 name=account["name"],
@@ -149,23 +177,89 @@ def account_edit(account_id):
             )
             config.reload()
             logger.info("User updated account '%s'", account["name"])
+            if account["username"] != row["username"]:
+                _resync_presets(account_id)
             if row["enabled"]:
                 _sync_watchers("Account '%s' saved. Watcher restarted." % account["name"])
             else:
                 _sync_watchers("Account '%s' saved. It is disabled, so no watcher runs." % account["name"])
             return redirect(url_for("accounts_list"))
 
+    return _edit_page(row, account, folders, error)
+
+
+def _resync_presets(account_id):
+    # {own_address} and {own_domain} in the presets come from the user name.
+    try:
+        for message in presets.resync_account(account_id):
+            flash(message, "warning")
+        rules.load_rules(account_id)
+    except Exception as e:
+        logger.error("Could not re-sync the presets of account %s: %s", account_id, e)
+        flash("Saved, but the presets could not be updated for the new user name: %s" % e, "warning")
+
+
+def _account_view(row):
+    return {key: row[key] for key in ("id", "name", "host", "port", "username", "folder", "tls_mode", "poll_interval")}
+
+
+def _folders(row):
+    try:
+        return imap.get_folder_list(get_account_dict(row["id"]))
+    except Exception as e:
+        logger.debug("Could not list folders for account '%s': %s", row["name"], e)
+        return []
+
+
+def _edit_page(row, account, folders, error=None, new_token=None):
+    report = _report_view(row, folders)
+    if error and "report_spam_folder" in request.form:
+        report.update(spam_folder=request.form.get("report_spam_folder", ""),
+                      ham_folder=request.form.get("report_ham_folder", ""),
+                      blocklist=request.form.get("report_blocklist") == "1")
     return render_template(
         "account_form.html",
         account=account,
-        form_action=url_for("account_edit", account_id=account_id),
+        form_action=url_for("account_edit", account_id=row["id"]),
         form_title="Edit Account",
         error=error,
         folders=folders,
         tls_modes=_TLS_MODES,
         is_new=False,
+        report=report,
+        new_token=new_token,
+        report_url=request.host_url.rstrip("/") + "/api/report",
         show_logout=bool(config.WEB_PASSWORD),
     )
+
+
+@app.route("/accounts/<account_id>/token", methods=["POST"])
+@_require_auth
+@_require_csrf
+def account_token(account_id):
+    row = get_account(account_id)
+    if row is None:
+        abort(404)
+    token = secrets.token_urlsafe(32)
+    database.set_api_token(account_id, token)
+    logger.info("User generated a new API token for account '%s'", row["name"])
+    flash("New API token for '%s' created. Copy it now: it is shown only once." % row["name"], "success")
+    # Rendered, not redirected: the token is shown this once and never stored in clear.
+    row = get_account(account_id)
+    return _edit_page(row, _account_view(row), _folders(row), new_token=token)
+
+
+@app.route("/accounts/<account_id>/token/revoke", methods=["POST"])
+@_require_auth
+@_require_csrf
+def account_token_revoke(account_id):
+    row = get_account(account_id)
+    if row is None:
+        abort(404)
+    database.set_api_token(account_id, None)
+    logger.info("User revoked the API token of account '%s'", row["name"])
+    flash("API token of '%s' revoked." % row["name"], "success")
+    return redirect(url_for("account_edit", account_id=account_id))
 
 
 @app.route("/accounts/<account_id>/delete", methods=["POST"])

@@ -1,15 +1,37 @@
 {% extends "app.html" %}
+{% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Presets{% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Presets <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
+<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
+    <div class="d-flex align-items-center gap-3 flex-wrap">
+        <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Presets</h1>
+        {% include "_account_switch.html" %}
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        <form method="post" action="/presets/recommended" data-confirm="Enable every low-risk preset plus the executable attachments and DMARC presets for {{ account_name }}?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+            <button type="submit" class="btn btn-primary btn-sm">Enable recommended set</button>
+        </form>
+        <a href="/presets/new" class="btn btn-outline-secondary btn-sm">New preset</a>
+    </div>
 </div>
 
-<p class="small text-secondary mb-4">Preset packs contain ready-made filter patterns for common spam topics. Enable a preset to automatically create rules that match those patterns. You can inspect and edit the patterns in each preset.</p>
+<p class="small text-secondary mb-2">
+    Presets are ready-made rule sets. Enabling one adds its rules to this account as
+    <code>[Preset] name: rule</code>; they stay in place when the preset is updated.
+    <code>{spam_folder}</code> is this account's spam folder, found on the server.
+</p>
+<p class="small text-secondary mb-4">
+    Risk says how often a preset catches mail you wanted:
+    <span class="badge {{ risk_badges.low }}">low</span> {{ risk_hints.low }}
+    <span class="badge {{ risk_badges.medium }}">medium</span> {{ risk_hints.medium }}
+    <span class="badge {{ risk_badges.high }}">high</span> {{ risk_hints.high }}
+    The recommended set enables every low-risk built-in preset plus executable attachments and DMARC failures.
+</p>
 
-
-{% if not presets %}
+{% if not categories %}
 <div class="card">
     <div class="card-body text-center py-5">
         <p class="text-secondary mb-0">No presets available.</p>
@@ -17,52 +39,77 @@
 </div>
 {% endif %}
 
-{% set categories = {} %}
-{% for preset in presets %}
-    {% if preset.category not in categories %}
-        {% if categories.update({preset.category: []}) %}{% endif %}
-    {% endif %}
-    {% if categories[preset.category].append(preset) %}{% endif %}
-{% endfor %}
-
-{% for category, cat_presets in categories.items() %}
-<h2 class="h6 fw-semibold text-secondary text-uppercase mt-4 mb-3">{{ category }}</h2>
-{% for preset in cat_presets %}
-<div class="card mb-3">
-    <div class="card-body">
-        <div class="d-flex align-items-start justify-content-between gap-3 flex-wrap">
-            <div>
-                <div class="d-flex align-items-center gap-2 mb-1">
-                    <a href="/presets/{{ preset.id }}" class="fw-semibold text-decoration-none">{{ preset.name }}</a>
-                    {% if preset.built_in %}<span class="badge text-bg-secondary">built-in</span>{% endif %}
-                    {% if preset.enabled %}
-                    <span class="badge text-bg-success">active</span>
-                    {% endif %}
+{% for category, presets in categories.items() %}
+<h2 class="h6 fw-semibold text-secondary text-uppercase mt-4 mb-3">{{ category|replace("-", " ") }}</h2>
+<div class="row g-3">
+    {% for preset in presets %}
+    <div class="col-12 col-xl-6">
+        <div class="card h-100{% if preset.enabled %} border-success{% endif %}" data-preset="{{ preset.id }}">
+            <div class="card-body">
+                <div class="d-flex align-items-start justify-content-between gap-2">
+                    <div>
+                        <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+                            <a href="/presets/{{ preset.id }}" class="fw-semibold text-decoration-none">{{ preset.name }}</a>
+                            <span class="badge {{ risk_badges.get(preset.risk, 'text-bg-secondary') }}" title="{{ risk_hints.get(preset.risk, '') }}">{{ preset.risk }} risk</span>
+                            {% if not preset.built_in %}<span class="badge text-bg-secondary">custom</span>{% endif %}
+                            {% if preset.update_available %}<span class="badge text-bg-info" title="A newer version ships with this boxwatchr release and is installed on the next start.">update available</span>{% endif %}
+                            {% if preset.enabled %}<span class="badge text-bg-success">active</span>{% endif %}
+                        </div>
+                        <p class="small text-secondary mb-1">{{ preset.description }}</p>
+                    </div>
+                    <form method="post" action="/presets/{{ preset.id }}/toggle" class="flex-shrink-0">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                        <button type="submit" class="btn btn-sm {% if preset.enabled %}btn-outline-warning{% else %}btn-outline-success{% endif %}">
+                            {% if preset.enabled %}Disable{% else %}Enable{% endif %}
+                        </button>
+                    </form>
                 </div>
-                <p class="small text-secondary mb-1">{{ preset.description }}</p>
-                <span class="small text-secondary">{{ preset.patterns|length }} pattern(s)</span>
-            </div>
-            <div class="d-flex gap-2">
-                <form method="post" action="/presets/{{ preset.id }}/toggle">
+                {% if preset.notes %}<p class="small mb-1">{{ preset.notes }}</p>{% endif %}
+                {% for text, met in preset.requirements %}
+                <div class="small {{ 'text-secondary' if met else 'text-warning' }}"><i class="bi {{ 'bi-check-circle' if met else 'bi-exclamation-triangle' }} me-1"></i>{{ text }}</div>
+                {% endfor %}
+                <details class="mt-2">
+                    <summary class="small">{{ preset.rules|length }} rule(s)</summary>
+                    {{ rule_list(preset.rules, action_labels) }}
+                </details>
+                {% if preset.default_destination %}
+                <form method="post" action="/presets/{{ preset.id }}/destination" class="d-flex gap-2 align-items-center mt-2 flex-wrap">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-                    <button type="submit" class="btn btn-sm {% if preset.enabled %}btn-outline-warning{% else %}btn-outline-success{% endif %}">
-                        {% if preset.enabled %}Disable{% else %}Enable{% endif %}
-                    </button>
-                </form>
-                <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
-                <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Actions</a>
-                {% if not preset.built_in %}
-                <form method="post" action="/presets/{{ preset.id }}/delete" data-confirm="Delete preset {{ preset.name }}?">
-                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-                    <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
+                    <label class="small text-secondary" for="dest-{{ preset.id }}">Moves to</label>
+                    {% if folders %}
+                    <select name="destination" id="dest-{{ preset.id }}" class="form-select form-select-sm w-auto">
+                        <option value="">{{ preset.default_destination_label }} (default)</option>
+                        {% for f in folders %}
+                        <option value="{{ f }}"{% if f == preset.destination %} selected{% endif %}>{{ f }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="btn btn-outline-secondary btn-sm">Set</button>
+                    {% else %}
+                    <span class="small">{{ preset.destination or preset.default_destination_label }}</span>
+                    <span class="small text-secondary">(folder list unavailable)</span>
+                    {% endif %}
                 </form>
                 {% endif %}
+                {% if preset.flag_only %}
+                <div class="small text-secondary mt-2"><i class="bi bi-flag me-1"></i>Flag only on this account: never moves or learns.</div>
+                {% endif %}
+                <div class="d-flex gap-2 mt-3 flex-wrap">
+                    <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
+                    <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Actions</a>
+                    {% if not preset.built_in %}
+                    <form method="post" action="/presets/{{ preset.id }}/delete" data-confirm="Delete preset {{ preset.name }}?">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
+                    </form>
+                    {% endif %}
+                </div>
             </div>
         </div>
     </div>
+    {% endfor %}
 </div>
-{% endfor %}
 {% endfor %}
 
 {% endblock %}

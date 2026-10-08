@@ -22,3 +22,36 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+
+  # Optional scanners, started only with: docker compose --profile av up -d
+  # Turn them on afterwards on the rspamd page ("Antivirus and content
+  # scanners", servers clamav:3310 and olefy:10050).
+  #
+  # ClamAV needs about 2 GB of RAM, briefly more while it reloads its
+  # signatures, and the first start takes several minutes. The image checks
+  # clamd on port 3310 itself. On arm64 use clamav/clamav-debian:stable.
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    profiles: ["av"]
+    volumes:
+      - clamav-db:/var/lib/clamav
+
+  # oletools (olevba) for macros in Office documents. olefy listens on
+  # 127.0.0.1 and looks for olevba in the wrong place unless told otherwise.
+  olefy:
+    image: ghcr.io/mailcow/olefy:1.15
+    restart: unless-stopped
+    profiles: ["av"]
+    environment:
+      OLEFY_BINDADDRESS: 0.0.0.0
+      OLEFY_BINDPORT: "10050"
+      OLEFY_OLEVBA_PATH: /usr/bin/olevba
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 10050), 2).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  clamav-db:

@@ -19,6 +19,7 @@ _FIELD_LABELS = {
     "sender_domain_name": "Subdomain + domain",
     "sender_domain_root": "Domain (no subdomain)",
     "sender_domain_tld": "TLD",
+    "sender_display_name": "Display name",
     "recipient": "Full address",
     "recipient_local": "Username",
     "recipient_domain": "Full domain",

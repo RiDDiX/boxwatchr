@@ -1,26 +1,46 @@
 {% extends "app.html" %}
-{% block title %}boxwatchr / Edit Preset: {{ preset.name }}{% endblock %}
+{% block title %}boxwatchr / {% if preset.id %}Edit Preset: {{ preset.name }}{% else %}New Preset{% endif %}{% endblock %}
 
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Edit Preset</h1>
+<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{% if preset.id %}Edit Preset{% else %}New Preset{% endif %}</h1>
 
 {% if error %}
 <div class="alert alert-danger py-2 px-3 small mb-4">{{ error }}</div>
 {% endif %}
+{% if preset.built_in %}
+<div class="alert alert-warning py-2 px-3 small mb-4">This is a built-in preset. When a boxwatchr release ships a new version of it, your changes are replaced.</div>
+{% endif %}
 
-<form method="post" action="/presets/{{ preset.id }}/edit">
+<form method="post" action="{{ form_action }}">
 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
 
     <div class="card mb-4">
         <div class="card-body">
-            <div class="row g-3 mb-3">
+            <div class="row g-3">
                 <div class="col-12 col-md-6">
-                    <label class="form-label">Name</label>
-                    <input type="text" name="name" class="form-control" value="{{ preset.name }}" required>
+                    <label class="form-label" for="name">Name</label>
+                    <input type="text" name="name" id="name" class="form-control" value="{{ preset.name }}" maxlength="120" required>
+                </div>
+                <div class="col-6 col-md-3">
+                    <label class="form-label" for="category">Category</label>
+                    <input type="text" name="category" id="category" class="form-control" value="{{ preset.category }}" maxlength="40"{% if preset.built_in %} readonly{% endif %}>
+                </div>
+                <div class="col-6 col-md-3">
+                    <label class="form-label" for="risk">Risk</label>
+                    <select name="risk" id="risk" class="form-select">
+                        {% for risk in risks %}
+                        <option value="{{ risk }}"{% if risk == preset.risk %} selected{% endif %}>{{ risk }}</option>
+                        {% endfor %}
+                    </select>
                 </div>
                 <div class="col-12">
-                    <label class="form-label">Description</label>
-                    <input type="text" name="description" class="form-control" value="{{ preset.description }}">
+                    <label class="form-label" for="description">Description</label>
+                    <input type="text" name="description" id="description" class="form-control" value="{{ preset.description }}" maxlength="500">
+                </div>
+                <div class="col-12">
+                    <label class="form-label" for="notes">Notes</label>
+                    <textarea name="notes" id="notes" class="form-control" rows="2" maxlength="2000">{{ preset.notes }}</textarea>
+                    <div class="form-text">Shown on the preset card, for example what the preset leaves out.</div>
                 </div>
             </div>
         </div>
@@ -28,17 +48,20 @@
 
     <div class="card mb-4">
         <div class="card-body">
-            <h2 class="card-subtitle">Patterns</h2>
-            <p class="small text-secondary mb-2">JSON array of condition objects. Each has <code>field</code>, <code>operator</code>, and <code>value</code>.</p>
-            <textarea name="patterns_json" class="form-control font-monospace small" rows="12">{{ patterns_json }}</textarea>
-        </div>
-    </div>
-
-    <div class="card mb-4">
-        <div class="card-body">
-            <h2 class="card-subtitle">Default Actions</h2>
-            <p class="small text-secondary mb-2">JSON array of action objects. Each has <code>type</code> and optionally <code>destination</code>.</p>
-            <textarea name="actions_json" class="form-control font-monospace small" rows="6">{{ actions_json }}</textarea>
+            <h2 class="card-subtitle">Rules</h2>
+            <p class="small text-secondary mb-2">
+                JSON array of rules, each with <code>name</code>, <code>match</code> (<code>all</code> or <code>any</code>),
+                <code>conditions</code> (<code>field</code>, <code>operator</code>, <code>value</code>), <code>actions</code>
+                (<code>type</code>, <code>destination</code> for a move) and optionally <code>continue_processing</code>.
+                Every rule is checked like a rule on the Rules page. <code>contains_any</code> and
+                <code>not_contains_any</code> take values separated with <code>|</code>.
+            </p>
+            <p class="small text-secondary mb-2">
+                Placeholders in values and destinations are filled in per account: <code>{spam_folder}</code>,
+                <code>{newsletters_folder}</code>, <code>{own_address}</code> and <code>{own_domain}</code>
+                (rules using the last two are skipped when the account username is not an e-mail address).
+            </p>
+            <textarea name="rules_json" class="form-control font-monospace small" rows="20" spellcheck="false">{{ rules_json }}</textarea>
         </div>
     </div>
 

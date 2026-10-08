@@ -100,6 +100,18 @@ class ParseTests(unittest.TestCase):
         for line, expected in cases.items():
             self.assertEqual(blocklists.parse_line(line), expected, line)
 
+    def test_link_hosts_and_skip_list(self):
+        text = "\n".join([
+            "# URLhaus hostfile", "127.0.0.1\tevil.example", "127.0.0.1\tPhish.Example.co.uk",
+            "127.0.0.1\tfoo.github.io", "github.io", "x.web.core.windows.net", "a.sharepoint.com",
+            "co.uk", "1.2.3.4", "notgithub.io",
+        ])
+        self.assertEqual(blocklists.parse(text, "url_host"),
+                         (["evil.example", "notgithub.io", "phish.example.co.uk"], False))
+        self.assertEqual(blocklists.parse("x@foo.blogspot.com\ny@ok.example\n", "sender"), (["y@ok.example"], False))
+        self.assertTrue(blocklists.skipped("cloudfront.net"))
+        self.assertFalse(blocklists.skipped("example.com"))
+
     def test_parse_filters_kind_and_dedupes(self):
         text = "b.example\na.example\nB.example\nx@a.example\n# c\n"
         self.assertEqual(blocklists.parse(text, "domain"), (["a.example", "b.example"], False))
@@ -170,17 +182,24 @@ class MapTests(unittest.TestCase):
         add_source("b", "B", entries=["a.example", "c.example"])
         add_source("off", "Off", enabled=0, entries=["off.example"])
         add_source("s", "S", kind="sender", entries=["x@y.example"])
+        add_source("u", "U", kind="url_host", entries=["evil.example"])
 
         self.assertTrue(blocklists.write_maps())
         header = "# Managed by boxwatchr from the enabled blocklist feeds. Changes here are overwritten.\n"
         self.assertEqual(self.read("maps", "blocklist_domains.map"), header + "a.example\nb.example\nc.example\n")
         self.assertEqual(self.read("maps", "blocklist_senders.map"), header + "x@y.example\n")
+        self.assertEqual(self.read("maps", "blocklist_urlhosts.map"), header + "evil.example\n")
         multimap = self.read("local.d", "multimap.conf")
         self.assertTrue(multimap.startswith("# Managed by boxwatchr"))
         self.assertIn('map = "file://%s/blocklist_domains.map";' % config.RSPAMD_MAPS_DIR, multimap)
         self.assertIn('map = "file://%s/blocklist_senders.map";' % config.RSPAMD_MAPS_DIR, multimap)
         for symbol in ("BW_BLOCKLIST_DOMAIN {", "BW_BLOCKLIST_FROM_HDR {", "BW_BLOCKLIST_SENDER {"):
             self.assertIn(symbol, multimap)
+        self.assertIn(
+            'BW_BLOCKLIST_URL {\n  type = "url";\n  map = "file://%s/blocklist_urlhosts.map";\n  score = 6.0;\n'
+            '  description = "Link host is on a boxwatchr blocklist feed";\n}\n' % config.RSPAMD_MAPS_DIR, multimap)
+        # Link hosts never count as a sender domain for the rules.
+        self.assertEqual(database.get_blocklist_hits(["evil.example"], ""), {"domain": [], "sender": []})
         self.assertNotIn("multimap {", multimap)
         mode = os.stat(os.path.join(config.RSPAMD_MAPS_DIR, "blocklist_domains.map")).st_mode & 0o777
         self.assertEqual(mode, 0o644)

@@ -6,7 +6,7 @@ import signal as _signal
 import threading
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, message_from_string
-from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, netcheck, __version__
+from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, netcheck, presets, reports, __version__
 from boxwatchr.notes import action_sentence, failed_action_sentence, skipped_learn_sentence, build_notes_opener
 from boxwatchr.database import set_processing, clear_email_id_from_logs, enqueue_email, enqueue_email_update, get_known_uids, get_unprocessed_emails, get_email_by_content_hash, get_emails_by_message_id, get_email_by_uid, update_email_uid, compute_content_hash, compute_dedup_hash
 from boxwatchr.rules import TERMINAL_ACTIONS
@@ -27,6 +27,8 @@ MAX_RETRIES = 5
 _decode = rules.decode_header_value
 _parse_headers = rules.parse_headers
 _resolve_list_flags = rules.build_list_flags
+_envelope_fields = rules.envelope_fields
+_header_block = rules.header_block
 
 def _handle_sigterm(signum, frame):
     health.request_shutdown()
@@ -55,45 +57,9 @@ def _print_startup_checks(accounts, all_rules):
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-def _envelope_fields(envelope):
-    """Return (sender, subject, date_received, recipients) from an ENVELOPE."""
-    if envelope is None:
-        return "", "", "", []
-
-    sender = ""
-    if envelope.from_:
-        addr = envelope.from_[0]
-        mailbox = _decode(addr.mailbox) if addr.mailbox else ""
-        host = _decode(addr.host) if addr.host else ""
-        sender = "%s@%s" % (mailbox, host) if host else mailbox
-
-    subject = _decode(envelope.subject)
-
-    date_received = ""
-    if envelope.date:
-        date_received = envelope.date.strftime("%Y-%m-%d %H:%M:%S")
-
-    recipients = []
-    for addr_list in (envelope.to, envelope.cc):
-        if addr_list:
-            for addr in addr_list:
-                mailbox = _decode(addr.mailbox) if addr.mailbox else ""
-                host = _decode(addr.host) if addr.host else ""
-                if mailbox and host:
-                    recipients.append("%s@%s" % (mailbox, host))
-    return sender, subject, date_received, recipients
-
-def _header_block(raw_message):
-    """Header block as text, cut on the raw bytes. Decoding the whole block
-    joins its lines; parse_headers decodes each value on its own."""
-    if isinstance(raw_message, str):
-        raw_message = raw_message.encode("utf-8", errors="replace")
-    ends = [i for i in (raw_message.find(b"\r\n\r\n"), raw_message.find(b"\n\n")) if i >= 0]
-    block = raw_message[:min(ends)] if ends else raw_message
-    return block.decode("utf-8", errors="replace")
-
 def _message_id(raw_headers):
-    return (message_from_string(raw_headers).get("Message-ID") or "").strip()
+    # A Message-ID that is unsafe to search for counts as none.
+    return imap.clean_message_id(message_from_string(raw_headers).get("Message-ID"))
 
 def _parse_attachments(raw_message):
     if not raw_message:
@@ -126,8 +92,9 @@ def _parse_attachments(raw_message):
 def _run_actions(client, uid, actions, raw_message, email_id, account_name):
     """Run the merged actions in order. One failing action does not stop
     the others. Returns (executed, all_ok, rspamd_learned) where executed
-    is a list of (action, "ok" | "failed" | "skipped") and all_ok is False
-    when an IMAP action failed."""
+    is a list of (action, "ok" | "failed" | "skipped" | "gone") and all_ok is
+    False when an IMAP action failed. A gone message ends the run and counts
+    as settled."""
     executed = []
     all_ok = True
     rspamd_learned = None
@@ -161,6 +128,13 @@ def _run_actions(client, uid, actions, raw_message, email_id, account_name):
         try:
             imap.execute_action(client, action, uid, email_id=email_id)
             executed.append((action, "ok"))
+        except imap.MessageGone as e:
+            logger.info(
+                "[%s] UID %s is gone, skipping the remaining actions: %s",
+                account_name, uid, e, extra={"email_id": email_id}
+            )
+            executed.append((action, "gone"))
+            break
         except Exception as e:
             logger.error(
                 "[%s] Failed to execute action %s on UID %s: %s",
@@ -179,7 +153,9 @@ def _build_notes(matched_rules, executed, extra=None):
         parts.append(extra)
     if executed:
         for action, state in executed:
-            if state == "skipped":
+            if state == "gone":
+                parts.append("Message was moved or deleted elsewhere before the actions ran.")
+            elif state == "skipped":
                 parts.append(skipped_learn_sentence(action))
             elif state == "failed":
                 parts.append(failed_action_sentence(action))
@@ -445,13 +421,15 @@ def _reprocess_one(client, current_uids, account, row):
             stored_symbols = result["symbols"]
             rescored = True
 
+    headers = _parse_headers(row["raw_headers"] or "")
     email_data = {
         "sender": row["sender"] or "",
+        "sender_display_name": rules.sender_display_name(row["raw_headers"] or ""),
         "subject": row["subject"] or "",
         "recipients": [r for r in row["recipients"].split(",") if r] if row["recipients"] else [],
         "raw_headers": row["raw_headers"] or "",
         "attachments": json.loads(row["attachments"] or "[]"),
-        "headers": _parse_headers(row["raw_headers"] or ""),
+        "headers": headers,
     }
 
     matched_rules = rules.evaluate(
@@ -531,11 +509,10 @@ def _find_existing(account_id, message_id, legacy_hash):
 def _move_destination(existing):
     """The folder boxwatchr moved this row's message to, or None."""
     try:
-        history = json.loads(existing["history"] or "[]")
         actions = json.loads(existing["actions"] or "[]")
     except (TypeError, ValueError):
         return None
-    for entry in reversed(history):
+    for entry in reversed(reports.row_history(existing)):
         if entry.get("by") == "boxwatchr" and entry.get("action") == "move":
             return entry.get("destination")
     for action in actions:
@@ -548,7 +525,7 @@ def _message_id_in_folder(client, destination, message_id, folder):
     is selected read-write again afterwards, also when the lookup fails."""
     try:
         imap.select_folder(client, destination, readonly=True)
-        return bool(client.search(["HEADER", "Message-ID", message_id]))
+        return bool(imap.search_message_id(client, message_id))
     except Exception as e:
         logger.warning("Could not look for %s in %s: %s", message_id, destination, e)
         return False
@@ -560,6 +537,9 @@ def _is_separate_copy(client, existing, folder, current_uids, message_id):
     second copy of the message (True) or the same message under a new UID,
     e.g. moved back by the user or renumbered after a UIDVALIDITY change
     (False). Returns (separate, reason) for the log line."""
+    history = reports.row_history(existing)
+    if history and history[-1].get("action") == "report_ham":
+        return False, "reported as not spam and moved back"
     if existing["folder"] != folder:
         return False, "tracked in %s" % existing["folder"]
     try:
@@ -659,13 +639,15 @@ def process_email(client, uid, message, account=None, current_uids=None, uidvali
             extra={"email_id": email_id}
         )
 
+        headers = _parse_headers(raw_headers)
         email_data = {
             "sender": sender,
+            "sender_display_name": rules.sender_display_name(raw_headers),
             "subject": subject,
             "recipients": recipients,
             "raw_headers": raw_headers,
             "attachments": attachments,
-            "headers": _parse_headers(raw_headers),
+            "headers": headers,
         }
         row = {
             "uid": str(uid),
@@ -796,6 +778,10 @@ def _start():
 
     health.initialize_database()
     config.load()
+    try:
+        presets.refresh_builtins()
+    except Exception as e:
+        logger.error("Could not update the built-in presets: %s", e)
 
     # Imported here so the pipeline functions can be used without the web app.
     from boxwatchr.web.app import start_dashboard
@@ -832,6 +818,7 @@ def _start():
     _print_startup_checks(accounts, all_rules)
 
     started = watchers.start_all()
+    reports.start_all()
     logger.info("boxwatchr is running (%s account watcher(s) started)", len(started))
 
 def main():
@@ -844,6 +831,7 @@ def main():
         logger.info("Shutting down")
     finally:
         blocklists.stop_refresher()
+        reports.stop_all()
         # Write what is queued before the watchers get up to 15 s to stop.
         database.flush()
         watchers.stop_all(timeout=15)

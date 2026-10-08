@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: menu; padding: 0.5em; }
+    label { display: block; margin: 0.75em 0 0.25em; }
+    input { width: 100%; max-width: 32em; box-sizing: border-box; }
+    p { color: GrayText; max-width: 40em; }
+  </style>
+</head>
+<body>
+  <form id="form">
+    <label for="url">boxwatchr address</label>
+    <input id="url" type="url" placeholder="https://boxwatchr.example.lan" required>
+    <label for="token">API token</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <p>Create the token on the account's edit page in boxwatchr. It is shown only once.</p>
+    <button type="submit">Save</button>
+    <span id="status"></span>
+  </form>
+  <script src="options.js"></script>
+</body>
+</html>

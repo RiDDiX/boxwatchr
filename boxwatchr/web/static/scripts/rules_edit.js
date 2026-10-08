@@ -1,4 +1,4 @@
-var TEXT_OPERATORS_HTML = '<option value="equals">equals</option><option value="not_equals">does not equal</option><option value="contains">contains</option><option value="not_contains">does not contain</option><option value="is_empty">is empty</option>';
+var TEXT_OPERATORS_HTML = '<option value="equals">equals</option><option value="not_equals">does not equal</option><option value="contains">contains</option><option value="not_contains">does not contain</option><option value="contains_any">contains any of</option><option value="not_contains_any">contains none of</option><option value="is_empty">is empty</option>';
 var NUMERIC_OPERATORS_HTML = '<option value="greater_than">greater than</option><option value="less_than">less than</option><option value="greater_than_or_equal">greater than or equal</option><option value="less_than_or_equal">less than or equal</option>';
 var EQUALS_ONLY_HTML = '<option value="equals">equals</option>';
 var BOOL_FIELDS = {
@@ -45,6 +45,7 @@ function onOperatorChange(select) {
     var textInput = row.querySelector(".value-text");
     var boolSelect = row.querySelector(".value-bool");
     var isEmpty = select.value === "is_empty";
+    textInput.placeholder = /_any$/.test(select.value) ? "a|b|c (separate with |)" : "Value";
     textInput.disabled = isEmpty;
     textInput.classList.toggle("d-none", isEmpty);
     boolSelect.disabled = !isEmpty;

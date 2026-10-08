@@ -94,7 +94,7 @@ def blocklists_add():
     if not 1 <= len(form["name"]) <= _MAX_NAME:
         errors.append("The name must be 1 to %s characters." % _MAX_NAME)
     if form["kind"] not in blocklists.KINDS:
-        errors.append("Pick whether the feed lists domains or sender addresses.")
+        errors.append("Pick whether the feed lists sender domains, sender addresses or link hosts.")
     try:
         refresh_hours = int(form["refresh_hours"])
     except ValueError:

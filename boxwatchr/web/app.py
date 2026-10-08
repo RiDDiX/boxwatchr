@@ -416,6 +416,7 @@ def init_app():
     import boxwatchr.web.training  # noqa: F401
     import boxwatchr.web.rspamd_admin  # noqa: F401
     import boxwatchr.web.blocklists  # noqa: F401
+    import boxwatchr.web.report_api  # noqa: F401
 
 def start_dashboard():
     init_app()

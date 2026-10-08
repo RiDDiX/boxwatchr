@@ -2,8 +2,11 @@
 {% block title %}boxwatchr / Rules{% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-funnel-fill page-title-icon"></i>Rules <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
+<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
+    <div class="d-flex align-items-center gap-3 flex-wrap">
+        <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-funnel-fill page-title-icon"></i>Rules</h1>
+        {% include "_account_switch.html" %}
+    </div>
     <div class="d-flex gap-2">
         <button type="button" class="btn btn-outline-secondary btn-sm" id="import-btn">Import</button>
         <button type="button" class="btn btn-outline-secondary btn-sm" id="export-btn">Export</button>
@@ -130,6 +133,8 @@
                         "not_equals": "does not equal",
                         "contains": "contains",
                         "not_contains": "does not contain",
+                        "contains_any": "contains any of",
+                        "not_contains_any": "contains none of",
                         "is_empty": "is empty",
                         "greater_than": ">",
                         "less_than": "<",

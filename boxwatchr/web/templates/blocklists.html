@@ -24,6 +24,8 @@
             <li>In rspamd: the enabled feeds are written to map files that rspamd scores as
                 <code>BW_BLOCKLIST_DOMAIN</code>, <code>BW_BLOCKLIST_FROM_HDR</code> and
                 <code>BW_BLOCKLIST_SENDER</code>, so they raise the spam score on their own.</li>
+            <li>Link host feeds list hosts of phishing and malware links. They are not used by the rule fields;
+                rspamd scores a message whose body links to one of them as <code>BW_BLOCKLIST_URL</code>.</li>
         </ul>
         <p class="text-secondary mb-2">
             {% if rspamd_maps is none %}
@@ -76,8 +78,9 @@
                         <td>
                             <div class="fw-medium">{{ s.name }}{% if s.built_in %} <span class="badge text-bg-secondary fw-normal">built-in</span>{% endif %}{% if not s.enabled %} <span class="badge text-bg-dark fw-normal">disabled</span>{% endif %}</div>
                             <div class="small text-secondary text-break">{{ s.url }}</div>
+                            {% if s.id == "builtin-phishing-army" %}<div class="small text-warning">Licensed CC BY-NC 4.0: free for personal and non-commercial use only. Check the license at phishing.army before enabling it for a business.</div>{% endif %}
                         </td>
-                        <td class="small">{{ s.kind }}</td>
+                        <td class="small">{{ {"domain": "sender domain", "sender": "sender address", "url_host": "link host"}.get(s.kind, s.kind) }}</td>
                         <td class="small">{{ s.format }}</td>
                         <td class="small">{{ "{:,}".format(s.entry_count) }}</td>
                         <td class="small">{{ (s.last_fetched_at | localtime) or "never" }}<div class="text-secondary">every {{ s.refresh_hours }} h</div></td>
@@ -164,6 +167,7 @@
                         <select name="kind" class="form-select form-select-sm">
                             <option value="domain"{% if form.kind == "domain" %} selected{% endif %}>Lists domains</option>
                             <option value="sender"{% if form.kind == "sender" %} selected{% endif %}>Lists sender addresses</option>
+                            <option value="url_host"{% if form.kind == "url_host" %} selected{% endif %}>Lists link hosts</option>
                         </select>
                     </div>
                     <div class="col-6">

@@ -1,0 +1,26 @@
+{% if all_accounts|length > 1 %}
+<div class="dropdown account-switch">
+    <button class="btn btn-sm {{ 'btn-primary' if selected_account_id else 'btn-outline-secondary' }} dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+        <i class="bi bi-person-fill me-1"></i>{{ selected_account_name }}
+    </button>
+    <ul class="dropdown-menu{% if menu_end %} dropdown-menu-end{% endif %}">
+        <li>
+            <form method="post" action="/accounts/select/all">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="dropdown-item{% if not selected_account_id %} active{% endif %}">All Accounts</button>
+            </form>
+        </li>
+        <li><hr class="dropdown-divider"></li>
+        {% for acct in all_accounts %}
+        <li>
+            <form method="post" action="/accounts/select/{{ acct.id }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="dropdown-item{% if selected_account_id == acct.id %} active{% endif %}">{{ acct.name }}{% if not acct.enabled %} <span class="text-secondary">(disabled)</span>{% endif %}</button>
+            </form>
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% elif all_accounts %}
+<span class="badge account-badge"><i class="bi bi-person-fill me-1"></i>{{ all_accounts[0].name }}</span>
+{% endif %}

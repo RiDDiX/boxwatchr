@@ -4,7 +4,7 @@
 
 A self-hosted email filtering daemon that watches your IMAP mailboxes, scores every incoming message with a spam engine, runs it through your custom rules, and takes action automatically. No cloud, no subscriptions, just your server doing exactly what you tell it to.
 
-This is a fork of [nulcraft/boxwatchr](https://github.com/nulcraft/boxwatchr), the original project by nulcraft, extended here with multiple accounts, spam presets, allow and block lists, blocklist feeds and an rspamd settings page.
+This is a fork of [nulcraft/boxwatchr](https://github.com/nulcraft/boxwatchr), the original project by nulcraft, extended here with multiple accounts, preset rule packs, allow and block lists, blocklist feeds, spam reporting from your mail client, antivirus scanners and an rspamd settings page.
 
 ---
 
@@ -27,10 +27,12 @@ Think of it like email filters on steroids, with a spam engine backing up every 
 - Real-time monitoring via IMAP IDLE (or polling if the server doesn't support IDLE), plus a rescan every 5 minutes to catch anything IDLE missed
 - Spam scoring with rspamd, a production-grade spam analysis engine
 - Bayesian spam learning, from your rules or in bulk from a folder you already sorted by hand
-- Flexible rule engine: sender, recipient, subject, headers, attachments, spam score, rspamd action and symbols, allow and block lists
-- Built-in spam presets (crypto scams, pharmacy, lottery, phishing, advance-fee, adult) you switch on per account
-- Per-account allow and block lists, and shared blocklist feeds of disposable and abusive domains
-- An rspamd page for thresholds, Bayes autolearn, DNS blocklists and your own rspamd config files, with a config test before anything is applied
+- Report spam and not-spam by moving mail into a folder, or from Thunderbird with the add-on in `contrib/thunderbird-report/`
+- Flexible rule engine: sender, display name, recipient, subject, headers, attachments, spam score, rspamd action and symbols, allow and block lists, and lists of values to match in one condition
+- 17 built-in preset packs (authentication failures, phishing, spoofing, dangerous attachments, malware, scams, newsletters and more) with risk levels and a recommended set, switched on per account
+- Per-account allow and block lists, and shared blocklist feeds of disposable and abusive sender domains and of phishing and malware link hosts
+- An rspamd page for thresholds, Bayes autolearn, DNS blocklists, antivirus scanners and your own rspamd config files, with a config test before anything is applied
+- Optional virus and macro scanning: ClamAV and olefy containers behind a compose profile, ICAP antivirus servers, Kaspersky Scan Engine, VirusTotal and MetaDefender
 - Dashboard with stats, spam score histograms, and rule match counts
 - Full email log so you can see every message that came through and what happened to it
 - Dry run mode so you can see what boxwatchr would do before you commit to letting it run for real
@@ -102,7 +104,7 @@ services:
         required: false
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) in this repository is the same file plus a healthcheck.
+The [`docker-compose.yml`](docker-compose.yml) in this repository is the same file plus a healthcheck and the optional ClamAV and olefy scanners, which only start with `docker compose --profile av up -d` (see [Antivirus and content scanners](#antivirus-and-content-scanners)).
 
 Optionally create `config/.env` to set environment variables. [`config/.env.example`](config/.env.example) has every option with a short explanation. The common ones:
 
@@ -141,6 +143,9 @@ It's also written to `data/setup-token`, which is deleted once setup is complete
 - **rspamd web interface.** Port 11334 is no longer reachable from outside the container unless you set `RSPAMD_UI_EXPOSE=true`. See [rspamd web interface](#rspamd-web-interface).
 - **rspamd password.** If you don't set `RSPAMD_PASSWORD`, the generated password is no longer printed to the log and no longer changes on every start. It's in `data/rspamd-ui-password`.
 - **Email history retention.** 2.2.0 deleted email records together with log entries, using the Log Retention value. 2.2.1 stops that: Log Retention only deletes log entries again, and email records have their own setting, **Email history retention**, which keeps every record by default. Records that 2.2.0 already deleted can't be brought back.
+- **Presets (2.3.0).** The six old packs are replaced by 17 new ones, each with one or more rules. An account that had an old pack on gets the pack that replaced it: Crypto & Investment Scams becomes Crypto and investment scams, Pharmacy & Health Spam becomes Pharmacy and health spam, Adult Content becomes Adult content and dating spam, Lottery & Prize Scams and Advance-Fee & 419 Fraud become Advance-fee, lottery and inheritance fraud, and Phishing & Fake Account Alerts becomes Phishing links and fake account alerts. Their rules are rebuilt on the first start and are now named `[Preset] <pack>: <rule>`. A destination you set is kept. An actions override becomes a destination (when it moved somewhere) or **flag only** (when it flagged without moving); any other override is dropped and logged as a warning. See [Presets](#presets).
+- **antivirus.conf and external_services.conf (2.3.0).** boxwatchr writes these two files in `config/rspamd/local.d/` from the rspamd page once you switch a scanner on there. Your own versions (without the `# Managed by boxwatchr` header) are left alone, and the rspamd page says so when you save; delete yours if you want the page to manage the scanners.
+- **Reporting (2.3.0).** Reporting is opt-in per account: nothing is reported until you pick a report folder on the account's edit page, and reported senders only go on the lists once you tick **Add reported senders to lists**.
 - **Image.** This fork publishes `ghcr.io/riddix/boxwatchr`. If you're coming from `nulcraft/boxwatchr`, change the image name.
 - **Database.** The schema is migrated automatically on the first start. Back up `data/` before you upgrade.
 
@@ -267,7 +272,7 @@ Deleting an account deletes its rules, presets, lists and email history. Log ent
 
 ### All Accounts vs. one account
 
-With more than one account, the navbar has an account menu, and each account on the Accounts page has a **Use this account** button. Both do the same thing; the selected account gets a `selected` badge.
+With more than one account, the navbar has an account menu, and each account on the Accounts page has a **Use this account** button. Both do the same thing; the selected account gets a `selected` badge. The account button next to the title of the Dashboard, Emails, Rules, Presets, Lists, Training and Logs pages opens the same menu. The navbar button is filled while one account is selected and outlined on All Accounts.
 
 - **All Accounts** shows everything on the Dashboard and Emails pages.
 - **Rules, Presets and Lists** always work on one account. With several accounts and none selected, these pages show the accounts to pick from right there. With only one account it's picked for you. If you switch accounts in another tab, a form still open for the old account is refused instead of changing the newly selected one.
@@ -314,6 +319,8 @@ For the following examples, assume the sender address is `newsletter@mail.newsle
 | Domain (no subdomain) | `sender_domain_root` | Domain only, no subdomain or TLD | `example` |
 | TLD | `sender_domain_tld` | Top-level domain only | `com` |
 
+**Display name** (`sender_display_name`) is the name part of the first `From` header, in lower case: `paypal service` for `"PayPal Service" <billing@example.net>`. The address is split off before an encoded name is decoded, so a name like `boss@example.org` or `Müller, Hans` stays the name. It's empty when the header has only an address. Spammers put a trusted name or your own address there; the Display-name spoofing preset uses it.
+
 #### Recipient fields
 
 The same six options exist for the recipient addresses (To and Cc), under Recipient in the dropdown:
@@ -340,7 +347,7 @@ The same six options exist for the recipient addresses (To and Cc), under Recipi
 | Received | `header_received` | The `Received` header(s) |
 | *(not in the dropdown)* | `header:<Name>` | Any header, e.g. `header:X-Mailer` |
 
-Header values are decoded and compared without regard to case. A header that appears more than once, like `Received`, is matched against all of its copies at once. The `header:<Name>` form isn't in the dropdown. Use it in imported rules or preset patterns; the name may contain letters, digits, `-` and `_`.
+Header values are decoded and compared without regard to case. A header that appears more than once, like `Received`, is matched against all of its copies at once. The `header:<Name>` form isn't in the dropdown. Use it in imported rules or preset rules; the name may contain letters, digits, `-` and `_`.
 
 #### Attachment fields
 
@@ -358,7 +365,7 @@ Header values are decoded and compared without regard to case. A header that app
 | rspamd action | `rspamd_action` | The action rspamd recommends, e.g. `no action`, `greylist`, `add header`, `reject` |
 | rspamd symbol | `rspamd_symbol` | The name of an rspamd symbol that fired, e.g. `DMARC_POLICY_REJECT` |
 
-For `rspamd_symbol`, **equals** and **contains** both mean "this symbol fired" (the name has to match exactly, case doesn't matter). **does not equal** and **does not contain** mean it didn't fire. **is empty** means no symbols fired at all. The email detail page lists every symbol rspamd reported for a message, which is the easiest place to find names worth matching.
+For `rspamd_symbol`, **equals** and **contains** both mean "this symbol fired" (the name has to match exactly, case doesn't matter). **does not equal** and **does not contain** mean it didn't fire. **contains any of** means at least one of the listed symbols fired, **contains none of** means none of them did. **is empty** means no symbols fired at all. The email detail page lists every symbol rspamd reported for a message, which is the easiest place to find names worth matching.
 
 #### Allow / block lists
 
@@ -383,6 +390,8 @@ These take the **equals** operator with a value of yes or no. See [Lists and blo
 | does not equal | `not_equals` | Does not exactly match |
 | contains | `contains` | Value appears anywhere in the field |
 | does not contain | `not_contains` | Value does not appear in the field |
+| contains any of | `contains_any` | At least one value of a `\|`-separated list appears in the field |
+| contains none of | `not_contains_any` | None of the values of the list appears in the field |
 | is empty | `is_empty` | Field is blank or missing (choose is empty / is not empty) |
 
 **For rspamd score:**
@@ -398,9 +407,11 @@ A score condition never matches an email that has no score (for example because 
 
 **Text matching ignores case.** `Invoice` and `invoice` are the same thing to every text condition.
 
+**Lists of values.** **contains any of** and **contains none of** take several values separated by `|`, for example `invoice|payment overdue|parcel`. Spaces around the values are ignored, and a list without a single value is refused. Each value is compared the way a single value of that field would be. Three fields compare whole names instead of parts: `rspamd_symbol` (see above), `attachment_extension`, where `js` matches `js` but not `json`, and `rspamd_action`, where `reject|add header` doesn't match `soft reject`.
+
 **A note on text matching:** When using `sender_local`, `sender_domain_name`, `sender_domain_root`, and their `recipient_*` equivalents, boxwatchr strips non-alphanumeric characters before comparing. This means `no.reply` and `noreply` both match if you search for `noreply`. This is intentional. It helps you match senders even when their address uses dots or dashes in different ways.
 
-**Recipients and attachments.** An email can have several of each. **equals** and **contains** match when any one of them matches. **does not equal** and **does not contain** only match when all of them pass, so `attachment_extension does not contain exe` means "none of the attachments is an .exe", not "at least one attachment isn't". If there are no recipients or attachments, the condition is checked against an empty value.
+**Recipients and attachments.** An email can have several of each. **equals**, **contains** and **contains any of** match when any one of them matches. **does not equal**, **does not contain** and **contains none of** only match when all of them pass, so `attachment_extension does not contain exe` means "none of the attachments is an .exe", not "at least one attachment isn't". If there are no recipients or attachments, the condition is checked against an empty value.
 
 ---
 
@@ -433,12 +444,63 @@ On the Rules page, each rule has a **Run Rule** button. This applies that one ru
 
 ## Presets
 
-The **Presets** page has six built-in spam packs: Crypto & Investment Scams, Pharmacy & Health Spam, Lottery & Prize Scams, Phishing & Fake Account Alerts, Advance-Fee & 419 Fraud, and Adult Content. Each one is a list of patterns that turns into a regular rule called `[Preset] <name>` when you enable it.
+A preset is a ready-made pack of rules for one kind of unwanted mail. The **Presets** page shows the packs grouped by category, each with a risk badge, what it needs, its rules and whether it's on for the selected account. Switching a pack on adds its rules to the account's rule list as `[Preset] <pack>: <rule>`; switching it off removes them. Rules that only flag have Continue processing set, so a later rule can still move the message.
 
-- Presets are enabled per account.
-- By default a preset submits matches to rspamd as spam and moves them. When you enable it, the move destination is set to the account's spam folder, the first of `Junk`, `Spam`, `INBOX.Junk`, `INBOX.Spam` or `[Gmail]/Spam` that exists on the server. If none of them exists, or the folder list can't be read, the destination stays `Junk`. Change it under **Actions**.
-- **Actions** changes what a preset does for the selected account only.
-- **Edit** changes a preset's patterns and default actions. The generated rule is updated in place for every account that has the preset enabled, so it keeps its position, its enabled state and its Continue processing setting.
+17 packs are built in. Moves go to the account's spam folder unless the table says otherwise.
+
+| Pack | Risk | What it does |
+|---|---|---|
+| DMARC failure (sender policy says reject/quarantine) | medium | Moves mail that fails DMARC for a domain that asks receivers to reject or quarantine it. Mailing lists (List-Id) and forwarded mail with a valid ARC chain are left alone. |
+| SPF and DKIM both fail | medium | Moves mail that fails SPF and DKIM when rspamd scores it 4 or more, otherwise flags it. |
+| Phishing links and fake account alerts | low | Links on phishing lists (OpenPhish, PhishTank, URIBL, SURBL, the link host feeds): learn as spam and move. Account-alert subjects ("verify your account", "unusual sign-in", ...) only when the sender also fails SPF, DKIM or DMARC: move. |
+| Display-name spoofing of your own address | medium | rspamd's display-name spoofing symbols, or your own address as the sender name on mail from another domain: flag and move. Your domain in the name on mail from another domain: flag. |
+| Reply-To mismatch (business e-mail compromise pattern) | high | Flags mail whose replies would go to a free-mail or spoofed address. |
+| Executable and script attachments | medium | Flags and moves programs, scripts, disk images, shortcuts and OneNote files, also inside archives. |
+| Macro documents and encrypted archives | medium | Flags Office files with macros, remote templates or OLE objects, suspicious PDFs and macro file types. Encrypted archives move at score 4 or more, otherwise they're flagged. |
+| Suspicious links and HTML-only mail | medium | Moves mail with disguised links: look-alike characters, zero-width or right-to-left tricks, numeric IP addresses, a URL in the subject. Flags HTML-only mail at score 3 or more without a List-Unsubscribe header. |
+| Sextortion and extortion | low | Leaked-password scams, and a Bitcoin address with threat words in the subject: learn as spam and move. A Bitcoin address at score 3 or more: move. |
+| Advance-fee, lottery and inheritance fraud | low | Subject keywords: learn as spam and move. |
+| Crypto and investment scams | medium | Subject keywords: learn as spam and move. |
+| Fake invoices, payments and parcel notices | medium | Invoice, payment and parcel subjects (English and German) from a sender that fails SPF, DKIM or DMARC: move. The same subjects with an HTML, disk image, zip, script, shortcut or OneNote attachment: flag and move. |
+| Newsletters and bulk mail to a folder | medium | Moves mail with a List-Unsubscribe header and a score below 5 to `Newsletters`. Codes, receipts, invoices and security alerts stay. |
+| rspamd verdict, Bayes and blocklists | low | Bayes says spam at score 6 or more, or the sender is on a block list or feed: learn as spam and move. rspamd's action is reject, add header or rewrite subject: move. |
+| Malware found by an antivirus scanner | low | Flags and moves mail a scanner found something in. Needs a scanner, see [Antivirus and content scanners](#antivirus-and-content-scanners). |
+| Pharmacy and health spam | medium | Subject keywords: learn as spam and move. |
+| Adult content and dating spam | medium | Subject keywords: learn as spam and move. |
+
+### Risk levels and the recommended set
+
+The risk badge says how likely a pack is to catch mail you wanted:
+
+- **low**: rarely. These packs rely on phishing lists, scanners or rspamd's own verdict.
+- **medium**: now and then. Watch the spam folder for a while after switching one on.
+- **high**: often, so the pack only flags.
+
+**Enable recommended set** switches on every low-risk pack plus Executable and script attachments and DMARC failure for the selected account. The Newsletters pack is never switched on for you.
+
+### Placeholders
+
+Condition values and move destinations in a pack can contain placeholders. They're filled in per account whenever the pack's rules are built:
+
+| Placeholder | Becomes |
+|---|---|
+| `{spam_folder}` | The account's spam folder: the folder the server marks as `\Junk`, otherwise the first of `Junk`, `Spam`, `INBOX.Junk`, `INBOX.Spam` or `[Gmail]/Spam` that exists, otherwise `Junk` |
+| `{newsletters_folder}` | `Newsletters`. The watcher creates it on the server when the pack is on and the folder is missing (checked on connect and on every 5-minute rescan) |
+| `{own_address}` | The account's user name, when it is an e-mail address |
+| `{own_domain}` | The domain part of `{own_address}` |
+
+On an account whose user name isn't an e-mail address, the rules that use `{own_address}` or `{own_domain}` are left out, and the Presets page says so. The spam folder is checked each time the watcher connects; when the server's spam folder changed, the account's preset rules are rebuilt.
+
+### Changing a pack for one account
+
+- The **destination** field next to a pack changes where its moves go for the selected account.
+- **Actions** opens the pack's rules with the same destination choice and **Flag only, never move or learn**. With flag only, every rule of the pack drops its moves and learns and flags the message instead, for the selected account only. **Reset to default** removes both.
+
+### Updates and your own presets
+
+Built-in packs have a version. When a boxwatchr release ships a newer version of a pack, the stored pack is replaced on the next start and its rules are rebuilt on every account that has it on, in the same position and with the account's destination and flag-only choice. A pack whose new version hasn't been installed yet shows **update available**. Your changes to a built-in pack are replaced by its next version; built-in packs can't be deleted.
+
+**New preset** creates your own pack: a name, category, risk, notes and its rules as JSON (up to 50, placeholders allowed). Saving a preset rebuilds its rules on every account where it's on. Your own presets are never touched by updates. Presets from before 2.3.0 keep working; their patterns and default actions became one rule.
 
 ---
 
@@ -457,16 +519,29 @@ An allowlisted sender stops at the first rule and never reaches the block rule o
 
 ### Blocklists
 
-The **Blocklists** page manages feeds of known bad senders. Feeds apply to every account. Four feeds are built in:
+The **Blocklists** page manages feeds of known bad senders and link hosts. Feeds apply to every account. A feed is one of three kinds:
 
-| Feed | Default |
-|---|---|
-| Disposable email domains (disposable-email-domains) | on |
-| StopForumSpam toxic domains | on |
-| Burner email providers (wesbos) | off |
-| Disposable email domains, extended (disposable/disposable-email-domains) | off |
+- **sender domain**: domains mail comes from (disposable mail providers, spam domains).
+- **sender address**: whole sender addresses.
+- **link host**: host names that show up in links in the message body (phishing and malware sites). These only go to rspamd, see below; the rule list fields don't use them.
 
-Built-in feeds can be switched off but not deleted. You can add your own feed by URL. Tell boxwatchr whether it lists domains or sender addresses, and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
+Nine feeds are built in:
+
+| Feed | Kind | Default |
+|---|---|---|
+| Disposable email domains (disposable-email-domains) | sender domain | on |
+| StopForumSpam toxic domains | sender domain | on |
+| Burner email providers (wesbos) | sender domain | off |
+| Disposable email domains, extended (disposable/disposable-email-domains) | sender domain | off |
+| Blackbook malware domains (stamparm) | sender domain | on |
+| Block List Project scam domains | sender domain | off |
+| URLhaus malware link hosts (abuse.ch) | link host | on, refreshed every 6 hours |
+| Phishing Army link hosts | link host | off |
+| ThreatFox malware link hosts (abuse.ch) | link host | off |
+
+The Phishing Army list is licensed CC BY-NC 4.0: free for non-commercial use only. Switch it on only if your use of boxwatchr is non-commercial.
+
+Built-in feeds can be switched off but not deleted. You can add your own feed by URL. Tell boxwatchr which kind it is and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
 
 | Form | Example |
 |---|---|
@@ -475,20 +550,23 @@ Built-in feeds can be switched off but not deleted. You can add your own feed by
 | adblock | `\|\|example.com^` |
 | URL | `https://example.com/whatever`, the host name is used |
 
-Comments and anything that isn't a valid domain or address are skipped. A download is limited to 20 MB and 300,000 entries, and feed URLs that point at the container itself or a link-local address are refused. If a download fails, or comes back without a single valid entry, the previous entries are kept and the error is shown next to the feed. A failed feed is tried again after an hour.
+Comments and anything that isn't a valid domain or address are skipped. So are entries that would block a whole shared hosting or cloud service: bare top-level domains, IP addresses, and anything equal to or under `github.io`, `amazonaws.com`, `blogspot.com`, `web.app`, `000webhostapp.com`, `cloudfront.net`, `googleusercontent.com`, `sharepoint.com`, `windows.net`, `azurewebsites.net`, `herokuapp.com`, `wixsite.com`, `weebly.com`, `godaddysites.com`, `pages.dev`, `netlify.app`, `vercel.app`, `firebaseapp.com`, `appspot.com` or `web.core.windows.net`. A download is limited to 20 MB and 300,000 entries, and feed URLs that point at the container itself or a link-local address are refused. If a download fails, or comes back without a single valid entry, the previous entries are kept and the error is shown next to the feed. A failed feed is tried again after an hour.
 
 **Refresh** downloads one feed right away, **Refresh all** downloads every enabled feed. **Is this sender blocked?** checks an address or domain against the enabled feeds and, with an account selected, against that account's own lists.
 
 Feeds reach your mail in two ways:
 
-- **In your rules.** A sender found in an enabled feed sets `sender_in_blocklist` or `sender_domain_in_blocklist`, the same as an entry on the account's block list. Domain entries cover subdomains here too. Nothing happens until a rule uses those fields; **Create default block rule** adds the "Blocklisted senders" rule (and "Allowlisted senders") for the selected account, the same as the Lists page does.
-- **In rspamd.** boxwatchr writes the enabled feeds to `config/rspamd/maps/blocklist_domains.map` and `blocklist_senders.map`, and a `multimap.conf` in `config/rspamd/local.d/`. rspamd then adds these symbols to matching mail, which raises its spam score and can be matched with the rspamd symbol rule field:
+- **In your rules.** A sender found in an enabled sender domain or sender address feed sets `sender_in_blocklist` or `sender_domain_in_blocklist`, the same as an entry on the account's block list. Domain entries cover subdomains here too. Nothing happens until a rule uses those fields; **Create default block rule** adds the "Blocklisted senders" rule (and "Allowlisted senders") for the selected account, the same as the Lists page does.
+- **In rspamd.** boxwatchr writes the enabled feeds to `config/rspamd/maps/blocklist_domains.map`, `blocklist_senders.map` and `blocklist_urlhosts.map`, and a `multimap.conf` in `config/rspamd/local.d/`. rspamd then adds these symbols to matching mail, which raises its spam score and can be matched with the rspamd symbol rule field:
 
   | Symbol | Matches | Score |
   |---|---|---|
   | `BW_BLOCKLIST_DOMAIN` | Envelope sender domain | 8.0 |
   | `BW_BLOCKLIST_FROM_HDR` | Domain in the `From` header | 6.0 |
   | `BW_BLOCKLIST_SENDER` | Envelope sender address | 8.0 |
+  | `BW_BLOCKLIST_URL` | Host of a link in the message (link host feeds) | 6.0 |
+
+  The Phishing links preset matches `BW_BLOCKLIST_URL` along with rspamd's own phishing symbols.
 
   rspamd reloads the map files on its own within a minute. `multimap.conf` itself is only read when rspamd starts, so boxwatchr restarts rspamd once on its own after the first feed download. During that restart rspamd logs a few `rspamd_srv_handler: cannot read from worker's srv pipe` lines; they're harmless. If `multimap.conf` changes later, restart rspamd with **Apply** on the rspamd page. If you already have your own `multimap.conf` in `config/rspamd/local.d/`, boxwatchr leaves it alone and rspamd won't score the feeds.
 
@@ -572,6 +650,70 @@ The **Training** page feeds a whole IMAP folder to rspamd's Bayes filter. Pick a
 
 ---
 
+## Reporting spam and not-spam
+
+You can tell boxwatchr about mail it got wrong in two ways: move the message into a report folder in any mail client, or use the Thunderbird add-on. Either way a report does this:
+
+- **Spam:** rspamd learns the message as spam, the sender goes on the account's block list and off its allow list (when **Add reported senders to lists** is on), and the message is moved to the account's spam folder unless it's already there.
+- **Not spam:** rspamd learns it as ham, the sender goes on the account's allow list and off its block list (same setting), and the message is moved back to the watched folder. There it isn't run through the rules again.
+
+The email record gets the note `Reported as spam by user (folder).` (or `ham`, or `(api)`), and the email's history shows the report. Each report is logged at INFO. In dry run a report is only logged: nothing is learned, listed or moved, and a message reported from a folder in dry run isn't picked up again later.
+
+### Report folders
+
+Edit the account on the **Accounts** page. Under **Report folders**:
+
+Reporting is opt-in: every account starts with both folders **Off**.
+
+- **Report as spam**: the folder you move missed spam into. The account's spam folder is marked `(auto: Junk)` in the list, so it's easy to pick.
+- **Report as not spam**: a folder you move wanted mail into, for example a folder called `Not spam`. It can't be the spam folder.
+- **Add reported senders to lists**: off until you tick it.
+
+The watched folder can't be a report folder, and the two have to differ. Each enabled account with a report folder gets its own IMAP connection that checks the folders every 60 seconds (the `report_poll_seconds` key in the `config` table, at least 10). Only messages that arrive after a folder's first check count:
+
+- Mail already in a report folder when you turn reporting on is never reported. The same goes for what's in it when the server resets the folder's UIDVALIDITY.
+- Messages boxwatchr moved into a report folder itself are skipped, so its own decisions aren't reported back to it.
+- When the spam report folder is the spam folder, only messages boxwatchr saw in the watched folder count. Spam your provider filed there directly is not a report and its senders aren't listed.
+- In any other report folder every new message is a report. One that boxwatchr has no record of yet waits for the next check, in case the watcher is still writing it, so such a report can take up to two minutes.
+- If the server refuses to move a reported message (for example because the spam folder is missing), it's logged and the message stays where it is; it isn't learned again on the next check.
+
+### API token
+
+The add-on, or anything else that can send an HTTP request, reports through `/api/report` with a per-account token. Create it on the account's edit page under **Report from your mail client**. The token is shown once; boxwatchr only keeps a hash and the last four characters. **Create a new token** replaces it, **Revoke** removes it.
+
+```
+curl -X POST "https://boxwatchr.example.lan/api/report?kind=spam" \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: message/rfc822" \
+  --data-binary @message.eml
+```
+
+- `kind` is `spam` or `ham`, the body is the raw message, at most 25 MB.
+- The token only allows reports, for its own account. A wrong or missing token gets 401, the token of a disabled account 403, more than 60 reports a minute per token get 429.
+- The message is learned and the sender listed in any case. It's moved when boxwatchr finds it by its Message-ID: reported spam in the watched folder goes to the spam folder, reported not-spam in the spam folder goes back to the watched folder. Only a plain `<...>` Message-ID is looked up (no spaces, quotes, parentheses, braces, `%` or `*`), and only a message whose Message-ID matches exactly is moved.
+- The answer is JSON with `"ok": true` and what happened (`learned`, `list`, `found`, `moved_to`), or `"ok": false` and an `"error"`. A message that was learned but couldn't be moved still gets `"ok": true` with an `"error"`.
+
+If your reverse proxy asks for a login, let `/api/report` through without it, otherwise the add-on can't reach it.
+
+### Thunderbird add-on
+
+`contrib/thunderbird-report/` is a small Thunderbird add-on (Thunderbird 115 or later) that adds **boxwatchr: report as spam** and **boxwatchr: report as not spam** to the message list's context menu. It sends each selected message to `/api/report` and shows a notification with the result. To install it:
+
+1. Create a token for the account as described above and copy it.
+2. Zip the four files in `contrib/thunderbird-report/` (the files themselves at the top of the zip, not the folder) and name the zip `boxwatchr-report.xpi`:
+
+   ```
+   cd contrib/thunderbird-report
+   zip ../boxwatchr-report.xpi manifest.json background.js options.html options.js
+   ```
+
+3. In Thunderbird, **Tools > Add-ons and Themes**, gear icon, **Install Add-on From File...**, pick the `.xpi` and confirm. The add-on isn't signed, which Thunderbird allows.
+4. Open the add-on's **Options**, enter the address you open the dashboard with (for example `https://boxwatchr.example.lan`) and the token, and save.
+
+The add-on holds one address and one token, so its reports go to that token's account. See [`contrib/thunderbird-report/README.md`](contrib/thunderbird-report/README.md) for details.
+
+---
+
 ## rspamd settings
 
 The **rspamd** page lets you tune rspamd without editing files by hand.
@@ -583,8 +725,9 @@ The **rspamd** page lets you tune rspamd without editing files by hand.
 - Action thresholds: reject, add header and greylist scores. Add header has to be lower than reject, greylist can't be higher than add header.
 - Bayes: `min_learns` (how many messages of each class rspamd needs before Bayes counts), autolearn on or off, the autolearn spam and ham thresholds, and whether to keep spam and ham learns balanced.
 - DNS blocklists: untick a list to switch it off.
+- Antivirus and content scanners: ClamAV, oletools, ICAP, Kaspersky Scan Engine, VirusTotal and MetaDefender. See [Antivirus and content scanners](#antivirus-and-content-scanners).
 
-**Files in local.d** lists the `.conf` and `.inc` files in `config/rspamd/local.d/` and lets you create, edit and delete your own, up to 64 KB each. The files boxwatchr writes itself (`actions.conf`, `classifier-bayes.conf`, `rbl.conf` and `multimap.conf`) can only be changed through the settings above. Custom files run with rspamd's privileges, so content with `.include`, `lua_script` or `rspamd_config` is refused; put Lua into the image instead if you really need it.
+**Files in local.d** lists the `.conf` and `.inc` files in `config/rspamd/local.d/` and lets you create, edit and delete your own, up to 64 KB each. The files boxwatchr writes itself (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `antivirus.conf`, `external_services.conf` and `multimap.conf`) can only be changed through the settings above. Custom files run with rspamd's privileges, so content with `.include`, `lua_script` or `rspamd_config` is refused; put Lua into the image instead if you really need it.
 
 Every save writes the files to `config/rspamd/local.d/` and runs rspamd's config check against them without touching the running rspamd. If rspamd rejects the change, the previous files are put back. Saved changes take effect when rspamd restarts:
 
@@ -594,6 +737,77 @@ Every save writes the files to `config/rspamd/local.d/` and runs rspamd's config
 The order in which built-in, generated and your own files are applied is described in [`config/rspamd/local.d/README.md`](config/rspamd/local.d/README.md).
 
 If rspamd's config check fails when rspamd starts anyway (for example after you edited a file on disk), rspamd starts without any of the files in `config/rspamd/local.d/` and logs the error, so a typo can't take the whole container down.
+
+---
+
+## Antivirus and content scanners
+
+rspamd can hand attachments to virus scanners. boxwatchr doesn't ship one in its image, but the rspamd page has a section **Antivirus and content scanners** for the scanners rspamd supports, and `docker-compose.yml` has ClamAV and olefy ready to start.
+
+A scanner that finds something adds its symbol to the message, for example `CLAM_VIRUS` with the virus name. rspamd 4.2 gives these symbols a score of 0 and boxwatchr sets no rspamd action for them, so nothing happens to the message until a rule matches the symbol. Switch on the **Malware found by an antivirus scanner** preset for that: it flags the message and moves it to the spam folder.
+
+The settings are written to `config/rspamd/local.d/antivirus.conf` and `external_services.conf`, both managed by boxwatchr like `actions.conf`, once a scanner of that file is switched on. A version of either file you wrote yourself (without the `# Managed by boxwatchr` header) is left alone, and saving the page tells you so. Saving runs the config check, and **Apply (restart rspamd)** puts the change into effect.
+
+### ClamAV and olefy with Docker Compose
+
+The shipped `docker-compose.yml` has two services behind the `av` profile, so a plain `docker compose up -d` doesn't start them:
+
+| Service | Image | Port | What it does |
+|---|---|---|---|
+| `clamav` | `clamav/clamav:stable` | 3310 | ClamAV virus scanner. The signatures live in the `clamav-db` volume and are kept up to date by freshclam inside the container. |
+| `olefy` | `ghcr.io/mailcow/olefy:1.15` | 10050 | Runs oletools (olevba) on Office files and reports macros. |
+
+1. Start them: `docker compose --profile av up -d`. ClamAV's first start takes a few minutes while it loads its signatures; `docker compose ps` shows it `healthy` once it's ready.
+2. On the rspamd page, tick **ClamAV** with the servers `clamav:3310` and **oletools** with `olefy:10050` (both are the defaults), and **Save**.
+3. Click **Apply (restart rspamd)**.
+4. Switch on the **Malware found by an antivirus scanner** preset for your accounts.
+
+**Memory.** ClamAV needs about 2 GB of RAM, and briefly more while it reloads new signatures. On a small server, leave it out and use VirusTotal or MetaDefender instead. olefy needs little.
+
+**arm64.** `clamav/clamav:stable` is built for amd64 only. On a Raspberry Pi or another arm64 machine, change the image to `clamav/clamav-debian:stable`.
+
+**olefy settings.** The olefy image listens on 127.0.0.1 and looks for olevba in the wrong place unless told otherwise, so the compose file sets `OLEFY_BINDADDRESS=0.0.0.0`, `OLEFY_BINDPORT=10050` and `OLEFY_OLEVBA_PATH=/usr/bin/olevba`. Keep them if you copy the service into your own compose file.
+
+**Host names.** rspamd resolves names through the built-in unbound, which doesn't know Docker's service names. So every time rspamd starts, boxwatchr looks up the host of each `servers = "host:port"` line in `antivirus.conf` and `external_services.conf` with Docker's resolver and writes the address instead, with the name in a comment after it. A name that can't be resolved is left as it is, and the log (and the config test on the rspamd page) says `WARNING: cannot resolve scanner host 'clamav' from antivirus.conf. Is its container running?`. The scanners have to be on the same Docker network as boxwatchr; with the shipped compose file they are. If you start boxwatchr with `docker run`, create a network and attach all three containers to it. A recreated scanner container can get a new address, so click **Apply** on the rspamd page (or restart boxwatchr) after recreating one.
+
+### Other scanners
+
+| Scanner | Fields | Notes |
+|---|---|---|
+| ICAP antivirus | Product, scheme, servers (`host:1344`) | Any antivirus with an ICAP server. **Product** fills in the scheme: Kaspersky Scan Engine `av/respmod`, ESET `scan`, Sophos `respmod`, McAfee Web Gateway `respmod`, F-Secure `respmod`, Symantec Protection Engine `avscan`, Trend Micro IWSVA `avscan`, C-ICAP / ClamAV `squidclamav`, or **Custom** with your own scheme. Symbol `ICAP_VIRUS`. |
+| Kaspersky Scan Engine (HTTP mode) | Servers, authorization string, HTTPS | The authorization string is only needed when the engine is set up to require one. Symbol `KASPERSKY_VIRUS`. |
+| VirusTotal | API key, minimum engines (default 3) | Looks up the hashes of attachments; the files themselves aren't uploaded. The free API allows 4 lookups a minute. Symbols `VIRUSTOTAL_HIGH`, `VIRUSTOTAL_MEDIUM` and others. |
+| MetaDefender Cloud | API key | Hash lookups at OPSWAT. Symbols `METADEFENDER_HIGH`, `METADEFENDER_MEDIUM` and others. |
+
+Servers are `host:port`, several separated by commas, with a host name or an IP address (`[...]` for IPv6). Saved API keys and authorization strings are never shown again; leave the field empty to keep the stored one. VirusTotal and MetaDefender receive hashes of your attachments.
+
+### Checking that it works
+
+Send rspamd a message with the EICAR test file attached. The file is harmless and every scanner detects it:
+
+```
+docker compose exec -T boxwatchr rspamc << 'MAIL'
+From: test@example.com
+To: you@example.com
+Subject: EICAR test
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain
+
+test
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="eicar.com"
+Content-Transfer-Encoding: base64
+
+WDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJTEUhJEgrSCo=
+--b--
+MAIL
+```
+
+The output should list `Symbol: CLAM_VIRUS (0.00)[Eicar-Test-Signature]` (or `ICAP_VIRUS`, `KASPERSKY_VIRUS`, ...). A score of 0.00 is expected, see above. rspamc only scans; nothing is learned or moved. If the symbol is missing, look for the host name warning and for rspamd errors mentioning `clamav` in `docker compose logs boxwatchr`. Real mail with that symbol is flagged and moved by the Malware preset.
 
 ---
 
@@ -635,7 +849,7 @@ System logs, newest first. Filterable by log level, date range and account. Usef
 
 ### Accounts
 
-Add, edit, enable, disable, delete and restart account watchers. See [Accounts](#accounts).
+Add, edit, enable, disable, delete and restart account watchers. An account's edit page also has its report folders and API token. See [Accounts](#accounts) and [Reporting spam and not-spam](#reporting-spam-and-not-spam).
 
 ### Config
 
@@ -655,6 +869,8 @@ There is no "re-run setup" button. Everything the setup wizard asks for can be c
 | `11334` | rspamd web interface. Listens on 127.0.0.1 inside the container unless `RSPAMD_UI_EXPOSE=true`. |
 
 rspamd's scanner (11333), Redis (6379) and unbound (5335) only listen on 127.0.0.1 inside the container and are never exposed.
+
+The optional scanner containers listen on the compose network only, nothing is published: ClamAV on `3310`, olefy on `10050`.
 
 ---
 
@@ -701,14 +917,16 @@ boxwatchr stores everything in two folders on your host:
 
 - `config/`
   - `.env`, your environment variables.
-  - `rspamd/local.d/`, rspamd config files: yours, and the ones the rspamd and Blocklists pages write (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `multimap.conf`). See [`config/rspamd/local.d/README.md`](config/rspamd/local.d/README.md) for the order they're applied in. Incorrect rspamd configuration can affect scoring and Bayesian learning, so proceed with caution.
-  - `rspamd/maps/`, the blocklist map files rspamd reads (`blocklist_domains.map`, `blocklist_senders.map`). They're rewritten from the database whenever the feeds change, and rspamd reloads them within a minute.
+  - `rspamd/local.d/`, rspamd config files: yours, and the ones the rspamd and Blocklists pages write (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `antivirus.conf`, `external_services.conf`, `multimap.conf`). See [`config/rspamd/local.d/README.md`](config/rspamd/local.d/README.md) for the order they're applied in. Incorrect rspamd configuration can affect scoring and Bayesian learning, so proceed with caution.
+  - `rspamd/maps/`, the blocklist map files rspamd reads (`blocklist_domains.map`, `blocklist_senders.map`, `blocklist_urlhosts.map`). They're rewritten from the database whenever the feeds change, and rspamd reloads them within a minute.
 - `data/`
   - `boxwatchr.db`, the SQLite database: accounts, rules, presets, lists, settings, email history and logs. The `-wal` and `-shm` files next to it belong to it.
   - `redis/`, the Bayesian training data.
   - `secret.key`, the key that encrypts your stored IMAP passwords. Only readable by its owner (0600).
   - `rspamd-ui-password`, the generated rspamd web interface password (only when `RSPAMD_PASSWORD` isn't set).
   - `setup-token`, the first-run setup token. Removed once setup is done.
+
+The optional ClamAV container keeps its signatures in the Docker volume `clamav-db`. It doesn't need a backup; freshclam downloads them again.
 
 **Back these up.** The database has your entire email processing history. The Redis data has your Bayesian training. Losing it means rspamd starts fresh.
 
@@ -773,6 +991,14 @@ boxwatchr exits with code 1 when something it depends on is broken: unbound, Red
 
 If the log says `/app/data is not writable`, fix the ownership of your `data/` folder or set `PUID` and `PGID` to match it.
 
+**cannot resolve scanner host**
+
+`WARNING: cannot resolve scanner host 'clamav' from antivirus.conf` means the scanner container wasn't running or isn't on boxwatchr's Docker network when rspamd started. Start it with `docker compose --profile av up -d`, wait until it's healthy, and click **Apply** on the rspamd page. See [Antivirus and content scanners](#antivirus-and-content-scanners).
+
+**The Thunderbird add-on says the report failed**
+
+The notification shows the server's answer. `Missing or invalid API token.` means the token was revoked or replaced; create a new one on the account's edit page. `HTTP 401` or `HTTP 403` without that text usually comes from a reverse proxy that asks for a login; let `/api/report` through. `NetworkError` means Thunderbird can't reach the address in the add-on's options.
+
 **rspamd config test fails**
 
 If the config check fails when rspamd starts, rspamd runs without any of the files in `config/rspamd/local.d/` until the problem is fixed. That includes the files boxwatchr writes there, such as the blocklist `multimap.conf`. The log shows rspamd's error, which names the file and line:
@@ -815,9 +1041,10 @@ Other things worth knowing:
 
 - A fresh install can only be set up with the one-time setup token from the container log, so nobody else on your network can claim it first.
 - The rspamd controller (which can retrain Bayes and change settings) only listens inside the container unless you set `RSPAMD_UI_EXPOSE=true`.
+- API tokens for `/api/report` are stored as SHA-256 hashes with only their last four characters in clear, and compared in constant time. A token can only report messages for its own account, at most 60 a minute. The endpoint takes no session cookie, so it needs no CSRF token.
 - The dashboard sends a strict Content-Security-Policy and the usual security headers. Bootstrap and the icons are bundled in the image; no page loads anything from a CDN.
 - The update check asks the GitHub Releases API of this fork (`RiDDiX/boxwatchr`) for the latest version, at most once an hour, in the background. It never holds up a page, and you can turn it off in Config.
-- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, and, while Check for Updates is on, the boxwatchr and rspamd release lookups on GitHub.
+- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for Updates is on, the boxwatchr and rspamd release lookups on GitHub.
 
 The rspamd HTTP connection is intentionally plain HTTP on localhost. There's no need for TLS when both services are on the same machine.
 
@@ -829,7 +1056,7 @@ Running boxwatchr behind a reverse proxy is strongly recommended if your dashboa
 - Use your own domain instead of a raw IP address and port
 - Add HTTP basic authentication at the proxy level as an extra layer on top of (or instead of) the built-in web password
 
-Set `TRUST_PROXY=true` so boxwatchr sees the real client IP, and `SECURE_COOKIES=true` once the dashboard is only served over HTTPS.
+Set `TRUST_PROXY=true` so boxwatchr sees the real client IP, and `SECURE_COOKIES=true` once the dashboard is only served over HTTPS. If the proxy adds basic authentication, leave `/api/report` out of it: the Thunderbird add-on authenticates with its API token and can't answer a login prompt.
 
 Popular options include Nginx Proxy Manager, Caddy, Traefik, and nginx. For nginx and Apache, example configurations are included in the `reverse-proxy/` directory of this repository. They cover SSL, OCSP stapling, security headers, IP-based access control, optional basic auth, and sub-path proxying for the rspamd web interface at `/rspamd-ui/` (which needs `RSPAMD_UI_EXPOSE=true` and is limited to private networks in the examples). Don't proxy `/rspamd` or `/rspamd/` to rspamd: those paths belong to boxwatchr's own rspamd settings page.
 

@@ -1,0 +1,23 @@
+{% macro rule_list(rules, action_labels) %}
+{% set op_labels = {"equals": "equals", "not_equals": "does not equal", "contains": "contains",
+    "not_contains": "does not contain", "contains_any": "contains any of", "not_contains_any": "contains none of",
+    "is_empty": "is empty", "greater_than": ">", "less_than": "<", "greater_than_or_equal": ">=",
+    "less_than_or_equal": "<="} %}
+<ol class="small mb-0 mt-2 ps-3">
+    {% for rule in rules %}
+    <li class="mb-2">
+        <div class="fw-medium">{{ rule.name }} <span class="text-secondary fw-normal">(match {{ rule.match or "all" }})</span></div>
+        <ul class="list-unstyled mb-1">
+            {% for c in rule.conditions %}
+            {% if c.operator == "is_empty" %}
+            <li><code>{{ c.field }}</code> <span class="text-secondary">{{ "is empty" if c.value == "true" else "is not empty" }}</span></li>
+            {% else %}
+            <li><code>{{ c.field }}</code> <span class="text-secondary">{{ op_labels.get(c.operator, c.operator) }}</span> <code class="text-break">{{ c.value }}</code></li>
+            {% endif %}
+            {% endfor %}
+        </ul>
+        <div><span class="text-secondary">then</span> {% for a in rule.actions %}{{ action_labels.get(a.type, a.type) }}{% if a.destination %} <code>{{ a.destination }}</code>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</div>
+    </li>
+    {% endfor %}
+</ol>
+{% endmacro %}

@@ -7,7 +7,7 @@ from boxwatchr.database import db_connection, insert_rule, update_rule, enqueue_
 from boxwatchr.notes import action_sentence
 from boxwatchr.rules import (
     validate_rule, check_rule, load_rules, parse_headers, build_list_flags, refresh_missing_destinations,
-    TERMINAL_ACTIONS,
+    sender_display_name, TERMINAL_ACTIONS,
 )
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, _check_csrf, _account_name, resolve_account_id,
@@ -198,12 +198,14 @@ def rule_run(rule_id):
                     logger.debug("Rule run: UID %s not in current folder, skipping", uid)
                     continue
 
+                headers = parse_headers(email_row["raw_headers"] or "")
                 email_data = {
                     "sender": email_row["sender"] or "",
+                    "sender_display_name": sender_display_name(email_row["raw_headers"] or ""),
                     "subject": email_row["subject"] or "",
                     "recipients": [r for r in (email_row["recipients"] or "").split(",") if r],
                     "raw_headers": email_row["raw_headers"] or "",
-                    "headers": parse_headers(email_row["raw_headers"] or ""),
+                    "headers": headers,
                     "attachments": json.loads(email_row["attachments"] or "[]"),
                 }
 

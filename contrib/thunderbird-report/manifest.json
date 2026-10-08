@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "boxwatchr report",
+  "description": "Report selected messages to boxwatchr as spam or not spam.",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "boxwatchr-report@riddix.github.io",
+      "strict_min_version": "115.0"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "options_ui": {
+    "page": "options.html"
+  },
+  "permissions": [
+    "messagesRead",
+    "menus",
+    "notifications",
+    "storage",
+    "http://*/*",
+    "https://*/*"
+  ]
+}

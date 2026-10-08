@@ -75,11 +75,92 @@
         </div>
     </div>
 
+    {% if not is_new %}
+    <div class="card mb-4" id="reporting">
+        <div class="card-body">
+            <h2 class="card-subtitle">Report folders</h2>
+            <p class="small text-secondary">
+                Off until you pick a folder. Move a message into a report folder in any mail client and boxwatchr
+                picks it up within a minute or two: spam is learned as spam and moved to the spam folder, not-spam is
+                learned as ham and moved back to {{ account.folder }}. Only mail that arrives after the folder is set
+                counts, and never mail boxwatchr moved there itself. When the spam folder is the spam report folder,
+                only messages boxwatchr saw in {{ account.folder }} count, not what the provider filed there.
+            </p>
+            {% if folders %}
+            <div class="row g-3">
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="report_spam_folder">Report as spam</label>
+                    <select name="report_spam_folder" id="report_spam_folder" class="form-select">
+                        <option value=""{% if not report.spam_folder %} selected{% endif %}>Off</option>
+                        {% for f in folders if f != account.folder %}
+                        <option value="{{ f }}"{% if f == report.spam_folder %} selected{% endif %}>{% if f == report.auto_folder %}(auto: {{ f }}){% else %}{{ f }}{% endif %}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="report_ham_folder">Report as not spam</label>
+                    <select name="report_ham_folder" id="report_ham_folder" class="form-select">
+                        <option value=""{% if not report.ham_folder %} selected{% endif %}>Off</option>
+                        {% for f in folders if f != account.folder %}
+                        <option value="{{ f }}"{% if f == report.ham_folder %} selected{% endif %}>{{ f }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-12">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="report_blocklist" value="1" id="report_blocklist"{% if report.blocklist %} checked{% endif %}>
+                        <label class="form-check-label" for="report_blocklist">Add reported senders to lists</label>
+                        <div class="form-text">Spam senders go on this account's block list, not-spam senders on its allow list.</div>
+                    </div>
+                </div>
+            </div>
+            {% else %}
+            <p class="small text-warning mb-0">Could not read the folder list from the server, so the report folders can't be changed right now.</p>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
     <div class="d-flex gap-2">
         <button type="submit" class="btn btn-primary">Save</button>
         <a href="/accounts" class="btn btn-outline-secondary">Cancel</a>
     </div>
 </form>
+
+{% if not is_new %}
+<div class="card my-4" id="api-token">
+    <div class="card-body">
+        <h2 class="card-subtitle">Report from your mail client</h2>
+        <p class="small text-secondary">
+            The Thunderbird add-on in <code>contrib/thunderbird-report/</code> adds "report as spam" and
+            "report as not spam" to the message menu. It sends the message to <code>{{ report_url }}</code>
+            with this account's API token. The token only allows reporting messages.
+        </p>
+        {% if new_token %}
+        <div class="alert alert-warning small mb-3">
+            <div class="mb-2">Copy this token now. It is shown only once:</div>
+            <input type="text" class="form-control font-monospace" value="{{ new_token }}" readonly>
+        </div>
+        {% elif report.token_hint %}
+        <p class="small mb-3">A token ending in <code>{{ report.token_hint }}</code> is active.</p>
+        {% else %}
+        <p class="small mb-3">No token yet.</p>
+        {% endif %}
+        <div class="d-flex gap-2 flex-wrap">
+            <form method="post" action="/accounts/{{ account.id }}/token"{% if report.token_hint or new_token %} data-confirm="Create a new token? The current one stops working."{% endif %}>
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">{% if report.token_hint or new_token %}Create a new token{% else %}Create a token{% endif %}</button>
+            </form>
+            {% if report.token_hint or new_token %}
+            <form method="post" action="/accounts/{{ account.id }}/token/revoke" data-confirm="Revoke the token? The add-on stops working until it gets a new one.">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-danger btn-sm">Revoke</button>
+            </form>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endif %}
 
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='scripts/config.js') }}"></script>{% endblock %}

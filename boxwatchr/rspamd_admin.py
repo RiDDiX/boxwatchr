@@ -6,6 +6,8 @@ take effect on the next restart. configtest() checks them against a scratch
 copy of the config first, without touching the running rspamd.
 """
 
+import copy
+import ipaddress
 import json
 import math
 import os
@@ -40,7 +42,11 @@ OUTPUT_LINES = 40
 
 # First line of every file boxwatchr writes into local.d.
 MANAGED_HEADER = "# Managed by boxwatchr"
-MANAGED_FILES = ("actions.conf", "classifier-bayes.conf", "rbl.conf", "multimap.conf")
+_HEADER_LINE = MANAGED_HEADER + ". Edit these values on the rspamd page; changes here are overwritten.\n"
+SCANNER_FILES = ("antivirus.conf", "external_services.conf")
+_SCANNERS_OFF = "enabled = false;\n"
+MANAGED_FILES = ("actions.conf", "classifier-bayes.conf", "rbl.conf", "multimap.conf",
+                 "antivirus.conf", "external_services.conf")
 _CUSTOM_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\.(conf|inc)$")
 
 # RBLs rspamd 4.2 enables by default (senderscore is off upstream already).
@@ -49,6 +55,41 @@ RBL_NAMES = (
     "RSPAMD_EMAILBL", "MSBL_EBL", "SURBL_MULTI", "SURBL_HASHBL", "URIBL_MULTI", "RSPAMD_URIBL",
     "DBL", "SPAMHAUS_ZEN_URIBL", "SEM_URIBL_UNKNOWN", "SEM_URIBL_FRESH15_UNKNOWN",
 )
+
+# (key, label, ICAP scheme) for the ICAP product picker; "custom" takes the
+# scheme from the user.
+ICAP_PRODUCTS = (
+    ("kaspersky", "Kaspersky Scan Engine", "av/respmod"),
+    ("eset", "ESET", "scan"),
+    ("sophos", "Sophos", "respmod"),
+    ("mcafee", "McAfee Web Gateway", "respmod"),
+    ("fsecure", "F-Secure", "respmod"),
+    ("symantec", "Symantec Protection Engine", "avscan"),
+    ("trendmicro", "Trend Micro IWSVA", "avscan"),
+    ("c-icap", "C-ICAP / ClamAV", "squidclamav"),
+    ("custom", "Custom", ""),
+)
+_ICAP_SCHEMES = {key: scheme for key, _label, scheme in ICAP_PRODUCTS}
+
+ANTIVIRUS_LABELS = {
+    "clamav": "ClamAV", "icap": "ICAP", "kaspersky_se": "Kaspersky Scan Engine",
+    "virustotal": "VirusTotal", "metadefender": "MetaDefender", "oletools": "oletools",
+}
+ANTIVIRUS_DEFAULTS = {
+    "clamav": {"enabled": False, "servers": "clamav:3310"},
+    "icap": {"enabled": False, "product": "kaspersky", "servers": "", "scheme": "av/respmod"},
+    "kaspersky_se": {"enabled": False, "servers": "", "use_https": False, "auth_string": ""},
+    "virustotal": {"enabled": False, "apikey": "", "minimum_engines": 3},
+    "metadefender": {"enabled": False, "apikey": ""},
+    "oletools": {"enabled": False, "servers": "olefy:10050"},
+}
+_SECRETS = ("apikey", "auth_string")
+_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                      r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+_SCHEME_RE = re.compile(r"^[A-Za-z0-9_./-]{1,64}$")
+# Written inside quoted strings in the rspamd config, where quotes, "\" and
+# "$" (variable expansion) would change the meaning.
+_SECRET_RE = re.compile(r"^[A-Za-z0-9._~+/=:-]{1,512}$")
 
 # Same values the entrypoint generates, and rspamd's own action thresholds.
 DEFAULT_SETTINGS = {
@@ -61,6 +102,7 @@ DEFAULT_SETTINGS = {
     "ham_threshold": -0.5,
     "check_balance": True,
     "disabled_rbls": [],
+    "antivirus": ANTIVIRUS_DEFAULTS,
 }
 
 _lock = threading.Lock()  # one writer / configtest / restart at a time
@@ -230,6 +272,77 @@ def _flag(value):
     return str(value or "").strip().lower() in ("1", "true", "on", "yes")
 
 
+def _valid_servers(value):
+    """True for "host:port", several separated by commas, with a host name
+    or an IP address ([...] for IPv6) as host."""
+    parts = [part.strip() for part in value.split(",")]
+    if not value.strip() or not all(parts):
+        return False
+    for part in parts:
+        host, _sep, port = part.rpartition(":")
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535 or not host:
+            return False
+        if host.startswith("[") and host.endswith("]"):
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError:
+                return False
+        elif not _HOST_RE.match(host):
+            return False
+    return True
+
+
+def _validate_antivirus(raw):
+    """(antivirus settings, errors). Fields of a disabled scanner are only
+    checked when they are filled in, so a half-filled disabled one never
+    blocks a save. Error messages never contain the API keys."""
+    raw = raw if isinstance(raw, dict) else {}
+    result, errors = {}, []
+    for scanner, defaults in ANTIVIRUS_DEFAULTS.items():
+        given = raw.get(scanner) if isinstance(raw.get(scanner), dict) else {}
+        label = ANTIVIRUS_LABELS[scanner]
+        entry = {}
+        for key, default in defaults.items():
+            # A missing scheme comes from the product below.
+            value = given.get(key, "" if key == "scheme" else default)
+            if isinstance(default, bool):
+                entry[key] = _flag(value)
+            elif key == "minimum_engines":
+                try:
+                    entry[key] = int(str(value).strip())
+                except ValueError:
+                    entry[key] = 0
+            else:
+                entry[key] = str("" if value is None else value).strip()
+        result[scanner] = entry
+        if "minimum_engines" in entry and not 1 <= entry["minimum_engines"] <= 100:
+            if entry["enabled"]:
+                errors.append("%s minimum engines must be a whole number from 1 to 100." % label)
+            entry["minimum_engines"] = defaults["minimum_engines"]
+        if scanner == "icap":
+            if entry["product"] not in _ICAP_SCHEMES:
+                if entry["enabled"]:
+                    errors.append("Pick an ICAP product.")
+                entry["product"] = defaults["product"]
+            if not entry["scheme"]:
+                entry["scheme"] = _ICAP_SCHEMES[entry["product"]]
+        enabled = entry["enabled"]
+        if "servers" in entry and (enabled or entry["servers"]) and not _valid_servers(entry["servers"]):
+            errors.append("%s servers must be host:port (a host name or IP address), "
+                          "several separated by commas." % label)
+        if scanner == "icap" and (enabled or entry["scheme"]) and not _SCHEME_RE.match(entry["scheme"]):
+            errors.append("The ICAP scheme is required and may only contain letters, digits and . _ / -")
+        for key in _SECRETS:
+            if key not in entry:
+                continue
+            value = entry[key]
+            if key == "apikey" and enabled and not value:
+                errors.append("%s needs an API key." % label)
+            elif value and not _SECRET_RE.match(value):
+                errors.append("The %s %s contains characters that are not allowed." % (label, key.replace("_", " ")))
+    return result, errors
+
+
 def validate_settings(raw):
     """Check settings from the form (strings) or from stored JSON. Returns
     (settings, errors)."""
@@ -278,6 +391,8 @@ def validate_settings(raw):
         errors.append("The greylist threshold must not be higher than the add header threshold.")
     if {"spam_threshold", "ham_threshold"} <= settings.keys() and settings["ham_threshold"] >= settings["spam_threshold"]:
         errors.append("The autolearn ham threshold must be lower than the spam threshold.")
+    settings["antivirus"], av_errors = _validate_antivirus(raw.get("antivirus"))
+    errors += av_errors
     return settings, errors
 
 
@@ -289,11 +404,11 @@ def load_settings():
         logger.warning("Could not read the saved rspamd settings, using defaults: %s", e)
         stored = {}
     if not isinstance(stored, dict) or not stored:
-        return dict(DEFAULT_SETTINGS)
+        return copy.deepcopy(DEFAULT_SETTINGS)
     settings, errors = validate_settings(dict(DEFAULT_SETTINGS, **stored))
     if errors:
         logger.warning("Saved rspamd settings are invalid, using defaults: %s", " ".join(errors))
-        return dict(DEFAULT_SETTINGS)
+        return copy.deepcopy(DEFAULT_SETTINGS)
     return settings
 
 
@@ -301,10 +416,51 @@ def _num(value):
     return repr(round(float(value), 2))
 
 
+def _ucl(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return '"%s"' % value
+
+
+def _block(name, **items):
+    return "%s {\n%s}\n" % (name, "".join("  %s = %s;\n" % (key, _ucl(value)) for key, value in items.items()))
+
+
+def render_antivirus(antivirus):
+    """(antivirus.conf, external_services.conf) bodies for the enabled
+    scanners. The scanners only add their symbols, which score 0 in rspamd
+    4.2; the malware preset is what moves an infected message."""
+    av = antivirus or ANTIVIRUS_DEFAULTS
+    blocks = []
+    if av["clamav"]["enabled"]:
+        blocks.append(_block("clamav", type="clamav", servers=av["clamav"]["servers"], symbol="CLAM_VIRUS",
+                             scan_mime_parts=True, max_size=20000000))
+    if av["icap"]["enabled"]:
+        blocks.append(_block("icap", type="icap", scheme=av["icap"]["scheme"], servers=av["icap"]["servers"],
+                             symbol="ICAP_VIRUS"))
+    kse = av["kaspersky_se"]
+    if kse["enabled"]:
+        extra = {"auth_string": kse["auth_string"]} if kse["auth_string"] else {}
+        blocks.append(_block("kaspersky_se", type="kaspersky_se", servers=kse["servers"], use_https=kse["use_https"],
+                             symbol="KASPERSKY_VIRUS", **extra))
+    if av["virustotal"]["enabled"]:
+        blocks.append(_block("virustotal", type="virustotal", apikey=av["virustotal"]["apikey"],
+                             minimum_engines=av["virustotal"]["minimum_engines"]))
+    if av["metadefender"]["enabled"]:
+        blocks.append(_block("metadefender", type="metadefender", apikey=av["metadefender"]["apikey"]))
+    external = []
+    if av["oletools"]["enabled"]:
+        external.append(_block("oletools", type="oletools", servers=av["oletools"]["servers"], scan_mime_parts=True,
+                               timeout=5.0))
+    return ("".join(blocks) or "enabled = false;\n"), ("".join(external) or "enabled = false;\n")
+
+
 def render_files(settings):
     """{file name: content} for the files the settings own. None means the
     file should not exist (no RBL is disabled)."""
-    header = MANAGED_HEADER + ". Edit these values on the rspamd page; changes here are overwritten.\n"
+    header = _HEADER_LINE
     actions = header + "reject = %s;\nadd_header = %s;\ngreylist = %s;\n" % (
         _num(settings["reject"]), _num(settings["add_header"]), _num(settings["greylist"]))
     if settings["autolearn"]:
@@ -329,7 +485,9 @@ def render_files(settings):
     if settings["disabled_rbls"]:
         rbl = header + "rbls {\n" + "".join(
             "  %s { enabled = false; }\n" % name for name in settings["disabled_rbls"]) + "}\n"
-    return {"actions.conf": actions, "classifier-bayes.conf": bayes, "rbl.conf": rbl}
+    antivirus, external = render_antivirus(settings.get("antivirus"))
+    return {"actions.conf": actions, "classifier-bayes.conf": bayes, "rbl.conf": rbl,
+            "antivirus.conf": header + antivirus, "external_services.conf": header + external}
 
 
 def _put(name, content):
@@ -375,13 +533,33 @@ def _backup_foreign(files):
             logger.warning("%s was not written by boxwatchr; kept a copy as %s.bak", path, name)
 
 
+def foreign_scanner_files():
+    """The scanner files in local.d that the user wrote (no managed header)."""
+    return [name for name in SCANNER_FILES
+            if not (_read(_local_path(name)) or MANAGED_HEADER).startswith(MANAGED_HEADER)]
+
+
+def _leave_scanner_files(files):
+    """Take out of files the scanner files boxwatchr must not write: one the
+    user wrote stays as it is, like multimap.conf, and one that would only
+    switch its scanners off is not created when it does not exist yet."""
+    for name in foreign_scanner_files():
+        files.pop(name, None)
+        logger.warning("%s was not written by boxwatchr, leaving it alone. The scanners on the rspamd page "
+                       "are not used until it is removed.", _local_path(name))
+    for name in SCANNER_FILES:
+        if files.get(name) == _HEADER_LINE + _SCANNERS_OFF and _read(_local_path(name)) is None:
+            del files[name]
+    return files
+
+
 def restore_managed_files():
     """Write the files of the saved settings that are missing on disk (a
     new config volume, a deleted file) and restart rspamd so it uses them.
     Called once at startup. Returns the names written."""
     if not get_config("rspamd_settings", "") or not os.path.isdir(config.RSPAMD_LOCAL_D):
         return []
-    files = render_files(load_settings())
+    files = _leave_scanner_files(render_files(load_settings()))
     missing = {name: content for name, content in files.items()
                if content is not None and not os.path.exists(_local_path(name))}
     if not missing:
@@ -414,7 +592,7 @@ def save_settings(raw):
         return False, errors, ""
     with _lock:
         try:
-            files = render_files(settings)
+            files = _leave_scanner_files(render_files(settings))
             _backup_foreign(files)
             previous = _write_files(files)
         except OSError as e:
@@ -426,10 +604,12 @@ def save_settings(raw):
             logger.warning("rspamd rejected the new settings, previous files restored")
             return False, ["rspamd rejected the new settings, so the previous files were put back."], output
         set_config("rspamd_settings", json.dumps(settings))
+    scanners = [name for name, entry in settings["antivirus"].items() if entry["enabled"]]
     logger.info(
-        "Saved rspamd settings: reject=%s add_header=%s greylist=%s min_learns=%s autolearn=%s, %s RBL(s) off",
+        "Saved rspamd settings: reject=%s add_header=%s greylist=%s min_learns=%s autolearn=%s, %s RBL(s) off, "
+        "scanners: %s",
         settings["reject"], settings["add_header"], settings["greylist"], settings["min_learns"],
-        settings["autolearn"], len(settings["disabled_rbls"])
+        settings["autolearn"], len(settings["disabled_rbls"]), ", ".join(scanners) or "none"
     )
     return True, [], output
 

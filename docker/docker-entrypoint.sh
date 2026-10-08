@@ -3,10 +3,61 @@ set -e
 
 USER_LOCAL_D=/app/config/rspamd/local.d
 
+# rspamd resolves upstream names through unbound, which does not know Docker
+# service names. Replace host names in servers = "host:port" lines of the
+# scanner configs with the address Docker's resolver gives for them.
+# A container that gets a new address needs an rspamd restart to be found.
+resolve_scanner_hosts() {
+    for f in "$1/antivirus.conf" "$1/external_services.conf"; do
+        [ -f "$f" ] || continue
+        name=${f##*/}
+        out=""
+        while IFS= read -r line || [ -n "$line" ]; do
+            val=$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*servers[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')
+            if [ -n "$val" ]; then
+                new=""
+                changed=""
+                set -f
+                for item in $(printf '%s' "$val" | tr ',' ' '); do
+                    host=${item%:*}
+                    port=""
+                    [ "$host" != "$item" ] && port=":${item##*:}"
+                    case "$host" in
+                        *[!0-9.]*)
+                            case "$host" in
+                                \[*|/*) ;;
+                                *)
+                                    ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')
+                                    if [ -n "$ip" ]; then
+                                        item="$ip$port"
+                                        changed=1
+                                    else
+                                        echo "WARNING: cannot resolve scanner host '$host' from $name. Is its container running?" >&2
+                                    fi ;;
+                            esac ;;
+                    esac
+                    new="${new:+$new,}$item"
+                done
+                set +f
+                if [ -n "$changed" ]; then
+                    prefix=${line%%\"*}
+                    rest=${line#*\"}
+                    rest=${rest#*\"}
+                    line="$prefix\"$new\"$rest # $val"
+                fi
+            fi
+            out="$out$line
+"
+        done < "$f"
+        printf '%s' "$out" > "$f"
+    done
+}
+
 # Fill an rspamd local.d directory. Order matters, later files win:
 #   1. baked defaults from the image
 #   2. generated files the user may override (greylist.conf, classifier-bayes.conf)
-#   3. *.conf and *.inc from /app/config/rspamd/local.d (only when $2 is "user")
+#   3. *.conf and *.inc from /app/config/rspamd/local.d (only when $2 is "user"),
+#      with scanner host names in antivirus.conf/external_services.conf resolved
 #   4. generated files that must win (worker-controller.inc, redis.conf, options.inc)
 build_rspamd_local_d() {
     dir=$1
@@ -38,6 +89,7 @@ EOF
             fi
         done
     fi
+    resolve_scanner_hosts "$dir"
 
     case "$RSPAMD_UI_EXPOSE" in
         true|TRUE|True|1|yes) bind="*:11334" ;;

@@ -100,8 +100,8 @@ class MigrationTests(unittest.TestCase):
 
         fresh = schema_of(fresh_path)
         migrated = schema_of(migrated_path)
-        self.assertEqual(fresh[3], 7)
-        self.assertEqual(migrated[3], 7)
+        self.assertEqual(fresh[3], 8)
+        self.assertEqual(migrated[3], 8)
         self.assertEqual(fresh[0], migrated[0])
         self.assertEqual(fresh[1], migrated[1])
         self.assertEqual(fresh[2], migrated[2])
@@ -116,6 +116,11 @@ class MigrationTests(unittest.TestCase):
         for column in ("etag", "last_modified", "last_error"):
             self.assertIn(column, fresh[1]["blocklist_sources"])
         self.assertIn("baseline_done", fresh[1]["folder_state"])
+        for column in ("rules", "risk", "notes", "requires"):
+            self.assertIn(column, fresh[1]["presets"])
+        for column in ("report_spam_folder", "report_ham_folder", "report_blocklist", "api_token_hash", "api_token_hint"):
+            self.assertIn(column, fresh[1]["accounts"])
+        self.assertEqual(set(fresh[1]["report_state"]), {"account_id", "folder", "uidvalidity", "last_uid"})
 
         def builtin_rows(path):
             conn = sqlite3.connect(path)
@@ -130,8 +135,12 @@ class MigrationTests(unittest.TestCase):
         seeded = builtin_rows(fresh_path)
         self.assertEqual(seeded, builtin_rows(migrated_path))
         self.assertEqual({r[0] for r in seeded}, {
-            "builtin-disposable", "builtin-sfs-toxic", "builtin-burner", "builtin-disposable-extended"})
-        self.assertEqual({r[0] for r in seeded if r[5]}, {"builtin-disposable", "builtin-sfs-toxic"})
+            "builtin-disposable", "builtin-sfs-toxic", "builtin-burner", "builtin-disposable-extended",
+            "builtin-blackbook", "builtin-blp-scam", "builtin-urlhaus", "builtin-phishing-army", "builtin-threatfox"})
+        self.assertEqual({r[0] for r in seeded if r[5]}, {
+            "builtin-disposable", "builtin-sfs-toxic", "builtin-blackbook", "builtin-urlhaus"})
+        self.assertEqual({(r[0], r[6]) for r in seeded if r[3] == "url_host"}, {
+            ("builtin-urlhaus", 6), ("builtin-phishing-army", 24), ("builtin-threatfox", 24)})
 
         with database._db() as conn:
             row = conn.execute("SELECT content_hash, retry_count FROM emails WHERE id = 'e1'").fetchone()
@@ -152,7 +161,54 @@ class MigrationTests(unittest.TestCase):
                 database._migrate_v5_to_v6(conn)
         row = database.get_blocklist_source("builtin-disposable")
         self.assertEqual(row["enabled"], 0)
-        self.assertEqual(len(database.get_blocklist_sources()), 4)
+        self.assertEqual(len(database.get_blocklist_sources()), 9)
+
+    def test_v8_takes_link_host_feeds_and_keeps_entries(self):
+        support.fresh_db()
+        with database._db() as conn:
+            # Old table that only took domain and sender feeds.
+            conn.execute("DROP TABLE blocklist_entries")
+            conn.execute("DROP TABLE blocklist_sources")
+            conn.execute(database._BLOCKLIST_SOURCES_SQL.replace(",'url_host'", ""))
+            database._apply_v6(conn)
+            conn.execute(database._BLOCKLIST_ENTRIES_SQL)
+            conn.execute(database._BLOCKLIST_INDEX_SQL)
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind, enabled, etag) VALUES"
+                         " ('builtin-disposable', 'D', 'u', 'domain', 0, 'e1')")
+            conn.execute("INSERT INTO blocklist_entries VALUES ('builtin-disposable', 'bad.example')")
+            conn.commit()
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO blocklist_sources (id, name, url, kind) VALUES ('x', 'X', 'u', 'url_host')")
+            conn.rollback()
+            with database._transaction(conn):
+                database._migrate_v7_to_v8(conn)
+                database._migrate_v7_to_v8(conn)
+        row = database.get_blocklist_source("builtin-disposable")
+        self.assertEqual((row["enabled"], row["etag"]), (0, "e1"))
+        self.assertEqual(database.count_entries("builtin-disposable"), 1)
+        self.assertEqual(database.get_blocklist_source("builtin-urlhaus")["kind"], "url_host")
+        database.add_blocklist_source("Links", "https://example.org/hosts", "url_host")
+        _, _, indexes, _ = schema_of(database.DB_PATH)
+        self.assertEqual(indexes["idx_blocklist_entries_value"], ["value"])
+        # Cascade must hit the new table.
+        database.delete_blocklist_source("builtin-disposable")
+        self.assertEqual(database.count_entries("builtin-disposable"), 0)
+
+    def test_v8_turns_patterns_into_one_rule(self):
+        support.fresh_db()
+        patterns = [{"field": "subject", "operator": "contains", "value": "deal"}]
+        actions = [{"type": "move", "destination": "Promo"}]
+        with database._db() as conn:
+            conn.execute(
+                "INSERT INTO presets (id, name, patterns, default_actions) VALUES ('mine', 'Mine', ?, ?)",
+                (json.dumps(patterns), json.dumps(actions)))
+            conn.commit()
+            with database._transaction(conn):
+                database._migrate_v7_to_v8(conn)
+                database._migrate_v7_to_v8(conn)
+        rules = json.loads(database.get_preset("mine")["rules"])
+        self.assertEqual(rules, [{"name": "Mine", "match": "any", "conditions": patterns, "actions": actions,
+                                  "continue_processing": False}])
 
     def test_v7_marks_scanned_folders_as_baselined(self):
         support.fresh_db()
@@ -448,24 +504,64 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(row["uidvalidity"], 8)
 
     def test_sync_preset_rules_in_place(self):
-        preset = database.get_preset("crypto-investment-scams")
+        preset = database.get_preset("auth-spf-dkim")
         database.insert_rule("acct", "first", "all", "[]", "[]")
-        database.sync_preset_rules("acct", preset, True)
+        self.assertEqual(database.sync_preset_rules("acct", preset, True), [])
         database.insert_rule("acct", "last", "all", "[]", "[]")
-        rule = [r for r in database.get_rules("acct") if r["preset_id"]][0]
-        database.update_rule(rule["id"], rule["name"], rule["match"], rule["conditions"], rule["actions"],
+        rows = database.get_rules("acct")
+        self.assertEqual([r["name"] for r in rows], [
+            "first", "[Preset] SPF and DKIM both fail: Both fail, high score",
+            "[Preset] SPF and DKIM both fail: Both fail", "last"])
+        self.assertEqual([r["position"] for r in rows], [1, 2, 3, 4])
+        self.assertEqual(json.loads(rows[1]["actions"]), [{"type": "move", "destination": "Junk"}])
+        self.assertEqual((rows[1]["continue_processing"], rows[2]["continue_processing"]), (0, 1))
+        mover = rows[1]
+        database.update_rule(mover["id"], mover["name"], mover["match"], mover["conditions"], mover["actions"],
                              continue_processing=1, enabled=0)
 
-        database.sync_preset_rules("acct", preset, True, json.dumps([{"type": "flag"}]))
+        # The override only changes where moves go; the rest stays as the preset defines it.
+        override = [{"type": "learn_spam"}, {"type": "move", "destination": "Spam"}]
+        database.sync_preset_rules("acct", preset, True, json.dumps(override))
         rows = database.get_rules("acct")
-        self.assertEqual([r["name"] for r in rows], ["first", "[Preset] Crypto & Investment Scams", "last"])
         synced = rows[1]
-        self.assertEqual((synced["id"], synced["continue_processing"], synced["enabled"]), (rule["id"], 1, 0))
-        self.assertEqual(json.loads(synced["actions"]), [{"type": "flag"}])
+        self.assertEqual((synced["id"], synced["continue_processing"], synced["enabled"]), (mover["id"], 1, 0))
+        self.assertEqual(json.loads(synced["actions"]), [{"type": "move", "destination": "Spam"}])
+        self.assertEqual(json.loads(rows[2]["actions"]), [{"type": "flag"}])
+        # An old override that flags without moving means flag only.
+        database.sync_preset_rules("acct", preset, True, json.dumps([{"type": "flag"}]))
+        self.assertEqual(json.loads(database.get_rules("acct")[1]["actions"]), [{"type": "flag"}])
+        # One that neither moves nor flags changes nothing.
+        with self.assertLogs("boxwatchr.presets", "WARNING"):
+            database.sync_preset_rules("acct", preset, True, json.dumps([{"type": "keep"}]))
+        self.assertEqual(json.loads(database.get_rules("acct")[1]["actions"]), [{"type": "move", "destination": "Junk"}])
 
         database.sync_preset_rules("acct", preset, False)
         rows = database.get_rules("acct")
         self.assertEqual([(r["name"], r["position"]) for r in rows], [("first", 1), ("last", 2)])
+
+    def test_api_token_and_report_settings(self):
+        database.set_api_token("acct", "secret-token-1234")
+        row = database.get_account("acct")
+        self.assertEqual(row["api_token_hint"], "1234")
+        self.assertNotIn("secret-token", row["api_token_hash"])
+        self.assertEqual(database.find_account_by_token("secret-token-1234")["id"], "acct")
+        self.assertIsNone(database.find_account_by_token("secret-token-123"))
+        self.assertIsNone(database.find_account_by_token(""))
+        database.set_api_token("acct", None)
+        self.assertIsNone(database.find_account_by_token("secret-token-1234"))
+
+        self.assertIsNone(config.account_dict(database.get_account("acct"))["report_spam_folder"] or None)
+        database.set_account_report_settings("acct", "Report", "", False)
+        account = config.account_dict(database.get_account("acct"))
+        self.assertEqual((account["report_spam_folder"], account["report_ham_folder"], account["report_blocklist"]),
+                         ("Report", "", False))
+
+        self.assertIsNone(database.get_report_state("acct", "Report"))
+        database.set_report_state("acct", "Report", 5, 10)
+        database.set_report_state("acct", "Report", 5, 12)
+        self.assertEqual(database.get_report_state("acct", "Report"), (5, 12))
+        database.delete_account("acct")
+        self.assertIsNone(database.get_report_state("acct", "Report"))
 
     def test_delete_account_clears_folder_state(self):
         database.record_uidvalidity("acct", "INBOX", 42)

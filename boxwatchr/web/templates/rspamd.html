@@ -147,6 +147,91 @@
         <button type="submit" class="btn btn-primary btn-sm">Save</button>
     </div>
 </div>
+
+{% set av = settings.antivirus or {} %}
+{% macro av_enabled(scanner, label) %}
+{% set entry = (settings.antivirus or {}).get(scanner) or {} %}
+<div class="form-check mb-2">
+    <input class="form-check-input" type="checkbox" id="av_{{ scanner }}_enabled" name="av_{{ scanner }}_enabled" value="1"{% if entry.enabled %} checked{% endif %}>
+    <label class="form-check-label fw-semibold" for="av_{{ scanner }}_enabled">{{ label }}</label>
+</div>
+{% endmacro %}
+{% macro av_text(scanner, key, label, placeholder="", type="text") %}
+<label class="form-label small" for="av_{{ scanner }}_{{ key }}">{{ label }}</label>
+{% set entry = (settings.antivirus or {}).get(scanner) or {} %}
+<input type="{{ type }}" id="av_{{ scanner }}_{{ key }}" name="av_{{ scanner }}_{{ key }}" value="{{ entry.get(key, '') }}" class="form-control form-control-sm" placeholder="{{ placeholder }}">
+{% endmacro %}
+{% macro av_secret(scanner, key, label) %}
+<label class="form-label small" for="av_{{ scanner }}_{{ key }}">{{ label }}</label>
+<input type="password" id="av_{{ scanner }}_{{ key }}" name="av_{{ scanner }}_{{ key }}" value="" class="form-control form-control-sm" autocomplete="off" placeholder="{{ secret_hints[scanner ~ '_' ~ key] or 'not set' }}">
+{% endmacro %}
+<div class="card mb-4" id="antivirus">
+    <div class="card-body">
+        <h2 class="card-subtitle">Antivirus and content scanners</h2>
+        <p class="small text-secondary">
+            Written to <code>antivirus.conf</code> and <code>external_services.conf</code>, unless you wrote one of
+            them yourself (without the boxwatchr header): then it is left alone. Scanners only add symbols
+            (<code>CLAM_VIRUS</code>, <code>ICAP_VIRUS</code>, <code>VIRUSTOTAL_HIGH</code>, <code>OLETOOLS</code>, ...), which
+            score 0 in rspamd 4.2, so on their own they change nothing; enable the
+            <a href="/presets">Malware found by an antivirus scanner</a> preset to move infected mail.
+            Servers are <code>host:port</code>; host names are resolved when rspamd starts. Start the bundled ClamAV and
+            olefy containers with <code>docker compose --profile av up -d</code> (ClamAV needs about 2 GB of RAM).
+            Saved keys are never shown again; leave a key field empty to keep it.
+        </p>
+        <div class="row g-4">
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("clamav", "ClamAV") }}
+                {{ av_text("clamav", "servers", "Servers", "clamav:3310") }}
+            </div>
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("oletools", "oletools (macros in Office files, via olefy)") }}
+                {{ av_text("oletools", "servers", "Servers", "olefy:10050") }}
+            </div>
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("icap", "ICAP antivirus") }}
+                <div class="row g-2">
+                    <div class="col-12 col-sm-6">
+                        <label class="form-label small" for="av_icap_product">Product</label>
+                        <select id="av_icap_product" name="av_icap_product" class="form-select form-select-sm">
+                            {% for key, label, scheme in icap_products %}
+                            <option value="{{ key }}" data-scheme="{{ scheme }}"{% if key == (av.icap or {}).product %} selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-12 col-sm-6">{{ av_text("icap", "scheme", "Scheme", "respmod") }}</div>
+                    <div class="col-12">{{ av_text("icap", "servers", "Servers", "icap-host:1344") }}</div>
+                </div>
+            </div>
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("kaspersky_se", "Kaspersky Scan Engine (HTTP mode)") }}
+                <div class="row g-2">
+                    <div class="col-12">{{ av_text("kaspersky_se", "servers", "Servers", "kse-host:9999") }}</div>
+                    <div class="col-12 col-sm-8">{{ av_secret("kaspersky_se", "auth_string", "Authorization string") }}</div>
+                    <div class="col-12 col-sm-4 d-flex align-items-end">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="av_kaspersky_se_use_https" name="av_kaspersky_se_use_https" value="1"{% if (av.kaspersky_se or {}).use_https %} checked{% endif %}>
+                            <label class="form-check-label small" for="av_kaspersky_se_use_https">HTTPS</label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("virustotal", "VirusTotal") }}
+                <div class="row g-2">
+                    <div class="col-12 col-sm-8">{{ av_secret("virustotal", "apikey", "API key") }}</div>
+                    <div class="col-12 col-sm-4">{{ av_text("virustotal", "minimum_engines", "Min. engines", "3", "number") }}</div>
+                </div>
+                <div class="form-text">Looks up attachment hashes. The free API allows 4 lookups a minute.</div>
+            </div>
+            <div class="col-12 col-lg-6">
+                {{ av_enabled("metadefender", "MetaDefender Cloud") }}
+                {{ av_secret("metadefender", "apikey", "API key") }}
+                <div class="form-text">Looks up attachment hashes at OPSWAT.</div>
+            </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm mt-3">Save</button>
+    </div>
+</div>
 </form>
 
 <div class="card mb-4">
@@ -232,3 +317,4 @@
     </div>
 </div>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/rspamd.js') }}"></script>{% endblock %}

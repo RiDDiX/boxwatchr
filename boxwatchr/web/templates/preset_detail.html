@@ -1,52 +1,32 @@
 {% extends "app.html" %}
+{% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Preset: {{ preset.name }}{% endblock %}
 
 {% block content %}
 <h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }}</h1>
 
-<p class="text-secondary small mb-4">{{ preset.description }}</p>
+<p class="text-secondary small mb-2">{{ preset.description }}</p>
+<p class="small mb-4">
+    <span class="badge {{ risk_badges.get(preset.risk, 'text-bg-secondary') }}">{{ preset.risk }} risk</span>
+    <span class="text-secondary">{{ risk_hints.get(preset.risk, '') }}</span>
+    {% if preset.built_in %}<span class="badge text-bg-secondary ms-1">built-in, version {{ preset.version }}</span>{% endif %}
+    {% for need in preset.requires %}<span class="badge text-bg-dark ms-1">requires {{ need|replace("_", " ") }}</span>{% endfor %}
+</p>
+{% if preset.notes %}<p class="small mb-4">{{ preset.notes }}</p>{% endif %}
 
 <div class="card mb-4">
     <div class="card-body">
-        <h2 class="card-subtitle">Patterns ({{ preset.patterns|length }})</h2>
-        <p class="small text-secondary mb-3">An email matches this preset if <strong>any</strong> of these patterns match.</p>
-        {% if preset.patterns %}
-        <ul class="list-unstyled mb-0 small">
-            {% for p in preset.patterns %}
-            <li class="mb-1">
-                <code>{{ p.field }}</code>
-                <span class="text-secondary">{{ p.operator }}</span>
-                <code>{{ p.value }}</code>
-            </li>
-            {% endfor %}
-        </ul>
+        <h2 class="card-subtitle">Rules ({{ preset.rules|length }})</h2>
+        {% if preset.rules %}
+        {{ rule_list(preset.rules, action_labels) }}
         {% else %}
-        <span class="text-secondary small">No patterns defined.</span>
-        {% endif %}
-    </div>
-</div>
-
-<div class="card mb-4">
-    <div class="card-body">
-        <h2 class="card-subtitle">Default Actions</h2>
-        <p class="small text-secondary mb-3">Actions applied when a pattern matches.</p>
-        {% if preset.default_actions %}
-        <ul class="list-unstyled mb-0 small">
-            {% for a in preset.default_actions %}
-            <li class="mb-1">
-                {{ a.type }}
-                {% if a.destination %} <code>{{ a.destination }}</code>{% endif %}
-            </li>
-            {% endfor %}
-        </ul>
-        {% else %}
-        <span class="text-secondary small">No actions defined.</span>
+        <span class="text-secondary small">No rules defined.</span>
         {% endif %}
     </div>
 </div>
 
 <div class="d-flex gap-2">
-    <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit Patterns</a>
+    <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
     <a href="/presets" class="btn btn-outline-secondary btn-sm">Back to Presets</a>
 </div>
 {% endblock %}
