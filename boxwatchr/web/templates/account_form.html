@@ -48,7 +48,7 @@
                 </div>
             </div>
             <div class="mb-3">
-                <button type="button" id="test-btn" class="btn btn-sm btn-outline-secondary">Test Credentials</button>
+                <button type="button" id="test-btn" class="btn btn-sm btn-outline-secondary"{% if account.get('id') %} data-account-id="{{ account.id }}"{% endif %}>Test Credentials</button>
                 <span id="test-status" class="small ms-2"></span>
             </div>
             <div class="row g-3">
@@ -65,6 +65,11 @@
                         {% endif %}
                     </select>
                     {% if not folders %}<div class="form-text">Test credentials to load the folder list from the server.</div>{% endif %}
+                </div>
+                <div class="col-6 col-md-3">
+                    <label class="form-label">Poll Interval (seconds)</label>
+                    <input type="number" name="poll_interval" class="form-control" value="{{ account.get('poll_interval', 60) }}" min="10" max="3600">
+                    <div class="form-text">Used when the server has no IDLE support.</div>
                 </div>
             </div>
         </div>

@@ -5,9 +5,143 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https://github.com/nulcraft/boxwatchr). 2.0.0 and later are releases of this fork.
+
 ## [Unreleased]
 
+## [2.2.0] - 2026-10-08
+
+### Added
+- Blocklists page with feeds of bad sender domains and addresses that apply to all accounts. Built in and enabled: disposable-email-domains and StopForumSpam toxic domains. Built in but off: wesbos burner email providers and disposable/disposable-email-domains. Custom feeds by URL, listing domains or sender addresses, with a refresh interval of 1 to 168 hours; plain, hosts-file, adblock and URL lines are understood. Downloads use ETag / Last-Modified, are capped at 20 MB and 300,000 entries, and refuse local addresses. A hit sets `sender_in_blocklist` or `sender_domain_in_blocklist` for the rules. The enabled feeds are also written to `config/rspamd/maps/` with a `multimap.conf`, so rspamd adds `BW_BLOCKLIST_DOMAIN`, `BW_BLOCKLIST_FROM_HDR` or `BW_BLOCKLIST_SENDER`. The page can also check whether an address or domain is listed.
+- rspamd page: status (uptime, scanned and learned counts, Bayes learns, loaded maps), installed vs. latest rspamd version, action thresholds, Bayes `min_learns` and autolearn settings, DNSBL toggles, and an editor for your own `local.d` files. Every save runs rspamd's config test and puts the previous files back if it fails. "Test configuration" and "Apply (restart rspamd)" restart rspamd through supervisord. Files are written to `config/rspamd/local.d/`.
+- Watchers are started, stopped and restarted as soon as an account is added, changed, enabled, disabled or deleted. A replacement only starts once the old watcher has stopped (it gets up to 60 s, scans stop between messages), so two watchers never work the same folder. The Accounts page shows each watcher's state, last error and processed count, and has a Restart button per account. A watcher that dies is restarted with backoff.
+- Account filter on the Logs page.
+- "Add matching rules" on the Lists page creates "Allowlisted senders" (learn ham) and "Blocklisted senders" (learn spam, move to the spam folder) at the top of the rule list.
+- `keep` rule action: leaves the message where it is and ends the actions, like a move does. A rule can't have both. With Continue processing, the last matching rule decides between move and keep.
+- One-time setup token for the first-run wizard, printed in the container log and written to `data/setup-token`. Setup and Test Credentials refuse to run without it.
+- Monitoring starts as soon as the setup wizard is saved. The container no longer needs a restart after setup.
+- The first scan of a new account records the mail already in the folder as a baseline, without scoring it or running rules. Controlled by the `baseline_new_accounts` key in the `config` table (default `true`). Whether a folder had its first scan is stored per account and folder, so the baseline never runs again, also when the first scan found an empty folder or old records were pruned. A newly watched folder of an existing account gets its own baseline. Headers are fetched and written 200 messages at a time. Untracked mail older than the retention window is recorded the same way, so pruned records are not processed twice.
+- UIDVALIDITY is stored per account and folder. When it changes, the old UIDs are retired and existing records are matched by Message-ID or content.
+- Emails whose actions failed, or that arrived while rspamd was down, stay pending and are retried on the 5-minute rescan, up to 5 times. If rspamd is still down on the 5th try, the rules run without a score and the email notes "rspamd unavailable, rules evaluated without a score".
+- `WEB_PORT`, `RSPAMD_UI_EXPOSE`, `SECURE_COOKIES`, `TRUST_PROXY` and `ALLOW_LOCAL_IMAP` environment variables.
+- Healthcheck in the image, `.dockerignore`, and `docker-compose.dev.yml` for building from source.
+- Test suite, run with `python tests/run_tests.py`, and a CI workflow: ruff, compile check, tests, pip-audit (versions pinned), and a Docker build with a smoke test. The release workflow runs the same checks before it builds.
+- Schema v5: `folder_state`, `blocklist_sources` and `blocklist_entries` tables, `emails.uidvalidity` and `emails.retry_count`. Schema v6: download state and last error per blocklist feed, and the built-in feeds. Schema v7: `folder_state.baseline_done`; folders that already have records count as scanned.
+
 ### Changed
+- The dashboard listens on `WEB_PORT` (default 8143) inside the container instead of port 80. Change a `8143:80` mapping to `8143:8143`, or set `WEB_PORT=80`.
+- `docker-compose.yml` uses `ghcr.io/riddix/boxwatchr:latest` and `restart: unless-stopped`, and no longer publishes port 11334.
+- The Dockerfile tracks the rspamd 4.x line instead of one pinned build, checks that the rspamd key file holds exactly one key with the expected fingerprint, and records the installed version in `/app/RSPAMD_VERSION`. Updating rspamd means pulling or rebuilding the image.
+- `/etc/rspamd/local.d` is rebuilt on every rspamd start from the baked defaults, the generated files and `config/rspamd/local.d/`, in the order described in `config/rspamd/local.d/README.md`. If rspamd's config test fails with the user files, rspamd starts without them.
+- Redis saves Bayes data at least every 60 seconds (`--save 60 1`) and uses `noeviction` with the 256 MB cap, so training data is never evicted.
+- Log retention now also deletes email records older than the retention window.
+- With Continue processing, the actions of all matching rules are merged. Later rules win, opposite actions cancel each other, the move runs last.
+- Dedup checks the Message-ID first and falls back to the content hash. A Message-ID match only counts when sender, subject, date and recipients match too, so a reused Message-ID can't make a different message skip the rules. A second copy of a message whose first copy is still in the folder is processed as its own email.
+- Enabling a preset points its move at the account's Junk or Spam folder. Editing a preset updates its rule in place, so the rule keeps its position, enabled state and Continue processing setting.
+- A rule that moves to a missing folder is skipped until the folder exists, and a missing watched folder only stops that account's watcher. Both used to stop boxwatchr.
+- rspamd answers are split into transient errors (no connection, timeout, 5xx), which keep the email pending, and rejections (4xx), after which the rules run without a score.
+- Release notes in the update toast are shown as plain text.
+- Startup waits up to 90 seconds per service.
+- supervisord and the bundled services log to the container output.
+- Reverse proxy examples point at port 8143, forward the real scheme, cap request bodies at 2 MB and only allow `/rspamd/` from private networks.
+- GitHub Actions updated to current major versions (Node.js 24) and pinned by commit.
+- Werkzeug 3.1.9, requests 2.34.2, idna 3.20, urllib3 2.8.0, cryptography 50.0.2.
+
+### Fixed
+- Continue processing kept only the actions of the last matching rule.
+- `not_equals` and `not_contains` on recipients and attachments matched as soon as one item passed. They now require every item to pass.
+- One failing action aborted the remaining actions and no record was written for the email. Each action now runs on its own, and failures are noted on the email and retried.
+- Every IMAP `LoginError` was treated as wrong credentials. Only real authentication failures stop a watcher now (retried every 15 minutes); throttling and "try again later" answers are retried with backoff.
+- Watchers were only started at boot, so account changes needed a container restart.
+- Run Rule ignored header fields, the stored rspamd verdict and the allow and block lists, so rules using them never matched there.
+- The Training page fetched messages with `BODY[]`, which marked every message in the trained folder as read. It now opens the folder read-only and uses `BODY.PEEK[]`.
+- On the IDLE path, any message with a known content hash was treated as moved back, so a second copy was never processed.
+- A UIDVALIDITY change could make boxwatchr skip new mail or mix up records.
+- The database flusher could be starved while watchers were busy. Queued rows are now flushed after 5 seconds at the latest.
+- Added indexes on `emails (account_id, folder)`, `emails (account_id, processed)`, `logs (email_id)` and `logs (logged_at)`.
+- Each schema migration step runs in its own transaction and can be re-run safely; a fresh schema and a migrated one are identical.
+- `data/secret.key` is created with mode 0600, and a missing key is no longer replaced while encrypted passwords are still stored.
+- tldextract downloaded the public suffix list on first use. It now only uses its bundled copy.
+- The Docker build failed because the pinned rspamd build `4.0.1-1~8700333~trixie` is gone from the rspamd repository.
+- A fatal error exited with code 2, which supervisord counted as a clean exit and did not restart, so the container stayed up and unhealthy. Fatal errors now exit with code 1 and supervisord restarts boxwatchr. If boxwatchr, rspamd, Redis or unbound keeps failing, the container stops with exit code 1 and Docker's restart policy takes over. On a normal stop boxwatchr gets 30 seconds (`stop_grace_period: 40s` in the compose file) to stop its watchers and write the database.
+- A header with an RFC 2047 encoded word, such as an encoded subject, made boxwatchr lose the Message-ID, `header_*` rules never matched and the stored headers contained the body. The header block is now cut from the raw message first and each header is decoded on its own.
+- A blocklist server sending a few bytes at a time could keep a download going past the 60 second limit.
+- A new `multimap.conf` for the blocklist feeds now restarts rspamd once, from the background refresher, so the feeds are scored without a manual Apply.
+- rspamd settings files that are missing on disk while settings are saved are written again at startup, followed by an rspamd restart.
+- The rspamd restart no longer passes the supervisor password on the command line, and a config test or restart that times out is killed with all its child processes.
+- unbound dropped answers from DNSBL servers that don't echo the query case back, looked for a trust anchor that doesn't exist in the container, and asked for a socket buffer size containers don't allow.
+- The Dockerfile exposed port 8080 while the dashboard listened on 80.
+- The entrypoint changed the owner of everything in `config/` and `data/` on every start, including the Redis data. It now only changes what PUID:PGID does not own yet, never follows symbolic links, refuses to start when `config/rspamd`, its `local.d` or `maps`, `data/redis` or `data/rspamd-ui-password` is a symbolic link, and leaves `data/redis/` to the redis user, who can now reach it.
+- The update check asked nulcraft/boxwatchr for releases instead of this fork, asked GitHub again on every page load while GitHub was unreachable, and answered without a login. It now asks RiDDiX/boxwatchr in the background, at most once an hour (every 10 minutes after a failure), and requires a login.
+
+### Security
+- The rspamd controller listens on 127.0.0.1 inside the container unless `RSPAMD_UI_EXPOSE=true`. The scanner worker, Redis and unbound only listen on loopback.
+- A generated rspamd password is created once, stored in `data/rspamd-ui-password` (0600) and no longer printed to the log.
+- Account names and training job data could inject script into the Accounts and Training pages.
+- Test Credentials could be aimed at the services inside the container or link-local addresses. Those are refused unless `ALLOW_LOCAL_IMAP=true`, and a stored password is only reused for the same host.
+- Changing the web password now signs out every session, and requires the current password. Sessions expire after 12 hours.
+- Web password hashes use PBKDF2-SHA256 with 600,000 iterations. Older hashes are upgraded on the next login.
+- Behind a reverse proxy the login and Test Credentials rate limits counted every client as the proxy. With `TRUST_PROXY=true` the client IP comes from `X-Forwarded-For`.
+- Content-Security-Policy, X-Content-Type-Options, X-Frame-Options and Referrer-Policy headers, Secure session cookies with `SECURE_COOKIES=true`, and request bodies capped at 2 MB.
+- Bootstrap 5.3.3 and Bootstrap Icons 1.11.3 are bundled in the image. No page loads anything from a CDN.
+
+### Removed
+- python-dotenv and watchdog, which were no longer used.
+- marked.js.
+- The `build:` entry and the source bind mounts in `docker-compose.yml`. They live in `docker-compose.dev.yml` now.
+
+## [2.1.0] - 2026-05-01
+
+### Added
+- Training page (`/training`) to feed a whole folder to rspamd's Bayes filter. Pick an account and a folder, then train it as spam or ham. The job opens its own IMAP connection so the watcher keeps running, posts every message to rspamd `/learnspam` or `/learnham`, and shows its progress in a table that refreshes every 3 seconds. In dry run it only logs what it would do.
+
+## [2.0.4] - 2026-05-01
+
+### Fixed
+- `/lists` crashed with `TypeError` because `list.values` in the template resolved to the dict method instead of the entries. The key is now called `entries`.
+- `/lists` redirected to the Accounts page when "All Accounts" was selected. It now falls back to the first account and shows which account it is working on.
+
+## [2.0.3] - 2026-05-01
+
+### Fixed
+- rspamd refused to start: the `statistic.conf` added in 2.0.2 replaced the Bayes classifier without its statfiles, so the config test failed and the health check gave up. The autolearn settings moved into the generated `classifier-bayes.conf` and `statistic.conf` is gone.
+
+## [2.0.2] - 2026-05-01
+
+### Added
+- rspamd's action and symbol names are stored with each email and shown on the detail page. Rules can match them with the new `rspamd_action` and `rspamd_symbol` fields.
+- Header rule fields `header_from`, `header_reply_to`, `header_list_id`, `header_list_unsubscribe`, `header_return_path`, `header_authentication_results` and `header_received`, plus `header:<Name>` for any other header.
+- Per-account allow and block lists for sender addresses and domains on a new Lists page, matched with the rule fields `sender_in_allowlist`, `sender_in_blocklist`, `sender_domain_in_allowlist` and `sender_domain_in_blocklist`. Lists are deleted with their account.
+- A preset's actions can be changed per account under Actions on the Presets page.
+- Explicit `actions.conf` (thresholds 4 / 6 / 15) and `replies.conf` for rspamd.
+- Schema v4: `account_lists` table and the `emails.rspamd_action` and `emails.rspamd_symbols` columns, migrated in place.
+
+### Changed
+- rspamd pinned to 4.0.1 in the Dockerfile.
+
+## [2.0.1] - 2026-05-01
+
+### Fixed
+- Two watcher threads processing mail at the same time could let the database flusher write a half-built batch and fail on log rows pointing at emails that weren't queued yet. Twenty failures in a row shut boxwatchr down. The processing flag is now a counter, and the flusher waits until every watcher is idle.
+- Dedup lookups ignored the account, so a duplicate on a second account overwrote the UID on the first account's record.
+- One bad row no longer fails a whole flush. Each row is written in its own savepoint.
+- Deleting an account drops its queued emails before the rows are deleted.
+
+### Added
+- `tests/smoke_flusher_fix.py` covering the above.
+
+## [2.0.0] - 2026-04-01
+
+### Added
+- Multiple IMAP accounts, each with its own credentials, watched folder and enable switch, managed on a new Accounts page. Every enabled account runs its own watcher thread that reconnects with exponential backoff.
+- Account picker in the navbar. Dashboard, Emails, Rules and Logs show the selected account.
+- Six built-in spam presets (crypto and investment scams, pharmacy, lottery, phishing, advance-fee fraud, adult content). Enabling one for an account turns it into a regular rule with editable patterns and actions.
+- Per-rule enabled switch and a Continue processing option to let evaluation go on after a match.
+- Schema v3: enable flags for accounts and rules, `rules.preset_id`, and the `presets` and `account_presets` tables.
+
+### Changed
+- IMAP settings moved from the Config page to the Accounts page.
+- Images are published to `ghcr.io/riddix/boxwatchr` only. Docker Hub publishing was removed.
 - Renamed action dropdown options "Flag message" and "Remove flag" to "Mark as flagged" and "Mark as unflagged" for consistency with "Mark as read" / "Mark as unread".
 - Added a note to the rule form conditions section explaining which address fields normalize punctuation (Username, Subdomain + domain, Domain (no subdomain)) vs. which match the exact text (Full address, Full domain, TLD).
 
@@ -56,7 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.9] - 2026-03-26
 
 ### Added
-- Added DISCLOSURES.md covering privacy, credential storage, AI assistance, third-party software licenses, and security vulnerability reporting. (#32)
+- Added DISCLOSURES.md covering privacy, credential storage, third-party software licenses, and security vulnerability reporting. (#32)
 
 ### Fixed
 - Fixed version check reporting a stale version by switching from reading the raw VERSION file on the main branch to the GitHub Releases API, which always reflects the latest published release. (#33)

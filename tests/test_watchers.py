@@ -1,0 +1,259 @@
+import threading
+import time
+import unittest
+
+import support
+from boxwatchr import config, imap, rules, watchers
+
+STATUS_KEYS = {
+    "account_id", "name", "alive", "state", "last_error", "last_error_at",
+    "last_ok_at", "backoff", "processed_count",
+}
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class WatcherTestCase(unittest.TestCase):
+    def setUp(self):
+        self.accounts = []
+        self.runs = []
+        self._orig = (config.get_all_account_dicts, watchers.AccountWatcher._run)
+        config.get_all_account_dicts = lambda: [dict(a) for a in self.accounts]
+        test = self
+
+        def fake_run(watcher):
+            test.runs.append(watcher.account_id)
+            watcher._set(state="idle")
+            watcher._stop_event.wait()
+
+        watchers.AccountWatcher._run = fake_run
+
+    def tearDown(self):
+        watchers.stop_all(timeout=2)
+        config.get_all_account_dicts, watchers.AccountWatcher._run = self._orig
+
+    def states(self):
+        return {s["account_id"]: s for s in watchers.status()}
+
+
+class SyncTests(WatcherTestCase):
+    def test_sync_starts_stops_and_restarts(self):
+        self.accounts = [support.account_dict("a", "Alpha"), support.account_dict("b", "Beta")]
+        self.assertEqual(watchers.start_all(), ["a", "b"])
+        self.assertTrue(wait_for(lambda: sorted(self.runs) == ["a", "b"]))
+        self.assertEqual(watchers.start_all(), [])
+
+        status = watchers.status()
+        self.assertEqual([s["name"] for s in status], ["Alpha", "Beta"])
+        for row in status:
+            self.assertEqual(set(row), STATUS_KEYS)
+            self.assertTrue(row["alive"])
+            self.assertEqual(row["state"], "idle")
+
+        old_a = watchers._watchers["a"]
+        self.accounts = [
+            dict(support.account_dict("a", "Alpha"), password="changed"),  # noqa: S106 - test fixture
+            support.account_dict("c", "Gamma"),
+        ]
+        actions = watchers.sync()
+        self.assertEqual(actions, {"started": ["c"], "stopped": ["b"], "restarted": ["a"]})
+        self.assertFalse(old_a.is_alive())
+        self.assertIsNot(watchers._watchers["a"], old_a)
+        self.assertEqual(set(self.states()), {"a", "c"})
+
+        # A rename alone does not reconnect.
+        self.accounts[1]["name"] = "Gamma 2"
+        self.assertEqual(watchers.sync(), {"started": [], "stopped": [], "restarted": []})
+        self.assertEqual(self.states()["c"]["name"], "Gamma 2")
+
+        self.assertTrue(watchers.restart("c"))
+        self.assertFalse(watchers.restart("gone"))
+
+        watchers.stop_all(timeout=2)
+        self.assertEqual(watchers.status(), [])
+
+
+class OverlapTests(WatcherTestCase):
+    def setUp(self):
+        super().setUp()
+        self._timeout = watchers.SYNC_JOIN_TIMEOUT
+        watchers.SYNC_JOIN_TIMEOUT = 0.2
+        self.release = threading.Event()
+        test = self
+
+        def busy_run(watcher):
+            # A scan that does not look at the stop event.
+            test.runs.append(watcher.account_id)
+            test.release.wait()
+
+        watchers.AccountWatcher._run = busy_run
+
+    def tearDown(self):
+        self.release.set()
+        watchers.SYNC_JOIN_TIMEOUT = self._timeout
+        super().tearDown()
+
+    def test_replacement_waits_for_old_thread(self):
+        self.accounts = [support.account_dict("a")]
+        watchers.start_all()
+        self.assertTrue(wait_for(lambda: self.runs == ["a"]))
+        old = watchers._watchers["a"]
+
+        self.accounts[0]["password"] = "changed"  # noqa: S105 - test fixture
+        self.assertEqual(watchers.sync()["restarted"], ["a"])
+        self.assertTrue(watchers.restart("a"))
+        self.assertIs(watchers._watchers["a"], old)
+        self.assertTrue(old.restart_pending)
+        self.assertEqual(self.runs, ["a"])
+        self.assertEqual(watchers.ensure_alive(), [])
+
+        self.release.set()
+        old.join(2)
+        self.assertEqual(watchers.ensure_alive(), ["a"])
+        self.assertTrue(wait_for(lambda: self.runs == ["a", "a"]))
+        self.assertIsNot(watchers._watchers["a"], old)
+        self.assertEqual(watchers._watchers["a"].account["password"], "changed")
+
+    def test_mark_failed_leaves_a_live_watcher_alone(self):
+        self.accounts = [support.account_dict("a")]
+        watchers.start_all()
+        live = watchers._watchers["a"]
+        watchers.mark_failed(self.accounts[0], "auth_failed", "bad password")
+        self.assertIs(watchers._watchers["a"], live)
+        self.assertTrue(self.states()["a"]["alive"])
+
+
+class EnsureAliveTests(WatcherTestCase):
+    def test_dead_thread_is_restarted(self):
+        self.accounts = [support.account_dict("a")]
+
+        def crash(watcher):
+            self.runs.append(watcher.account_id)
+            raise RuntimeError("bug")
+
+        watchers.AccountWatcher._run = crash
+        watchers.start_all()
+        self.assertTrue(wait_for(lambda: self.states()["a"]["state"] == "stopped" and not self.states()["a"]["alive"]))
+        self.assertIn("bug", self.states()["a"]["last_error"])
+
+        # Not before the backoff has passed.
+        self.assertEqual(watchers.ensure_alive(), [])
+        watchers._watchers["a"].ended_at -= 60
+        self.assertEqual(watchers.ensure_alive(), ["a"])
+        self.assertTrue(wait_for(lambda: len(self.runs) == 2))
+        self.assertEqual(watchers._watchers["a"].backoff, watchers.BACKOFF_MIN * 2)
+
+    def test_auth_failure_is_retried_slowly(self):
+        self.accounts = [support.account_dict("a")]
+        watchers.mark_failed(self.accounts[0], "auth_failed", "bad password")
+        self.assertEqual(watchers.start_all(), [])
+        self.assertEqual(self.states()["a"]["state"], "auth_failed")
+        self.assertEqual(watchers.ensure_alive(), [])
+        watchers._watchers["a"].ended_at -= watchers.AUTH_RETRY_INTERVAL + 1
+        self.assertEqual(watchers.ensure_alive(), ["a"])
+        self.assertTrue(wait_for(lambda: self.runs == ["a"]))
+
+    def test_stopped_on_request_is_not_restarted(self):
+        self.accounts = [support.account_dict("a")]
+        watchers.start_all()
+        w = watchers._watchers["a"]
+        w.stop()
+        w.join(2)
+        w.ended_at -= 3600
+        self.assertEqual(watchers.ensure_alive(), [])
+
+
+class RealLoopTests(unittest.TestCase):
+    """Runs the real AccountWatcher._run against a fake IMAP layer."""
+
+    def setUp(self):
+        self._orig = (imap.connect, rules.load_rules, watchers._pipeline)
+        rules.load_rules = lambda account_id: []
+
+    def tearDown(self):
+        watchers.stop_all(timeout=2)
+        imap.connect, rules.load_rules, watchers._pipeline = self._orig
+
+    def test_auth_failure_stops_watcher(self):
+        def connect(account=None, tls_mode=None):
+            raise imap.FatalImapError("Authentication failed: [AUTHENTICATIONFAILED] nope")
+        imap.connect = connect
+        watchers.set_pipeline(None, None, None)
+        w = watchers.AccountWatcher(support.account_dict("a"))
+        w.start()
+        w.join(2)
+        self.assertFalse(w.is_alive())
+        self.assertEqual(w.state, "auth_failed")
+        self.assertIn("AUTHENTICATIONFAILED", w.last_error)
+
+    def test_transient_error_reconnects(self):
+        attempts = []
+        done = threading.Event()
+
+        def connect(account=None, tls_mode=None):
+            attempts.append(1)
+            if len(attempts) >= 2:
+                done.set()
+            raise ConnectionResetError("network down")
+        imap.connect = connect
+        watchers.set_pipeline(None, None, None)
+        w = watchers.AccountWatcher(support.account_dict("a"), backoff=0)
+        w.start()
+        self.assertTrue(done.wait(2))
+        w.stop()
+        w.join(2)
+        self.assertFalse(w.is_alive())
+        self.assertEqual(w.state, "stopped")
+        self.assertIn("network down", w.last_error)
+
+
+class RescanTests(unittest.TestCase):
+    class Client:
+        def list_folders(self):
+            return [((), b"/", "INBOX"), ((), b"/", "Junk")]
+
+    def tearDown(self):
+        with rules._rules_lock:
+            rules._rules.clear()
+            rules._missing_destinations.clear()
+
+    def test_rescan_refreshes_destinations_and_passes_stop_event(self):
+        rule = rules.validate_rule({
+            "name": "To Archive", "conditions": [{"field": "subject", "operator": "contains", "value": "x"}],
+            "actions": [{"type": "move", "destination": "Archive"}],
+        })
+        rules._rules["a"] = [rule]
+        calls = []
+
+        def scan(client, account, uidvalidity=None, stop_event=None):
+            calls.append(("scan", stop_event))
+            return {1}
+
+        def reprocess(client, current_uids, account, stop_event=None):
+            calls.append(("reprocess", stop_event))
+
+        w = watchers.AccountWatcher(support.account_dict("a"))
+        self.assertEqual(w._rescan(scan, reprocess, self.Client(), 5), {1})
+        self.assertEqual(w.missing_destinations, ["Archive"])
+        self.assertEqual(calls, [("scan", w._stop_event), ("reprocess", w._stop_event)])
+        self.assertEqual(rules.evaluate({"subject": "x"}, account_id="a"), [])
+
+
+class AuthClassificationTests(unittest.TestCase):
+    def test_only_credential_errors_are_fatal(self):
+        self.assertTrue(imap.is_auth_failure("[AUTHENTICATIONFAILED] Invalid credentials (Failure)"))
+        self.assertTrue(imap.is_auth_failure("LOGIN failed."))
+        self.assertTrue(imap.is_auth_failure("Authentication failed."))
+        self.assertFalse(imap.is_auth_failure("[UNAVAILABLE] Temporary server failure, try again later"))
+        self.assertFalse(imap.is_auth_failure("Too many simultaneous connections"))
+
+
+if __name__ == "__main__":
+    unittest.main()

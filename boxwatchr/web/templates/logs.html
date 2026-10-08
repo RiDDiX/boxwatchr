@@ -19,6 +19,17 @@
                     {% endfor %}
                 </select>
             </div>
+            {% if accounts|length > 1 %}
+            <div>
+                <label class="form-label">Account</label>
+                <select name="account_id" class="form-select form-select-sm">
+                    <option value="all">All accounts</option>
+                    {% for a in accounts %}
+                    <option value="{{ a.id }}"{% if a.id == selected_account %} selected{% endif %}>{{ a.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
             <div>
                 <label class="form-label">From</label>
                 <input type="date" name="date_from" value="{{ date_from }}" class="form-control form-control-sm">
@@ -71,13 +82,13 @@
 <nav class="mt-3">
     <ul class="pagination pagination-sm mb-0">
         <li class="page-item {% if page == 1 %}disabled{% endif %}">
-            <a class="page-link" href="?page={{ page - 1 }}&level={{ selected_level }}&date_from={{ date_from }}&date_to={{ date_to }}">&larr; Prev</a>
+            <a class="page-link" href="?{{ {'page': page - 1, 'level': selected_level, 'date_from': date_from, 'date_to': date_to, 'account_id': selected_account}|urlencode }}">&larr; Prev</a>
         </li>
         <li class="page-item disabled">
             <span class="page-link">Page {{ page }} of {{ total_pages }}</span>
         </li>
         <li class="page-item {% if page == total_pages %}disabled{% endif %}">
-            <a class="page-link" href="?page={{ page + 1 }}&level={{ selected_level }}&date_from={{ date_from }}&date_to={{ date_to }}">Next &rarr;</a>
+            <a class="page-link" href="?{{ {'page': page + 1, 'level': selected_level, 'date_from': date_from, 'date_to': date_to, 'account_id': selected_account}|urlencode }}">Next &rarr;</a>
         </li>
     </ul>
 </nav>

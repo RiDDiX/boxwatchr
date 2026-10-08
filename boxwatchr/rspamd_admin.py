@@ -1,0 +1,603 @@
+"""rspamd status, and the rspamd settings boxwatchr manages.
+
+The entrypoint copies the *.conf and *.inc files from config.RSPAMD_LOCAL_D
+into /etc/rspamd/local.d every time rspamd starts, so files written here
+take effect on the next restart. configtest() checks them against a scratch
+copy of the config first, without touching the running rspamd.
+"""
+
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+import requests
+
+from boxwatchr import config, spam
+from boxwatchr.database import get_config, set_config
+from boxwatchr.logger import get_logger
+
+logger = get_logger("boxwatchr.rspamd_admin")
+
+ENTRYPOINT = "/docker-entrypoint.sh"
+SUPERVISORCTL = "supervisorctl"
+RSPAMD_VERSION_FILE = "/app/RSPAMD_VERSION"
+RELEASES_URL = "https://api.github.com/repos/rspamd/rspamd/releases/latest"
+UPDATE_NOTE = (
+    "rspamd ships inside the boxwatchr image. To update, pull or rebuild the image; "
+    "the Dockerfile tracks rspamd 4.x."
+)
+
+CONFIGTEST_TIMEOUT = 30
+RESTART_TIMEOUT = 60
+MAX_CUSTOM_FILE = 64 * 1024
+OUTPUT_LINES = 40
+
+# First line of every file boxwatchr writes into local.d.
+MANAGED_HEADER = "# Managed by boxwatchr"
+MANAGED_FILES = ("actions.conf", "classifier-bayes.conf", "rbl.conf", "multimap.conf")
+_CUSTOM_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\.(conf|inc)$")
+
+# RBLs rspamd 4.2 enables by default (senderscore is off upstream already).
+RBL_NAMES = (
+    "spamhaus", "mailspike", "sem", "semIPv6", "dnswl", "dnswl_dwl", "virusfree", "blocklistde",
+    "RSPAMD_EMAILBL", "MSBL_EBL", "SURBL_MULTI", "SURBL_HASHBL", "URIBL_MULTI", "RSPAMD_URIBL",
+    "DBL", "SPAMHAUS_ZEN_URIBL", "SEM_URIBL_UNKNOWN", "SEM_URIBL_FRESH15_UNKNOWN",
+)
+
+# Same values the entrypoint generates, and rspamd's own action thresholds.
+DEFAULT_SETTINGS = {
+    "reject": 15.0,
+    "add_header": 6.0,
+    "greylist": 4.0,
+    "min_learns": 200,
+    "autolearn": True,
+    "spam_threshold": 6.0,
+    "ham_threshold": -0.5,
+    "check_balance": True,
+    "disabled_rbls": [],
+}
+
+_lock = threading.Lock()  # one writer / configtest / restart at a time
+_release_lock = threading.Lock()
+_release = {"value": None, "expires": 0.0, "fetching": False}
+_RELEASE_TTL = 6 * 3600
+_RELEASE_FAILURE_TTL = 600
+
+
+def write_atomic(path, content, mode=0o644):
+    """Write text through a temp file in the same directory, so rspamd never
+    reads a half-written file. The temp name starts with a dot and has no
+    .conf / .inc suffix, so the entrypoint never copies it."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _local_path(name):
+    return os.path.join(config.RSPAMD_LOCAL_D, name)
+
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
+
+def _controller_get(path):
+    url = "http://%s:%s%s" % (config.RSPAMD_HOST, config.RSPAMD_CONTROLLER_PORT, path)
+    try:
+        response = requests.get(url, headers={"Password": config.RSPAMD_PASSWORD}, timeout=5)
+    except requests.exceptions.RequestException as e:
+        logger.debug("rspamd %s failed: %s", path, e)
+        return None
+    if response.status_code != 200:
+        logger.debug("rspamd %s returned status %s", path, response.status_code)
+        return None
+    return response
+
+
+def _version_tuple(version):
+    match = re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", (version or "").strip())
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def _duration(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return None
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return "%dd %dh %dm" % (days, hours, minutes)
+    if hours:
+        return "%dh %dm" % (hours, minutes)
+    return "%dm" % minutes
+
+
+def boxwatchr_maps():
+    """rspamd's view of the map files in RSPAMD_MAPS_DIR, or None when rspamd is unreachable."""
+    response = _controller_get("/maps")
+    if response is None:
+        return None
+    try:
+        entries = response.json()
+    except ValueError:
+        return None
+    maps = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        uri = str(entry.get("uri") or entry.get("map") or "")
+        if config.RSPAMD_MAPS_DIR not in uri:
+            continue
+        maps.append({
+            "uri": uri,
+            "description": str(entry.get("description") or ""),
+            "loaded": bool(entry.get("loaded")),
+        })
+    return maps
+
+
+def get_status():
+    """Everything the status card shows. Values are None when unknown."""
+    stat = spam.get_stat()
+    stat = stat if isinstance(stat, dict) else None
+    ping = _controller_get("/ping")
+    installed = (stat or {}).get("version") or (_read(RSPAMD_VERSION_FILE) or "").strip() or None
+    latest = latest_release()
+    installed_tuple = _version_tuple(installed)
+    latest_tuple = _version_tuple(latest)
+    actions = (stat or {}).get("actions")
+    return {
+        "reachable": stat is not None,
+        "ping": ping is not None and "pong" in ping.text,
+        "version": installed,
+        "uptime": _duration((stat or {}).get("uptime")),
+        "scanned": (stat or {}).get("scanned"),
+        "learned": (stat or {}).get("learned"),
+        "learns": spam.bayes_learns(stat),
+        "actions": sorted(actions.items()) if isinstance(actions, dict) else [],
+        "maps": boxwatchr_maps(),
+        "latest": latest,
+        "check_for_updates": config.CHECK_FOR_UPDATES,
+        "update_available": bool(installed_tuple and latest_tuple and latest_tuple > installed_tuple),
+        "update_note": UPDATE_NOTE,
+    }
+
+
+def latest_release():
+    """Latest rspamd release from GitHub, cached for 6 hours. Never blocks:
+    when the cache is stale a background fetch starts and the old value (or
+    None) is returned. Makes no outbound call when update checks are off."""
+    if not config.CHECK_FOR_UPDATES:
+        return None
+    with _release_lock:
+        value = _release["value"]
+        if _release["fetching"] or time.monotonic() < _release["expires"]:
+            return value
+        _release["fetching"] = True
+    threading.Thread(target=_fetch_release, daemon=True, name="rspamd-release-check").start()
+    return value
+
+
+def _fetch_release():
+    value = None
+    try:
+        response = requests.get(RELEASES_URL, headers={"Accept": "application/vnd.github+json"}, timeout=10)
+        response.raise_for_status()
+        value = str(response.json()["tag_name"]).strip().lstrip("v")
+    except Exception as e:
+        logger.debug("Could not check the latest rspamd release: %s", e)
+    with _release_lock:
+        if value:
+            _release["value"] = value
+        _release["expires"] = time.monotonic() + (_RELEASE_TTL if value else _RELEASE_FAILURE_TTL)
+        _release["fetching"] = False
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+def _flag(value):
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def validate_settings(raw):
+    """Check settings from the form (strings) or from stored JSON. Returns
+    (settings, errors)."""
+    errors = []
+    settings = {}
+
+    def number(key, label):
+        try:
+            value = round(float(raw.get(key, "")), 2)
+        except (TypeError, ValueError, OverflowError):
+            errors.append("%s must be a number." % label)
+            return
+        if not math.isfinite(value) or not -1000 <= value <= 1000:
+            errors.append("%s must be between -1000 and 1000." % label)
+            return
+        settings[key] = value
+
+    number("reject", "Reject threshold")
+    number("add_header", "Add header threshold")
+    number("greylist", "Greylist threshold")
+    number("spam_threshold", "Autolearn spam threshold")
+    number("ham_threshold", "Autolearn ham threshold")
+
+    try:
+        min_learns = int(str(raw.get("min_learns", "")).strip())
+    except ValueError:
+        min_learns = None
+    if min_learns is None or not 1 <= min_learns <= 10000:
+        errors.append("Bayes min_learns must be a whole number from 1 to 10000.")
+    else:
+        settings["min_learns"] = min_learns
+
+    settings["autolearn"] = _flag(raw.get("autolearn"))
+    settings["check_balance"] = _flag(raw.get("check_balance"))
+
+    disabled = raw.get("disabled_rbls") or []
+    unknown = [str(n) for n in disabled if n not in RBL_NAMES] if isinstance(disabled, (list, tuple)) else [str(disabled)]
+    if unknown:
+        errors.append("Unknown RBL name(s): %s" % ", ".join(unknown))
+    else:
+        settings["disabled_rbls"] = [n for n in RBL_NAMES if n in disabled]
+
+    if {"reject", "add_header"} <= settings.keys() and settings["add_header"] >= settings["reject"]:
+        errors.append("The add header threshold must be lower than the reject threshold.")
+    if {"greylist", "add_header"} <= settings.keys() and settings["greylist"] > settings["add_header"]:
+        errors.append("The greylist threshold must not be higher than the add header threshold.")
+    if {"spam_threshold", "ham_threshold"} <= settings.keys() and settings["ham_threshold"] >= settings["spam_threshold"]:
+        errors.append("The autolearn ham threshold must be lower than the spam threshold.")
+    return settings, errors
+
+
+def load_settings():
+    """Saved settings, or the defaults when nothing valid is saved."""
+    try:
+        stored = json.loads(get_config("rspamd_settings", "") or "{}")
+    except Exception as e:
+        logger.warning("Could not read the saved rspamd settings, using defaults: %s", e)
+        stored = {}
+    if not isinstance(stored, dict) or not stored:
+        return dict(DEFAULT_SETTINGS)
+    settings, errors = validate_settings(dict(DEFAULT_SETTINGS, **stored))
+    if errors:
+        logger.warning("Saved rspamd settings are invalid, using defaults: %s", " ".join(errors))
+        return dict(DEFAULT_SETTINGS)
+    return settings
+
+
+def _num(value):
+    return repr(round(float(value), 2))
+
+
+def render_files(settings):
+    """{file name: content} for the files the settings own. None means the
+    file should not exist (no RBL is disabled)."""
+    header = MANAGED_HEADER + ". Edit these values on the rspamd page; changes here are overwritten.\n"
+    actions = header + "reject = %s;\nadd_header = %s;\ngreylist = %s;\n" % (
+        _num(settings["reject"]), _num(settings["add_header"]), _num(settings["greylist"]))
+    if settings["autolearn"]:
+        autolearn = (
+            "autolearn {\n"
+            "    spam_threshold = %s;\n"
+            "    ham_threshold = %s;\n"
+            "    check_balance = %s;\n"
+            "    min_balance = 0.9;\n"
+            "}\n"
+        ) % (_num(settings["spam_threshold"]), _num(settings["ham_threshold"]),
+             "true" if settings["check_balance"] else "false")
+    else:
+        autolearn = "autolearn = false;\n"
+    bayes = header + (
+        'backend = "redis";\n'
+        "new_schema = true;\n"
+        "min_tokens = 11;\n"
+        "min_learns = %d;\n"
+    ) % settings["min_learns"] + autolearn
+    rbl = None
+    if settings["disabled_rbls"]:
+        rbl = header + "rbls {\n" + "".join(
+            "  %s { enabled = false; }\n" % name for name in settings["disabled_rbls"]) + "}\n"
+    return {"actions.conf": actions, "classifier-bayes.conf": bayes, "rbl.conf": rbl}
+
+
+def _put(name, content):
+    path = _local_path(name)
+    if content is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    else:
+        write_atomic(path, content)
+
+
+def _write_files(files):
+    """Write (or remove, for None) each file. Returns the previous contents.
+    On a write error the files already written are put back."""
+    previous = {name: _read(_local_path(name)) for name in files}
+    try:
+        for name, content in files.items():
+            _put(name, content)
+    except OSError:
+        _restore(previous)
+        raise
+    return previous
+
+
+def _restore(previous):
+    for name, content in previous.items():
+        try:
+            _put(name, content)
+        except OSError as e:
+            logger.error("Could not restore %s: %s", name, e)
+
+
+def _backup_foreign(files):
+    # A managed name the user wrote by hand gets a .bak copy (never loaded
+    # by rspamd) before boxwatchr replaces it.
+    for name in files:
+        path = _local_path(name)
+        existing = _read(path)
+        if existing is not None and not existing.startswith(MANAGED_HEADER):
+            write_atomic(path + ".bak", existing)
+            logger.warning("%s was not written by boxwatchr; kept a copy as %s.bak", path, name)
+
+
+def restore_managed_files():
+    """Write the files of the saved settings that are missing on disk (a
+    new config volume, a deleted file) and restart rspamd so it uses them.
+    Called once at startup. Returns the names written."""
+    if not get_config("rspamd_settings", "") or not os.path.isdir(config.RSPAMD_LOCAL_D):
+        return []
+    files = render_files(load_settings())
+    missing = {name: content for name, content in files.items()
+               if content is not None and not os.path.exists(_local_path(name))}
+    if not missing:
+        return []
+    try:
+        with _lock:
+            _write_files(missing)
+    except OSError as e:
+        logger.error("Could not restore the rspamd settings files %s: %s", ", ".join(sorted(missing)), e)
+        return []
+    if can_restart():
+        ok, output = apply()
+        logger.info("Restored rspamd settings file(s) %s from the saved settings, rspamd restart %s%s",
+                    ", ".join(sorted(missing)), "done" if ok else "failed", "" if ok else ": " + output)
+    else:
+        logger.info("Restored rspamd settings file(s) %s from the saved settings; they apply on the next rspamd restart",
+                    ", ".join(sorted(missing)))
+    return sorted(missing)
+
+
+def save_settings(raw):
+    """Validate, write the managed files and check them with rspamd.
+
+    Returns (ok, errors, output). When the config check fails the previous
+    files are put back and the settings are not stored. Outside the
+    container there is no config check; the files are written unchecked.
+    """
+    settings, errors = validate_settings(raw)
+    if errors:
+        return False, errors, ""
+    with _lock:
+        try:
+            files = render_files(settings)
+            _backup_foreign(files)
+            previous = _write_files(files)
+        except OSError as e:
+            logger.error("Could not write the rspamd settings to %s: %s", config.RSPAMD_LOCAL_D, e)
+            return False, ["Could not write to %s: %s" % (config.RSPAMD_LOCAL_D, e)], ""
+        ok, output = _configtest()
+        if ok is False:
+            _restore(previous)
+            logger.warning("rspamd rejected the new settings, previous files restored")
+            return False, ["rspamd rejected the new settings, so the previous files were put back."], output
+        set_config("rspamd_settings", json.dumps(settings))
+    logger.info(
+        "Saved rspamd settings: reject=%s add_header=%s greylist=%s min_learns=%s autolearn=%s, %s RBL(s) off",
+        settings["reject"], settings["add_header"], settings["greylist"], settings["min_learns"],
+        settings["autolearn"], len(settings["disabled_rbls"])
+    )
+    return True, [], output
+
+
+# ---------------------------------------------------------------------------
+# Config test and restart
+# ---------------------------------------------------------------------------
+
+def _run(argv, timeout):
+    """(returncode, output); returncode None when the program is missing.
+
+    The program gets its own session and TMPDIR. On a timeout the whole
+    process group is killed (rspamadm included, not just the shell), and
+    the TMPDIR goes away with whatever the killed programs left in it."""
+    with tempfile.TemporaryDirectory(prefix="bw-run-") as tmp:
+        try:
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                env=dict(os.environ, TMPDIR=tmp), start_new_session=True,
+            )
+        except FileNotFoundError:
+            return None, "%s was not found." % argv[0]
+        except OSError as e:
+            return -1, str(e)
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+            return -1, "%s did not finish within %s seconds." % (os.path.basename(argv[0]), timeout)
+    return proc.returncode, output or ""
+
+
+def _tail(output):
+    # Run as PUID the check complains about /var/lib/rspamd; it does not matter.
+    lines = [line for line in output.splitlines()
+             if not ("Permission denied" in line and "/var/lib/rspamd" in line)]
+    return "\n".join(lines[-OUTPUT_LINES:])
+
+
+def configtest_available():
+    return os.path.exists(ENTRYPOINT)
+
+
+def _configtest():
+    if not configtest_available():
+        return None, "The config check only runs inside the boxwatchr container; the files were not checked."
+    code, output = _run([ENTRYPOINT, "rspamd-configtest"], CONFIGTEST_TIMEOUT)
+    ok = code == 0
+    logger.info("rspamd config test: %s (exit code %s)", "OK" if ok else "BAD", code)
+    return ok, _tail(output)
+
+
+def configtest():
+    """Check the files in RSPAMD_LOCAL_D against a scratch copy of the config.
+    Returns (ok, output); ok is None when the check is not available."""
+    with _lock:
+        return _configtest()
+
+
+def can_restart():
+    return bool(config.SUPERVISOR_PASSWORD)
+
+
+def _restart():
+    if not can_restart():
+        return False, "rspamd can only be restarted inside the boxwatchr container (SUPERVISOR_PASSWORD is not set)."
+    # The [supervisorctl] section of the config has the credentials, read
+    # from SUPERVISOR_PASSWORD in the environment; keeps them off argv.
+    code, output = _run([SUPERVISORCTL, "-c", config.SUPERVISOR_CONF, "restart", "rspamd"], RESTART_TIMEOUT)
+    ok = code == 0 and "ERROR" not in output
+    logger.info("rspamd restart: %s (exit code %s)", "done" if ok else "failed", code)
+    return ok, _tail(output)
+
+
+def restart():
+    """Restart rspamd through supervisord. Returns (ok, output)."""
+    with _lock:
+        return _restart()
+
+
+def apply():
+    """Config test, then restart when the test did not fail. Returns (ok, output)."""
+    with _lock:
+        ok, output = _configtest()
+        if ok is False:
+            logger.warning("Not restarting rspamd: the config test failed")
+            return False, output
+        restarted, restart_output = _restart()
+        return restarted, "\n".join(part for part in (output, restart_output) if part)
+
+
+# ---------------------------------------------------------------------------
+# Custom files
+# ---------------------------------------------------------------------------
+
+def check_custom_name(name):
+    """Error message when the raw editor may not use this file name, else None."""
+    if not isinstance(name, str) or name.startswith(".") or not _CUSTOM_NAME_RE.fullmatch(name):
+        return ("File names may use letters, digits, '.', '_' and '-' (up to 64 characters) "
+                "and must end in .conf or .inc.")
+    if name in MANAGED_FILES:
+        return "%s is written by boxwatchr. Change it through the settings on this page." % name
+    return None
+
+
+def list_custom_files():
+    """The *.conf / *.inc files in RSPAMD_LOCAL_D. managed marks the files
+    boxwatchr owns; foreign marks a managed name that boxwatchr did not
+    write (the user's own copy, which a save would replace)."""
+    try:
+        names = sorted(os.listdir(config.RSPAMD_LOCAL_D))
+    except OSError:
+        return []
+    files = []
+    for name in names:
+        path = _local_path(name)
+        if name.startswith(".") or not name.endswith((".conf", ".inc")) or not os.path.isfile(path):
+            continue
+        managed = name in MANAGED_FILES
+        files.append({
+            "name": name,
+            "size": os.path.getsize(path),
+            "managed": managed,
+            "foreign": managed and not (_read(path) or "").startswith(MANAGED_HEADER),
+        })
+    return files
+
+
+def read_custom_file(name):
+    """Content of a custom file, or None when it does not exist. Raises
+    ValueError for names the editor may not use."""
+    error = check_custom_name(name)
+    if error:
+        raise ValueError(error)
+    return _read(_local_path(name))
+
+
+def write_custom_file(name, content):
+    """Write a custom file and run the config check. Returns (ok, output);
+    when the check fails the previous version is put back. Raises ValueError
+    for a bad name or size and OSError when the file cannot be written."""
+    error = check_custom_name(name)
+    if error:
+        raise ValueError(error)
+    content = (content or "").replace("\r\n", "\n")
+    if content and not content.endswith("\n"):
+        content += "\n"
+    if len(content.encode("utf-8")) > MAX_CUSTOM_FILE:
+        raise ValueError("Files are limited to %s KB." % (MAX_CUSTOM_FILE // 1024))
+    with _lock:
+        previous = _write_files({name: content})
+        ok, output = _configtest()
+        if ok is False:
+            _restore(previous)
+            logger.warning("rspamd rejected %s, previous version restored", name)
+            return False, output
+    logger.info("Saved custom rspamd file %s (%s bytes)", name, len(content))
+    return True, output
+
+
+def delete_custom_file(name):
+    error = check_custom_name(name)
+    if error:
+        raise ValueError(error)
+    with _lock:
+        os.remove(_local_path(name))
+    logger.info("Deleted custom rspamd file %s", name)

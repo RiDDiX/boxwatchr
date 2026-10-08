@@ -3,7 +3,7 @@ import sqlite3
 from flask import render_template, abort
 from boxwatchr import config
 from boxwatchr.database import db_connection
-from boxwatchr.web.app import app, _require_auth, _score_class, logger
+from boxwatchr.web.app import app, _require_auth, _score_class, _matched_rule_names, logger
 
 
 @app.route("/emails/<email_id>")
@@ -35,12 +35,10 @@ def email_detail(email_id):
     actions = json.loads(row["actions"] or "[]")
     attachments = json.loads(row["attachments"] or "[]")
     history = json.loads(row["history"] or "[]")
-    rule = None
-    if row["rule_matched"]:
-        try:
-            rule = json.loads(row["rule_matched"])
-        except json.JSONDecodeError:
-            pass
+    try:
+        rspamd_symbols = json.loads(row["rspamd_symbols"] or "[]")
+    except ValueError:
+        rspamd_symbols = []
 
     email = {
         "id": row["id"],
@@ -53,7 +51,9 @@ def email_detail(email_id):
         "message_size": row["message_size"],
         "spam_score": row["spam_score"],
         "score_class": _score_class(row["spam_score"]),
-        "rule": rule,
+        "rule_names": _matched_rule_names(row["rule_matched"]),
+        "rspamd_action": row["rspamd_action"],
+        "rspamd_symbols": rspamd_symbols if isinstance(rspamd_symbols, list) else [],
         "actions": actions,
         "history": history,
         "attachments": attachments,

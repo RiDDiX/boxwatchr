@@ -4,7 +4,7 @@
     var folderSel = document.getElementById("imap_folder");
 
     function populateSelect(sel, folders, currentVal) {
-        sel.innerHTML = "";
+        sel.replaceChildren();
         folders.forEach(function (f) {
             var opt = document.createElement("option");
             opt.value = f;
@@ -22,16 +22,22 @@
         var currentFolder = folderSel.options[folderSel.selectedIndex] ? folderSel.options[folderSel.selectedIndex].value : "";
         var csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content");
 
+        var payload = {
+            host: document.getElementById("imap_host").value,
+            port: document.getElementById("imap_port").value,
+            username: document.getElementById("imap_username").value,
+            password: document.getElementById("imap_password").value,
+            tls_mode: document.getElementById("tls_mode").value
+        };
+        if (!payload.password && testBtn.dataset.accountId) {
+            payload.use_stored = true;
+            payload.account_id = testBtn.dataset.accountId;
+        }
+
         fetch("/api/test-imap", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-            body: JSON.stringify({
-                host: document.getElementById("imap_host").value,
-                port: document.getElementById("imap_port").value,
-                username: document.getElementById("imap_username").value,
-                password: document.getElementById("imap_password").value,
-                tls_mode: document.getElementById("tls_mode").value
-            })
+            body: JSON.stringify(payload)
         })
         .then(function (r) { return r.json(); })
         .then(function (data) {

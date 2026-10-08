@@ -1,0 +1,13 @@
+.git
+.github
+.gitattributes
+.gitignore
+.ruff_cache
+**/__pycache__
+*.md
+images
+data
+config
+tests
+reverse-proxy
+docker-compose*.yml

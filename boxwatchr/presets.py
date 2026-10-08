@@ -3,6 +3,23 @@ from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.presets")
 
+# Common spam folder names, in the order we prefer them.
+DEFAULT_SPAM_FOLDER_CANDIDATES = ["Junk", "Spam", "INBOX.Junk", "INBOX.Spam", "[Gmail]/Spam"]
+
+def pick_spam_folder(folder_names):
+    """Return the first candidate that exists on the server, or None.
+    Exact names win; otherwise a case-insensitive match is returned with
+    the server's spelling."""
+    names = list(folder_names or [])
+    for candidate in DEFAULT_SPAM_FOLDER_CANDIDATES:
+        if candidate in names:
+            return candidate
+    by_lower = {n.lower(): n for n in names}
+    for candidate in DEFAULT_SPAM_FOLDER_CANDIDATES:
+        if candidate.lower() in by_lower:
+            return by_lower[candidate.lower()]
+    return None
+
 BUILT_IN_PRESETS = [
     {
         "id": "crypto-investment-scams",
@@ -166,41 +183,3 @@ def expand_preset_to_rule(preset, actions_override=None):
         "conditions": patterns,
         "actions": actions,
     }
-
-
-def sync_preset_rules(account_id, preset_id, enabled, actions_override=None):
-    """Sync rules generated from a preset for an account.
-
-    If enabled, ensures a rule exists for the preset. If disabled, removes it.
-    """
-    from boxwatchr.database import delete_preset_rules_for_account, insert_rule, get_preset
-
-    if not enabled:
-        delete_preset_rules_for_account(account_id, preset_id)
-        return
-
-    preset_row = get_preset(preset_id)
-    if not preset_row:
-        return
-
-    preset = dict(preset_row)
-    if isinstance(preset.get("patterns"), str):
-        preset["patterns"] = json.loads(preset["patterns"])
-    if isinstance(preset.get("default_actions"), str):
-        preset["default_actions"] = json.loads(preset["default_actions"])
-
-    override = None
-    if actions_override:
-        override = json.loads(actions_override) if isinstance(actions_override, str) else actions_override
-
-    rule_data = expand_preset_to_rule(preset, actions_override=override)
-
-    delete_preset_rules_for_account(account_id, preset_id)
-    insert_rule(
-        account_id=account_id,
-        name=rule_data["name"],
-        match=rule_data["match"],
-        conditions_json=json.dumps(rule_data["conditions"]),
-        actions_json=json.dumps(rule_data["actions"]),
-        preset_id=preset_id,
-    )

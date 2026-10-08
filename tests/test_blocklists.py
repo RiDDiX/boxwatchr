@@ -1,0 +1,347 @@
+import http.server
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+import support
+from boxwatchr import blocklists, config, database, netcheck, rspamd_admin
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    files = {}
+    requests = []
+
+    def do_GET(self):
+        Handler.requests.append((self.path, self.headers.get("If-None-Match")))
+        if self.path == "/drip":
+            # Never finishes, but each piece comes well within the read timeout.
+            self.send_response(200)
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            try:
+                for _ in range(30):
+                    self.wfile.write(b"a.example\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            return
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/list.txt")
+            self.end_headers()
+            return
+        body = Handler.files.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        etag = '"%s"' % len(body)
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def add_source(source_id, name, kind="domain", enabled=1, entries=(), last_fetched_at=None, refresh_hours=24):
+    with database._db() as conn:
+        conn.execute(
+            "INSERT INTO blocklist_sources (id, name, url, kind, enabled, refresh_hours, last_fetched_at)"
+            " VALUES (?, ?, 'https://example.org/x', ?, ?, ?, ?)",
+            (source_id, name, kind, enabled, refresh_hours, last_fetched_at)
+        )
+        conn.executemany("INSERT INTO blocklist_entries VALUES (?, ?)", [(source_id, e) for e in entries])
+        conn.commit()
+
+
+def clear_sources():
+    with database._db() as conn:
+        conn.execute("DELETE FROM blocklist_sources")
+        conn.commit()
+
+
+class ParseTests(unittest.TestCase):
+    def test_formats(self):
+        cases = {
+            "example.com": "example.com",
+            "  Example.COM.  ": "example.com",
+            "0.0.0.0 ads.example.org": "ads.example.org",
+            "127.0.0.1\ttrack.example.net # comment": "track.example.net",
+            "||Tracker.Example.NET^$third-party": "tracker.example.net",
+            "https://evil.example/path?x=1": "evil.example",
+            "http://user@phish.example:8080/": "phish.example",
+            "*.wild.example": "wild.example",
+            "spam.example/landing": "spam.example",
+            "Bob@Spam.Example": "bob@spam.example",
+            "# comment": None,
+            "! adblock comment": None,
+            "[Adblock Plus 2.0]": None,
+            "@@||allowed.example^": None,
+            "example.com##.banner": None,
+            "localhost": None,
+            "127.0.0.1 localhost": None,
+            "1.2.3.44": None,
+            "not a domain": None,
+            "-bad-.example": None,
+            "": None,
+        }
+        for line, expected in cases.items():
+            self.assertEqual(blocklists.parse_line(line), expected, line)
+
+    def test_parse_filters_kind_and_dedupes(self):
+        text = "b.example\na.example\nB.example\nx@a.example\n# c\n"
+        self.assertEqual(blocklists.parse(text, "domain"), (["a.example", "b.example"], False))
+        self.assertEqual(blocklists.parse(text, "sender"), (["x@a.example"], False))
+
+    def test_cap(self):
+        original = blocklists.MAX_ENTRIES
+        blocklists.MAX_ENTRIES = 3
+        try:
+            values, truncated = blocklists.parse("e.example\nd.example\nd.example\nc.example\nb.example\n", "domain")
+        finally:
+            blocklists.MAX_ENTRIES = original
+        self.assertTrue(truncated)
+        self.assertEqual(values, ["c.example", "d.example", "e.example"])
+
+
+class LookupTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        clear_sources()
+        support.add_account("acct")
+        add_source("d", "Domains", entries=["example.com"])
+        add_source("s", "Senders", kind="sender", entries=["bob@other.example"])
+        add_source("off", "Off", enabled=0, entries=["example.com", "other.example"])
+
+    def test_parent_domain_and_address(self):
+        result = blocklists.lookup("Someone@Mail.Example.com")
+        self.assertEqual((result["value"], result["domain_sources"], result["sender_sources"]),
+                         ("someone@mail.example.com", ["Domains"], []))
+        self.assertIsNone(result["account"])
+        self.assertEqual(blocklists.lookup("example.com")["domain_sources"], ["Domains"])
+        self.assertEqual(blocklists.lookup("notexample.com")["domain_sources"], [])
+        result = blocklists.lookup("bob@other.example")
+        self.assertEqual((result["domain_sources"], result["sender_sources"]), ([], ["Senders"]))
+
+    def test_account_lists(self):
+        database.add_account_list_entry("acct", "block_domain", "example.com")
+        database.add_account_list_entry("acct", "allow_sender", "ok@example.com")
+        flags = blocklists.lookup("ok@sub.example.com", "acct")["account"]
+        self.assertEqual(flags, {
+            "sender_in_allowlist": False, "sender_in_blocklist": False,
+            "sender_domain_in_allowlist": False, "sender_domain_in_blocklist": True,
+        })
+        self.assertTrue(blocklists.lookup("ok@example.com", "acct")["account"]["sender_in_allowlist"])
+        self.assertFalse(blocklists.lookup("example.com", "acct")["account"]["sender_in_allowlist"])
+
+
+class MapTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        clear_sources()
+        self.dir = tempfile.mkdtemp(dir=support.TMP_DIR)
+        self._dirs = (config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR)
+        config.RSPAMD_LOCAL_D = os.path.join(self.dir, "local.d")
+        config.RSPAMD_MAPS_DIR = os.path.join(self.dir, "maps")
+        os.mkdir(config.RSPAMD_LOCAL_D)
+        os.mkdir(config.RSPAMD_MAPS_DIR)
+
+    def tearDown(self):
+        config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR = self._dirs
+
+    def read(self, *parts):
+        with open(os.path.join(self.dir, *parts)) as f:
+            return f.read()
+
+    def test_union_of_enabled_sources(self):
+        add_source("a", "A", entries=["b.example", "a.example"])
+        add_source("b", "B", entries=["a.example", "c.example"])
+        add_source("off", "Off", enabled=0, entries=["off.example"])
+        add_source("s", "S", kind="sender", entries=["x@y.example"])
+
+        self.assertTrue(blocklists.write_maps())
+        header = "# Managed by boxwatchr from the enabled blocklist feeds. Changes here are overwritten.\n"
+        self.assertEqual(self.read("maps", "blocklist_domains.map"), header + "a.example\nb.example\nc.example\n")
+        self.assertEqual(self.read("maps", "blocklist_senders.map"), header + "x@y.example\n")
+        multimap = self.read("local.d", "multimap.conf")
+        self.assertTrue(multimap.startswith("# Managed by boxwatchr"))
+        self.assertIn('map = "file://%s/blocklist_domains.map";' % config.RSPAMD_MAPS_DIR, multimap)
+        self.assertIn('map = "file://%s/blocklist_senders.map";' % config.RSPAMD_MAPS_DIR, multimap)
+        for symbol in ("BW_BLOCKLIST_DOMAIN {", "BW_BLOCKLIST_FROM_HDR {", "BW_BLOCKLIST_SENDER {"):
+            self.assertIn(symbol, multimap)
+        self.assertNotIn("multimap {", multimap)
+        mode = os.stat(os.path.join(config.RSPAMD_MAPS_DIR, "blocklist_domains.map")).st_mode & 0o777
+        self.assertEqual(mode, 0o644)
+
+        mtime = os.stat(os.path.join(config.RSPAMD_MAPS_DIR, "blocklist_domains.map")).st_mtime_ns
+        self.assertFalse(blocklists.write_maps())
+        self.assertEqual(os.stat(os.path.join(config.RSPAMD_MAPS_DIR, "blocklist_domains.map")).st_mtime_ns, mtime)
+
+        database.set_blocklist_source_enabled("b", False)
+        blocklists.write_maps()
+        self.assertEqual(self.read("maps", "blocklist_domains.map"), header + "a.example\nb.example\n")
+
+    def test_new_multimap_restarts_rspamd_once(self):
+        applied = []
+        saved = (rspamd_admin.can_restart, rspamd_admin.apply)
+        rspamd_admin.can_restart = lambda: True
+        rspamd_admin.apply = lambda: (applied.append(1), (True, "ok"))[1]
+        blocklists._multimap_created.clear()
+        try:
+            self.assertTrue(blocklists.write_maps())
+            blocklists.apply_new_multimap()
+            blocklists.apply_new_multimap()
+            self.assertEqual(applied, [1])
+            # A rewrite of an existing file waits for the user's Apply.
+            with open(os.path.join(config.RSPAMD_LOCAL_D, "multimap.conf"), "a") as f:
+                f.write("# edited\n")
+            self.assertTrue(blocklists.write_maps())
+            blocklists.apply_new_multimap()
+            self.assertEqual(applied, [1])
+        finally:
+            rspamd_admin.can_restart, rspamd_admin.apply = saved
+
+    def test_foreign_multimap_left_alone(self):
+        with open(os.path.join(config.RSPAMD_LOCAL_D, "multimap.conf"), "w") as f:
+            f.write("MY_RULE { }\n")
+        self.assertFalse(blocklists.write_maps())
+        self.assertEqual(self.read("local.d", "multimap.conf"), "MY_RULE { }\n")
+
+    def test_missing_directories_are_skipped(self):
+        config.RSPAMD_MAPS_DIR = os.path.join(self.dir, "nope")
+        self.assertFalse(blocklists.write_maps())
+        self.assertFalse(os.path.exists(config.RSPAMD_MAPS_DIR))
+
+
+class DueTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        clear_sources()
+        blocklists._failed_at.clear()
+
+    def test_is_due(self):
+        now = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+        stamp = lambda delta: (now - delta).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+        add_source("never", "Never")
+        add_source("fresh", "Fresh", last_fetched_at=stamp(timedelta(hours=1)))
+        add_source("old", "Old", last_fetched_at=stamp(timedelta(hours=25)))
+        add_source("short", "Short", last_fetched_at=stamp(timedelta(hours=2)), refresh_hours=1)
+        add_source("off", "Off", enabled=0)
+        add_source("failed", "Failed")
+        blocklists._failed_at["failed"] = now - timedelta(minutes=5)
+        due = {row["id"] for row in database.get_blocklist_sources() if blocklists.is_due(row, now)}
+        self.assertEqual(due, {"never", "old", "short"})
+
+    def test_refresh_due_only_touches_due_sources(self):
+        add_source("never", "Never")
+        add_source("fresh", "Fresh", last_fetched_at=support.now())
+        calls = []
+        original = (blocklists.refresh_source, blocklists.write_maps)
+        blocklists.refresh_source = lambda row: calls.append(row["id"]) or True
+        blocklists.write_maps = lambda: calls.append("maps")
+        try:
+            self.assertTrue(blocklists.refresh_due())
+        finally:
+            blocklists.refresh_source, blocklists.write_maps = original
+        self.assertEqual(calls, ["never", "maps"])
+
+
+class FetchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = "http://127.0.0.1:%s" % cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        support.fresh_db()
+        clear_sources()
+        blocklists._failed_at.clear()
+        Handler.files = {"/list.txt": b"# feed\nspam.example\n0.0.0.0 ads.example\nnot valid\n",
+                         "/empty.txt": b"<html>oops</html>\n"}
+        Handler.requests = []
+        self._local = netcheck.is_local_target
+        self._dirs = (config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR)
+        config.RSPAMD_LOCAL_D = config.RSPAMD_MAPS_DIR = os.path.join(support.TMP_DIR, "missing")
+
+    def tearDown(self):
+        netcheck.is_local_target = self._local
+        config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR = self._dirs
+
+    def allow_loopback(self):
+        netcheck.is_local_target = lambda host, port: False
+
+    def test_loopback_is_refused(self):
+        source_id = database.add_blocklist_source("Local", self.base + "/list.txt", "domain")
+        self.assertEqual(blocklists.refresh_now(source_id), 0)
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual(row["last_status"], "error")
+        self.assertIn("points at this machine", row["last_error"])
+        self.assertEqual(Handler.requests, [])
+        self.assertIn("Only http", blocklists.check_url("ftp://example.org/x"))
+
+    def test_fetch_redirect_and_conditional_get(self):
+        self.allow_loopback()
+        source_id = database.add_blocklist_source("Local", self.base + "/redirect", "domain")
+        self.assertEqual(blocklists.refresh_now(source_id), 1)
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["entry_count"], row["last_status"], row["etag"]), (2, "ok", '"%s"' % len(Handler.files["/list.txt"])))
+        self.assertEqual(database.get_enabled_blocklist_values("domain"), ["ads.example", "spam.example"])
+
+        self.assertEqual(blocklists.refresh_now(source_id), 0)
+        self.assertEqual(database.get_blocklist_source(source_id)["last_status"], "not modified")
+        self.assertEqual(Handler.requests[-1], ("/list.txt", row["etag"]))
+        self.assertEqual(database.count_entries(source_id), 2)
+
+    def test_bad_downloads_keep_old_entries(self):
+        self.allow_loopback()
+        source_id = database.add_blocklist_source("Local", self.base + "/empty.txt", "domain")
+        database.replace_blocklist_entries(source_id, ["keep.example"], support.now())
+        blocklists.refresh_now(source_id)
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["last_status"], row["entry_count"]), ("error", 1))
+        self.assertIn("no valid domain entries", row["last_error"])
+
+        original = blocklists.MAX_BYTES
+        blocklists.MAX_BYTES = 10
+        try:
+            with self.assertRaises(blocklists.FetchError):
+                blocklists.fetch(self.base + "/list.txt")
+        finally:
+            blocklists.MAX_BYTES = original
+        with self.assertRaises(blocklists.FetchError):
+            blocklists.fetch(self.base + "/nothing")
+
+    def test_slow_download_hits_the_total_deadline(self):
+        self.allow_loopback()
+        original = blocklists.FETCH_TIMEOUT
+        blocklists.FETCH_TIMEOUT = 0.5
+        started = time.monotonic()
+        try:
+            with self.assertRaises(blocklists.FetchError) as cm:
+                blocklists.fetch(self.base + "/drip")
+        finally:
+            blocklists.FETCH_TIMEOUT = original
+        self.assertIn("took longer", str(cm.exception))
+        self.assertLess(time.monotonic() - started, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -42,7 +42,7 @@
                 </tr>
                 <tr>
                     <td class="detail-label">IMAP UID</td>
-                    <td>{{ email.uid }}</td>
+                    <td>{% if email.uid is stale_uid %}stale <span class="text-secondary small">(the folder's UIDVALIDITY changed; this record no longer points at a message on the server)</span>{% else %}{{ email.uid }}{% endif %}</td>
                 </tr>
                 <tr>
                     <td class="detail-label">Message Size</td>
@@ -56,6 +56,16 @@
                         {% else %}
                         -
                         {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <td class="detail-label">rspamd Action</td>
+                    <td>{{ email.rspamd_action or "-" }}</td>
+                </tr>
+                <tr>
+                    <td class="detail-label">rspamd Symbols</td>
+                    <td>
+                        {% for sym in email.rspamd_symbols %}<span class="badge text-bg-secondary me-1 mb-1">{{ sym }}</span>{% else %}-{% endfor %}
                     </td>
                 </tr>
                 <tr>
@@ -76,10 +86,10 @@
                     <td class="detail-label">Notes</td>
                     <td>{{ email.processed_notes or "-" }}</td>
                 </tr>
-                {% if email.rule %}
+                {% if email.rule_names %}
                 <tr>
-                    <td class="detail-label">Rule Matched</td>
-                    <td>{{ email.rule.name }}</td>
+                    <td class="detail-label">{{ "Rules Matched" if email.rule_names|length > 1 else "Rule Matched" }}</td>
+                    <td>{% for name in email.rule_names %}<span class="badge text-bg-primary me-1">{{ name }}</span>{% endfor %}</td>
                 </tr>
                 {% endif %}
             </tbody>

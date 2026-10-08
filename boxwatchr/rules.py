@@ -1,19 +1,42 @@
+import os
 import re
 import json
 import threading
+from email import message_from_string
+from email.header import decode_header, make_header
 import tldextract
-
-_tldextract = tldextract.TLDExtract(cache_dir="/app/data/tldextract")
+from boxwatchr import config, database
 from boxwatchr.logger import get_logger
+
+# Bundled suffix list only: no network fetch, ever.
+_tldextract = tldextract.TLDExtract(
+    cache_dir=os.path.join(config.DATA_DIR, "tldextract"),
+    suffix_list_urls=(),
+    fallback_to_snapshot=True,
+)
 
 logger = get_logger("boxwatchr.rules")
 
 _rules = {}  # {account_id: [rule_dicts]}
+_missing_destinations = {}  # {account_id: set of move destinations not on the server}
 _rules_lock = threading.Lock()
 
-TERMINAL_ACTIONS = {"move"}
+# "keep" leaves the message where it is and ends the actions, like a move.
+TERMINAL_ACTIONS = {"move", "keep"}
+
+_OPPOSITE_ACTIONS = {
+    "mark_read": "mark_unread", "mark_unread": "mark_read",
+    "flag": "unflag", "unflag": "flag",
+    "learn_spam": "learn_ham", "learn_ham": "learn_spam",
+    "move": "keep", "keep": "move",
+}
 
 _TEXT_OPERATORS = {"equals", "not_equals", "contains", "not_contains", "is_empty"}
+_NEGATED_OPERATORS = {"not_equals", "not_contains"}
+_NORMALIZED_FIELDS = {
+    "sender_local", "sender_domain_name", "sender_domain_root",
+    "recipient_local", "recipient_domain_name", "recipient_domain_root"
+}
 _NUMERIC_OPERATORS = {"greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal"}
 
 # Fixed header shortcuts users get in the UI dropdown. The arbitrary
@@ -39,22 +62,30 @@ def _header_lookup_name(field):
     return field.split(":", 1)[1].lower()
 
 def load_rules(account_id=None):
-    from boxwatchr import database
     if account_id is None:
-        from boxwatchr import config
         account_id = config.ACCOUNT_ID
 
-    rows = database.get_rules(account_id)
+    try:
+        rows = database.get_rules(account_id)
+    except Exception as e:
+        logger.error("Could not load rules for account %s, keeping the previous set: %s", account_id, e)
+        raise
 
     validated = []
     for row in rows:
         if not row["enabled"]:
             continue
+        try:
+            conditions = json.loads(row["conditions"] or "[]")
+            actions = json.loads(row["actions"] or "[]")
+        except (TypeError, ValueError) as e:
+            logger.warning("Rule '%s' has unreadable conditions or actions and will be skipped: %s", row["name"], e)
+            continue
         rule_dict = {
             "name": row["name"],
             "match": row["match"],
-            "conditions": json.loads(row["conditions"] or "[]"),
-            "actions": json.loads(row["actions"] or "[]"),
+            "conditions": conditions,
+            "actions": actions,
             "continue_processing": bool(row["continue_processing"]),
         }
         result = validate_rule(rule_dict)
@@ -73,21 +104,48 @@ def load_all_rules(account_ids):
     for account_id in account_ids:
         load_rules(account_id)
 
+def get_rules(account_id):
+    with _rules_lock:
+        return list(_rules.get(account_id, []))
+
+def set_missing_destinations(account_id, destinations):
+    with _rules_lock:
+        _missing_destinations[account_id] = set(destinations)
+
+def refresh_missing_destinations(account_id, folder_names):
+    """Work out which move destinations of the loaded rules don't exist on
+    the server. Rules moving there are skipped until the folder shows up."""
+    folder_set = set(folder_names)
+    missing = sorted({
+        action["destination"]
+        for rule in get_rules(account_id)
+        for action in rule["actions"]
+        if action["type"] == "move" and action["destination"] not in folder_set
+    })
+    set_missing_destinations(account_id, missing)
+    return missing
+
 def validate_rule(rule):
-    name = rule.get("name", "").strip()
-    if not name:
-        logger.warning("A rule is missing a name and will be skipped")
+    if not isinstance(rule, dict):
+        logger.warning("A rule is not an object and will be skipped")
         return None
 
-    if "conditions" not in rule or not rule["conditions"]:
+    name = rule.get("name", "")
+    if not isinstance(name, str) or not name.strip():
+        logger.warning("A rule is missing a name and will be skipped")
+        return None
+    name = name.strip()
+
+    if not isinstance(rule.get("conditions"), list) or not rule["conditions"]:
         logger.warning("Rule '%s' has no conditions and will be skipped", name)
         return None
 
-    if "actions" not in rule or not rule["actions"]:
+    if not isinstance(rule.get("actions"), list) or not rule["actions"]:
         logger.warning("Rule '%s' has no actions and will be skipped", name)
         return None
 
-    match = rule.get("match", "all").lower().strip()
+    match = rule.get("match", "all")
+    match = match.lower().strip() if isinstance(match, str) else ""
     if match not in ("all", "any"):
         logger.warning("Rule '%s' has invalid match value '%s', defaulting to 'all'", name, match)
         match = "all"
@@ -109,14 +167,28 @@ def validate_rule(rule):
         "sender_domain_in_allowlist", "sender_domain_in_blocklist",
     }
 
-    valid_actions = {"move", "mark_read", "mark_unread", "flag", "unflag", "learn_spam", "learn_ham"}
+    valid_actions = {"move", "keep", "mark_read", "mark_unread", "flag", "unflag", "learn_spam", "learn_ham"}
     contradictory_pairs = [{"mark_read", "mark_unread"}, {"flag", "unflag"}, {"learn_spam", "learn_ham"}]
 
     validated_conditions = []
     for i, condition in enumerate(rule["conditions"]):
-        field = condition.get("field", "").strip()
-        operator = condition.get("operator", "").strip()
+        if not isinstance(condition, dict):
+            logger.warning("Rule '%s' condition %s is not an object and will be skipped", name, i + 1)
+            return None
+        field = condition.get("field", "")
+        operator = condition.get("operator", "")
+        field = field.strip() if isinstance(field, str) else ""
+        operator = operator.strip() if isinstance(operator, str) else ""
         value = condition.get("value", "")
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            value = str(value)
+        elif value is None:
+            value = ""
+        elif not isinstance(value, str):
+            logger.warning("Rule '%s' condition %s has a value of an unsupported type and will be skipped", name, i + 1)
+            return None
 
         if not field:
             logger.warning("Rule '%s' condition %s is missing a field and will be skipped", name, i + 1)
@@ -177,6 +249,15 @@ def validate_rule(rule):
                 )
                 return None
 
+            # These fields are compared with punctuation stripped, so a value
+            # like "." would match everything (or nothing).
+            if field in _NORMALIZED_FIELDS and operator != "is_empty" and not _normalize(value):
+                logger.warning(
+                    "Rule '%s' condition %s: value %r has no letters or digits to compare against %s and will be skipped",
+                    name, i + 1, value, field
+                )
+                return None
+
         validated_conditions.append({
             "field": field,
             "operator": operator,
@@ -185,7 +266,11 @@ def validate_rule(rule):
 
     validated_actions = []
     for i, action in enumerate(rule["actions"]):
-        action_type = action.get("type", "").strip()
+        if not isinstance(action, dict):
+            logger.warning("Rule '%s' action %s is not an object and will be skipped", name, i + 1)
+            continue
+        action_type = action.get("type", "")
+        action_type = action_type.strip() if isinstance(action_type, str) else ""
 
         if not action_type:
             logger.warning("Rule '%s' action %s is missing a type and will be skipped", name, i + 1)
@@ -196,7 +281,8 @@ def validate_rule(rule):
             continue
 
         if action_type == "move":
-            destination = action.get("destination", "").strip()
+            destination = action.get("destination", "")
+            destination = destination.strip() if isinstance(destination, str) else ""
             if not destination:
                 logger.warning("Rule '%s' action %s is a move but has no destination and will be skipped", name, i + 1)
                 continue
@@ -239,7 +325,7 @@ def validate_rule(rule):
         "match": match,
         "conditions": validated_conditions,
         "actions": validated_actions,
-        "continue_processing": rule.get("continue_processing", False),
+        "continue_processing": bool(rule.get("continue_processing", False)),
     }
 
 def _extract_fields(email):
@@ -338,7 +424,7 @@ def _match_condition(condition, fields, rule_name):
         return result
 
     if field == "rspamd_symbol":
-        symbols = fields.get("rspamd_symbols") or []
+        symbols = [str(s).upper() for s in (fields.get("rspamd_symbols") or [])]
         target = value.strip().upper()
         present = target in symbols
         if operator in ("equals", "contains"):
@@ -416,7 +502,10 @@ def _match_condition(condition, fields, rule_name):
             logger.debug("Rule '%s': condition field=%s operator=%s value=%r => %s (no recipients)", rule_name, field, operator, value, result)
             return result
 
-        result = any(
+        # "not_contains x" means no recipient contains x, so negated
+        # operators must hold for every recipient, positive ones for any.
+        check = all if operator in _NEGATED_OPERATORS else any
+        result = check(
             _apply_operator(operator, r.get(recipient_key, ""), value, field, rule_name)
             for r in fields["recipients"]
         )
@@ -435,7 +524,8 @@ def _match_condition(condition, fields, rule_name):
             logger.debug("Rule '%s': condition field=%s operator=%s value=%r => %s (no attachments)", rule_name, field, operator, value, result)
             return result
 
-        result = any(
+        check = all if operator in _NEGATED_OPERATORS else any
+        result = check(
             _apply_operator(operator, a.get(attachment_key, ""), value, field, rule_name)
             for a in fields["attachments"]
         )
@@ -455,12 +545,7 @@ def _apply_operator(operator, field_value, value, field_name, rule_name):
         is_empty = field_value == ""
         return is_empty if value == "true" else not is_empty
 
-    normalized_fields = {
-        "sender_local", "sender_domain_name", "sender_domain_root",
-        "recipient_local", "recipient_domain_name", "recipient_domain_root"
-    }
-
-    if field_name in normalized_fields:
+    if field_name in _NORMALIZED_FIELDS:
         normalized_field = _normalize(field_value)
         normalized_value = _normalize(value)
 
@@ -522,7 +607,16 @@ def check_rule(rule, email_data, spam_score=None, rspamd_action=None, rspamd_sym
 
 def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
              list_flags=None, email_id=None, account_id=None):
+    """Return the matched rules in order. Evaluation stops at the first
+    match without continue_processing. Empty list when nothing matched."""
     extra = {"email_id": email_id}
+    with _rules_lock:
+        if account_id not in _rules:
+            logger.warning("No rules loaded for account %s, skipping rule evaluation", account_id, extra=extra)
+            return []
+        rules = list(_rules[account_id])
+        missing = set(_missing_destinations.get(account_id, ()))
+
     fields = _extract_fields(email)
     fields["rspamd_score"] = spam_score
     fields["rspamd_action"] = rspamd_action
@@ -533,20 +627,14 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
         fields.get("sender", "unknown"), email.get("subject", ""),
         extra=extra
     )
-
-    with _rules_lock:
-        if account_id and account_id in _rules:
-            rules = list(_rules[account_id])
-        else:
-            # Fallback: merge all loaded rules (backward compat)
-            rules = []
-            for rule_list in _rules.values():
-                rules.extend(rule_list)
-
     logger.debug("Checking %s rule(s)", len(rules), extra=extra)
 
-    matched_rule = None
+    matched = []
     for rule in rules:
+        if any(a["type"] == "move" and a["destination"] in missing for a in rule["actions"]):
+            logger.debug("Rule '%s' skipped: its move destination is missing on the server", rule["name"], extra=extra)
+            continue
+
         conditions = rule["conditions"]
         match_type = rule["match"]
 
@@ -560,15 +648,130 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
 
         if is_match:
             logger.info("Email matched rule '%s' (match=%s, %s/%s conditions met)", rule["name"], match_type, sum(results), len(results), extra=extra)
-            matched_rule = rule
+            matched.append(rule)
             if not rule.get("continue_processing", False):
-                return rule
+                break
             logger.debug("Rule '%s' has continue_processing=True, continuing evaluation", rule["name"], extra=extra)
         else:
             logger.debug("Rule '%s' did not match (match=%s, results=%s)", rule["name"], match_type, results, extra=extra)
 
-    if matched_rule:
-        return matched_rule
+    if not matched:
+        logger.debug("Email did not match any rules", extra=extra)
+    return matched
 
-    logger.debug("Email did not match any rules", extra=extra)
-    return None
+def merge_actions(matched_rules):
+    """Combine the actions of all matched rules. Later rules win: a later
+    move or keep replaces an earlier move or keep, a later mark_read cancels
+    an earlier mark_unread, and so on. Non-terminal actions come first."""
+    merged = {}
+    for rule in matched_rules or []:
+        for action in rule["actions"]:
+            merged.pop(_OPPOSITE_ACTIONS.get(action["type"]), None)
+            merged[action["type"]] = dict(action)
+    actions = list(merged.values())
+    return [a for a in actions if a["type"] not in TERMINAL_ACTIONS] + \
+           [a for a in actions if a["type"] in TERMINAL_ACTIONS]
+
+def summarize_matches(matched_rules):
+    """Shape stored in emails.rule_matched. "name"/"id" point at the rule
+    whose move was used (or the last match), "matched" lists every match."""
+    if not matched_rules:
+        return None
+    primary = matched_rules[-1]
+    for rule in reversed(matched_rules):
+        if any(a["type"] in TERMINAL_ACTIONS for a in rule["actions"]):
+            primary = rule
+            break
+    return {
+        "name": primary["name"],
+        "id": primary.get("id"),
+        "matched": [r["name"] for r in matched_rules],
+    }
+
+def decode_header_value(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return value
+
+def parse_headers(raw_headers):
+    # Names are case-insensitive. Repeated headers are joined with newlines
+    # so one condition can match any of them.
+    if not raw_headers:
+        return {}
+    headers = {}
+    try:
+        msg = message_from_string(raw_headers)
+        for name, value in msg.items():
+            decoded = decode_header_value(value)
+            key = name.lower()
+            if key in headers:
+                headers[key] = headers[key] + "\n" + decoded
+            else:
+                headers[key] = decoded
+    except Exception as e:
+        logger.warning("Could not parse headers: %s", e)
+    return headers
+
+def domain_candidates(domain):
+    # a.b.example.com -> a.b.example.com, b.example.com, example.com, com
+    parts = [p for p in domain.split(".") if p]
+    return [".".join(parts[i:]) for i in range(len(parts))]
+
+def account_list_flags(account_id, sender_lc, candidates):
+    """The four allow / block flags from one account's own lists."""
+    flags = {
+        "sender_in_allowlist": False,
+        "sender_in_blocklist": False,
+        "sender_domain_in_allowlist": False,
+        "sender_domain_in_blocklist": False,
+    }
+    try:
+        lists = database.get_account_lists(account_id)
+    except Exception as e:
+        logger.warning("Could not load lists for account %s: %s", account_id, e)
+        return flags
+    if sender_lc:
+        flags["sender_in_allowlist"] = sender_lc in set(lists.get("allow_sender", []))
+        flags["sender_in_blocklist"] = sender_lc in set(lists.get("block_sender", []))
+    allow_domains = set(lists.get("allow_domain", []))
+    block_domains = set(lists.get("block_domain", []))
+    flags["sender_domain_in_allowlist"] = any(c in allow_domains for c in candidates)
+    flags["sender_domain_in_blocklist"] = any(c in block_domains for c in candidates)
+    return flags
+
+def build_list_flags(account_id, sender):
+    """Match the sender against the per-account allow / block lists and the
+    enabled blocklist feeds. Domain entries also cover subdomains. Allow and
+    block flags are set independently; the rules decide what wins."""
+    flags = {
+        "sender_in_allowlist": False,
+        "sender_in_blocklist": False,
+        "sender_domain_in_allowlist": False,
+        "sender_domain_in_blocklist": False,
+        "blocklist_sources_hit": [],
+    }
+    sender_lc = (sender or "").strip().lower()
+    if not sender_lc:
+        return flags
+    domain = sender_lc.rsplit("@", 1)[-1] if "@" in sender_lc else ""
+    candidates = domain_candidates(domain) if domain else []
+
+    if account_id:
+        flags.update(account_list_flags(account_id, sender_lc, candidates))
+
+    try:
+        hits = database.get_blocklist_hits(candidates, sender_lc)
+    except Exception as e:
+        logger.warning("Could not check blocklists for %s: %s", sender_lc, e)
+    else:
+        if hits["domain"]:
+            flags["sender_domain_in_blocklist"] = True
+        if hits["sender"]:
+            flags["sender_in_blocklist"] = True
+        flags["blocklist_sources_hit"] = sorted(set(hits["domain"]) | set(hits["sender"]))
+    return flags

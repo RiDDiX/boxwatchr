@@ -5,7 +5,7 @@
     var folderSel = document.getElementById("imap_folder");
 
     function populateSelect(sel, folders, selectedVal) {
-        sel.innerHTML = "";
+        sel.replaceChildren();
         folders.forEach(function (f) {
             var opt = document.createElement("option");
             opt.value = f;
@@ -29,7 +29,8 @@
                 port: document.getElementById("imap_port").value,
                 username: document.getElementById("imap_username").value,
                 password: document.getElementById("imap_password").value,
-                tls_mode: document.getElementById("tls_mode").value
+                tls_mode: document.getElementById("tls_mode").value,
+                setup_token: document.getElementById("setup_token").value
             })
         })
         .then(function (r) { return r.json(); })

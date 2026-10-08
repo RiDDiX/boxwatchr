@@ -52,26 +52,35 @@
     CustomLog /var/log/apache2/boxwatchr.access.log combined
     ErrorLog /var/log/apache2/boxwatchr.error.log
 
+    LimitRequestBody 2097152
+
     # --- Proxy settings ---
+    # The X-Forwarded-* headers are only trusted when the container runs with TRUST_PROXY=true.
     ProxyPreserveHost On
     ProxyRequests Off
-    RequestHeader set X-Forwarded-Proto "https"
+    RequestHeader set X-Forwarded-Proto expr=%{REQUEST_SCHEME}
     RequestHeader set X-Forwarded-Ssl "on"
 
-    # --- rspamd web UI ---
-    # Accessible at https://boxwatchr.example.com/rspamd/
-    # rspamd handles its own password prompt.
-    RedirectMatch ^/rspamd$ /rspamd/
-
-    <Location /rspamd/>
-        ProxyPass http://CONTAINER_IP:11334/
-        ProxyPassReverse http://CONTAINER_IP:11334/
+    # --- boxwatchr ---
+    # Keep this before the rspamd block: later <Location> sections override
+    # earlier ones, so the more specific path has to come last.
+    <Location />
+        ProxyPass http://CONTAINER_IP:8143/
+        ProxyPassReverse http://CONTAINER_IP:8143/
     </Location>
 
-    # --- boxwatchr ---
-    <Location />
-        ProxyPass http://CONTAINER_IP:80/
-        ProxyPassReverse http://CONTAINER_IP:80/
+    # --- rspamd web UI ---
+    # Accessible at https://boxwatchr.example.com/rspamd-ui/
+    # (/rspamd itself is boxwatchr's own rspamd settings page.)
+    # Requires RSPAMD_UI_EXPOSE=true in the container. rspamd asks for its own
+    # password, but the UI can retrain Bayes and change settings, so it is also
+    # limited to private networks here. Adjust the ranges to the LAN.
+    RedirectMatch ^/rspamd-ui$ /rspamd-ui/
+
+    <Location /rspamd-ui/>
+        Require ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+        ProxyPass http://CONTAINER_IP:11334/
+        ProxyPassReverse http://CONTAINER_IP:11334/
     </Location>
 
 </VirtualHost>

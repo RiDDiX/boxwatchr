@@ -1,0 +1,186 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Blocklists{% endblock %}
+
+{% block content %}
+<div id="blocklists" data-busy="{{ '1' if busy else '0' }}">
+<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-slash-circle page-title-icon"></i>Blocklists</h1>
+    <form method="post" action="/blocklists/refresh-all">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-outline-secondary btn-sm"{% if busy %} disabled{% endif %}><i class="bi bi-arrow-repeat me-1"></i>Refresh all</button>
+    </form>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body small">
+        <p class="text-secondary mb-2">
+            Blocklist feeds are public lists of throwaway and spam domains (or sender addresses), downloaded
+            on a schedule and shared by every account. They work in two places:
+        </p>
+        <ul class="text-secondary mb-2">
+            <li>In rules: a sender on an enabled feed sets <code>sender_domain_in_blocklist</code> (domain feeds,
+                subdomains included) or <code>sender_in_blocklist</code> (address feeds), the same fields the
+                per-account <a href="/lists">block lists</a> set.</li>
+            <li>In rspamd: the enabled feeds are written to map files that rspamd scores as
+                <code>BW_BLOCKLIST_DOMAIN</code>, <code>BW_BLOCKLIST_FROM_HDR</code> and
+                <code>BW_BLOCKLIST_SENDER</code>, so they raise the spam score on their own.</li>
+        </ul>
+        <p class="text-secondary mb-2">
+            {% if rspamd_maps is none %}
+            rspamd is not reachable right now, so it is unknown whether it has loaded the maps.
+            {% elif rspamd_maps %}
+            rspamd has loaded the blocklist maps; changes to the feeds reach it within a minute.
+            {% else %}
+            rspamd has not loaded the blocklist maps yet. boxwatchr writes <code>multimap.conf</code> after the
+            first refresh; restart rspamd once from the <a href="/rspamd">rspamd page</a> (Apply) to load it.
+            After that, feed changes reach rspamd without a restart.
+            {% endif %}
+        </p>
+        {% if account_id %}
+            {% if has_block_rule %}
+            <p class="text-secondary mb-0">The "Blocklisted senders" rule exists for {{ account_name }}. Edit it on the <a href="/rules">Rules page</a>.</p>
+            {% else %}
+            <form method="post" action="/blocklists/rule" class="d-flex align-items-center gap-2 flex-wrap">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="account_id" value="{{ account_id }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">Create default block rule</button>
+                <span class="text-secondary">For {{ account_name }}: adds the "Blocklisted senders" rule (train as spam, move to the spam folder) and, if missing, "Allowlisted senders" (keep in place) at the top of the rule list.
+                Allowlisting only protects a sender from the block rule and the rules below it; it does not train rspamd as ham.</span>
+            </form>
+            {% endif %}
+        {% else %}
+        <p class="text-secondary mb-0">Feeds do nothing in your rules until a rule uses these fields. Select an account in the menu to create the default block rule for it.</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <h2 class="h6 fw-semibold mb-3">Feeds</h2>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="text-secondary small">
+                    <tr>
+                        <th>Name</th>
+                        <th>Kind</th>
+                        <th>Format</th>
+                        <th>Entries</th>
+                        <th>Last fetched</th>
+                        <th>Status</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for s in sources %}
+                    <tr>
+                        <td>
+                            <div class="fw-medium">{{ s.name }}{% if s.built_in %} <span class="badge text-bg-secondary fw-normal">built-in</span>{% endif %}{% if not s.enabled %} <span class="badge text-bg-dark fw-normal">disabled</span>{% endif %}</div>
+                            <div class="small text-secondary text-break">{{ s.url }}</div>
+                        </td>
+                        <td class="small">{{ s.kind }}</td>
+                        <td class="small">{{ s.format }}</td>
+                        <td class="small">{{ "{:,}".format(s.entry_count) }}</td>
+                        <td class="small">{{ (s.last_fetched_at | localtime) or "never" }}<div class="text-secondary">every {{ s.refresh_hours }} h</div></td>
+                        <td class="small">
+                            <span data-status-for="{{ s.id }}">{% if s.running %}refreshing...{% else %}{{ s.last_status or "not fetched yet" }}{% endif %}</span>
+                            {% if s.last_error %}<div class="text-danger">{{ s.last_error }}</div>{% endif %}
+                        </td>
+                        <td class="text-end">
+                            <div class="d-flex gap-1 justify-content-end flex-wrap">
+                                <form method="post" action="/blocklists/{{ s.id }}/toggle">
+                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                    <button type="submit" class="btn btn-outline-secondary btn-sm">{% if s.enabled %}Disable{% else %}Enable{% endif %}</button>
+                                </form>
+                                <form method="post" action="/blocklists/{{ s.id }}/refresh">
+                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                    <button type="submit" class="btn btn-outline-secondary btn-sm"{% if s.running %} disabled{% endif %}>Refresh</button>
+                                </form>
+                                {% if not s.built_in %}
+                                <form method="post" action="/blocklists/{{ s.id }}/delete" data-confirm="Delete the feed {{ s.name }} and its entries?">
+                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                    <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
+                                </form>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr><td colspan="7" class="text-secondary small">No feeds.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3 mb-3">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="h6 fw-semibold mb-3">Is this sender blocked?</h2>
+                <form method="get" action="/blocklists" class="d-flex gap-2 mb-3">
+                    <input type="text" name="q" value="{{ query }}" maxlength="254" class="form-control form-control-sm" placeholder="user@example.com or example.com" required>
+                    <button type="submit" class="btn btn-primary btn-sm">Check</button>
+                </form>
+                {% if lookup_error %}
+                <p class="small text-danger mb-0">{{ lookup_error }}</p>
+                {% elif result %}
+                <div class="small">
+                    {% set feeds = result.domain_sources + result.sender_sources %}
+                    {% if feeds %}
+                    <p class="mb-2"><code>{{ result.value }}</code> is on {{ feeds|length }} enabled feed(s):
+                        {% for name in feeds %}<span class="badge text-bg-danger me-1">{{ name }}</span>{% endfor %}</p>
+                    {% else %}
+                    <p class="mb-2"><code>{{ result.value }}</code> is not on any enabled feed.</p>
+                    {% endif %}
+                    {% if result.account %}
+                    <p class="text-secondary mb-1">Lists of {{ account_name }}:</p>
+                    <ul class="list-unstyled mb-0">
+                        {% for field, label in [("sender_in_blocklist", "blocked sender addresses"), ("sender_domain_in_blocklist", "blocked sender domains"), ("sender_in_allowlist", "allowed sender addresses"), ("sender_domain_in_allowlist", "allowed sender domains")] %}
+                        <li>{% if result.account[field] %}<i class="bi bi-check-circle-fill text-warning me-1"></i>on{% else %}<i class="bi bi-dash-circle text-secondary me-1"></i>not on{% endif %} {{ label }}</li>
+                        {% endfor %}
+                    </ul>
+                    {% else %}
+                    <p class="text-secondary mb-0">Select an account in the menu to also check its own allow and block lists.</p>
+                    {% endif %}
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="h6 fw-semibold mb-3">Add a feed</h2>
+                <form method="post" action="/blocklists/add" class="row g-2">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <div class="col-12">
+                        <input type="text" name="name" value="{{ form.name }}" maxlength="80" class="form-control form-control-sm" placeholder="Name" required>
+                    </div>
+                    <div class="col-12">
+                        <input type="url" name="url" value="{{ form.url }}" maxlength="2048" class="form-control form-control-sm" placeholder="https://example.org/list.txt" required>
+                    </div>
+                    <div class="col-6">
+                        <select name="kind" class="form-select form-select-sm">
+                            <option value="domain"{% if form.kind == "domain" %} selected{% endif %}>Lists domains</option>
+                            <option value="sender"{% if form.kind == "sender" %} selected{% endif %}>Lists sender addresses</option>
+                        </select>
+                    </div>
+                    <div class="col-6">
+                        <div class="input-group input-group-sm">
+                            <input type="number" name="refresh_hours" value="{{ form.refresh_hours }}" min="1" max="168" class="form-control" required>
+                            <span class="input-group-text">hours</span>
+                        </div>
+                    </div>
+                    <div class="col-12 d-flex align-items-center gap-2">
+                        <button type="submit" class="btn btn-primary btn-sm">Add</button>
+                        <span class="small text-secondary">Plain lists, hosts files, adblock <code>||domain^</code> rules and URL lists are recognised line by line. Up to 20 MB and 300,000 entries.</span>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/blocklists.js') }}"></script>{% endblock %}

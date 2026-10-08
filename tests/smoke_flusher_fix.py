@@ -12,8 +12,6 @@ Covers:
 import os
 import sys
 import tempfile
-import threading
-import time
 import uuid
 from datetime import datetime, timezone
 
@@ -23,6 +21,10 @@ sys.path.insert(0, PROJECT_ROOT)
 # Use a private temp dir for the test DB
 _tmp_dir = tempfile.mkdtemp(prefix="boxwatchr-smoke-")
 _db_path = os.path.join(_tmp_dir, "boxwatchr.db")
+
+# Keep the DB and the tldextract cache out of the repo's data/ dir
+from boxwatchr import config
+config.DATA_DIR = _tmp_dir
 
 # Patch DB_PATH before any module touches it
 from boxwatchr import database
@@ -197,15 +199,15 @@ assert_eq(log_row["email_id"], None, "log email_id was detached on FK violation"
 assert_eq(database._flush_failures, 0, "flush did not increment failure counter")
 
 
-# ----- Test 4: schema is at v4 with the new columns and tables -----
-print("\n[4] schema v4")
+# ----- Test 4: schema version, columns and tables -----
+print("\n[4] schema version")
 with database._db() as conn:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     cols = {r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()}
     has_lists = bool(conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='account_lists'"
     ).fetchone())
-assert_eq(version, 4, "user_version is 4")
+assert_eq(version, database.CURRENT_VERSION, "user_version is current")
 assert_eq("rspamd_action" in cols, True, "emails has rspamd_action column")
 assert_eq("rspamd_symbols" in cols, True, "emails has rspamd_symbols column")
 assert_eq(has_lists, True, "account_lists table exists")

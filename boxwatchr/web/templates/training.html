@@ -2,13 +2,15 @@
 {% block title %}boxwatchr / Training{% endblock %}
 
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-mortarboard-fill page-title-icon"></i>Training</h1>
+<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-mortarboard-fill page-title-icon"></i>Training{% if account_name %} <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span>{% endif %}</h1>
 
 <p class="text-secondary small mb-4">
     Pick a folder on each account and submit every message in it to rspamd as
     spam or ham. Useful when you sort spam by hand into a Spam or
     Spamverdacht folder. The job runs in the background; the table below
-    refreshes itself.
+    refreshes itself. When rspamd turns a message down, the reason it gave
+    for the most recent one is shown under the progress, for example
+    "too few tokens" for very short messages.
 </p>
 
 {% if not accounts %}
@@ -23,26 +25,20 @@
         <div class="d-flex align-items-center justify-content-between mb-2">
             <h2 class="h6 fw-semibold mb-0">{{ acct.name }}</h2>
         </div>
-
-        {% if not acct.folders %}
-        <p class="text-secondary small mb-0">No folders fetched yet. Check the account settings.</p>
-        {% else %}
-        <form method="post" action="/training/run" class="d-flex gap-2 align-items-center flex-wrap">
+        <form method="post" action="/training/run" class="d-flex gap-2 align-items-center flex-wrap" data-training-account="{{ acct.id }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="account_id" value="{{ acct.id }}">
-            <select name="folder" class="form-select form-select-sm" style="max-width: 320px;">
-                {% for f in acct.folders %}
-                <option value="{{ f }}">{{ f }}</option>
-                {% endfor %}
+            <select name="folder" class="form-select form-select-sm training-folder" disabled>
+                <option value="">loading folders...</option>
             </select>
-            <button type="submit" name="learn_type" value="spam" class="btn btn-warning btn-sm">
+            <button type="submit" name="learn_type" value="spam" class="btn btn-warning btn-sm" disabled>
                 <i class="bi bi-shield-fill-exclamation me-1"></i>Train as spam
             </button>
-            <button type="submit" name="learn_type" value="ham" class="btn btn-success btn-sm">
+            <button type="submit" name="learn_type" value="ham" class="btn btn-success btn-sm" disabled>
                 <i class="bi bi-shield-fill-check me-1"></i>Train as ham
             </button>
+            <span class="small text-secondary folder-status"></span>
         </form>
-        {% endif %}
     </div>
 </div>
 {% endfor %}
@@ -51,7 +47,7 @@
     <div class="card-body">
         <div class="d-flex align-items-center justify-content-between mb-2">
             <h2 class="h6 fw-semibold mb-0">Recent jobs</h2>
-            <span class="text-secondary small" id="jobs-status">auto-refresh on</span>
+            <span class="text-secondary small">auto-refresh on</span>
         </div>
         <div class="table-responsive">
             <table class="table table-sm align-middle mb-0">
@@ -61,77 +57,18 @@
                         <th>Folder</th>
                         <th>Type</th>
                         <th>Progress</th>
+                        <th>Already known</th>
                         <th>Status</th>
                         <th>Started</th>
+                        <th></th>
                     </tr>
                 </thead>
                 <tbody id="jobs-tbody">
-                    {% for j in jobs %}
-                    <tr>
-                        <td>{{ j.account_name }}</td>
-                        <td><code>{{ j.folder }}</code></td>
-                        <td>{{ j.learn_type }}</td>
-                        <td>{{ j.submitted }}/{{ j.total }}{% if j.failed %} (<span class="text-danger">{{ j.failed }} failed</span>){% endif %}</td>
-                        <td>
-                            {% if j.status == "done" %}<span class="badge text-bg-success">done</span>
-                            {% elif j.status == "running" %}<span class="badge text-bg-info">running</span>
-                            {% elif j.status == "failed" %}<span class="badge text-bg-danger" title="{{ j.error }}">failed</span>
-                            {% else %}<span class="badge text-bg-secondary">{{ j.status }}</span>
-                            {% endif %}
-                        </td>
-                        <td class="text-secondary small">{{ j.started_at|int }}</td>
-                    </tr>
-                    {% else %}
-                    <tr><td colspan="6" class="text-secondary small">no jobs yet</td></tr>
-                    {% endfor %}
+                    <tr><td colspan="8" class="text-secondary small">loading...</td></tr>
                 </tbody>
             </table>
         </div>
     </div>
 </div>
-
-<script>
-(function () {
-    var tbody = document.getElementById("jobs-tbody");
-    var status = document.getElementById("jobs-status");
-    if (!tbody) return;
-
-    function badge(j) {
-        if (j.status === "done") return '<span class="badge text-bg-success">done</span>';
-        if (j.status === "running") return '<span class="badge text-bg-info">running</span>';
-        if (j.status === "failed") return '<span class="badge text-bg-danger" title="' + (j.error || "") + '">failed</span>';
-        return '<span class="badge text-bg-secondary">' + j.status + '</span>';
-    }
-
-    function row(j) {
-        var failed = j.failed ? ' (<span class="text-danger">' + j.failed + ' failed</span>)' : '';
-        return '<tr>' +
-            '<td>' + j.account_name + '</td>' +
-            '<td><code>' + j.folder + '</code></td>' +
-            '<td>' + j.learn_type + '</td>' +
-            '<td>' + j.submitted + '/' + j.total + failed + '</td>' +
-            '<td>' + badge(j) + '</td>' +
-            '<td class="text-secondary small">' + Math.round(j.started_at) + '</td>' +
-            '</tr>';
-    }
-
-    function refresh() {
-        fetch("/training/jobs.json").then(function (r) {
-            if (!r.ok) throw new Error("status " + r.status);
-            return r.json();
-        }).then(function (jobs) {
-            if (!jobs.length) {
-                tbody.innerHTML = '<tr><td colspan="6" class="text-secondary small">no jobs yet</td></tr>';
-            } else {
-                tbody.innerHTML = jobs.map(row).join("");
-            }
-        }).catch(function () {
-            // silent: will retry next tick
-        });
-    }
-
-    setInterval(refresh, 3000);
-    refresh();
-})();
-</script>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/training.js') }}"></script>{% endblock %}

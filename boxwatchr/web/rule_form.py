@@ -1,13 +1,19 @@
 import json
 import sqlite3
 from datetime import datetime, timezone
-from flask import render_template, request, redirect, url_for, abort, flash
+from flask import render_template, request, redirect, url_for, flash
 from boxwatchr import config, imap, spam
-from boxwatchr.database import db_connection, get_rule, insert_rule, update_rule, enqueue_email_update
+from boxwatchr.database import db_connection, insert_rule, update_rule, enqueue_email_update
 from boxwatchr.notes import action_sentence
-from boxwatchr.rules import validate_rule, check_rule, load_rules, TERMINAL_ACTIONS
-from boxwatchr.web.app import app, _require_auth, _require_csrf, _check_csrf, get_selected_account_id, logger
-from boxwatchr.web.rules import _FIELD_LABELS, _ACTION_LABELS, _get_rules_account_id
+from boxwatchr.rules import (
+    validate_rule, check_rule, load_rules, parse_headers, build_list_flags, refresh_missing_destinations,
+    TERMINAL_ACTIONS,
+)
+from boxwatchr.web.app import (
+    app, _require_auth, _require_csrf, _check_csrf, _account_name, resolve_account_id,
+    _select_account_first, check_form_account, get_account_dict, get_account_folders, logger,
+)
+from boxwatchr.web.rules import _FIELD_LABELS, _ACTION_LABELS, _account_rule, rules_list
 
 
 def _parse_rule_form(form):
@@ -18,7 +24,7 @@ def _parse_rule_form(form):
     action_destinations = form.getlist("action_destination")
 
     conditions = []
-    for field, operator, value in zip(condition_fields, condition_operators, condition_values):
+    for field, operator, value in zip(condition_fields, condition_operators, condition_values, strict=False):
         if field and operator:
             conditions.append({"field": field, "operator": operator, "value": value})
 
@@ -42,56 +48,78 @@ def _parse_rule_form(form):
     }
 
 
-@app.route("/rules/new", methods=["GET", "POST"])
-@_require_auth
-def rule_new():
-    account_id = _get_rules_account_id()
+def _rule_form(account_id, rule, row, form_action):
+    folders = get_account_folders(account_id)
     error = None
-    rule = {"name": "", "match": "all", "conditions": [], "actions": [], "continue_processing": 0}
-    folders = imap.get_folder_list()
 
     if request.method == "POST":
         _check_csrf()
+        check_form_account(account_id, rules_list)
         rule = _parse_rule_form(request.form)
+        if row is not None:
+            rule["id"] = row["id"]
         validated = validate_rule(rule)
+        missing = []
         if validated is None:
             error = "Rule is invalid. Check that all fields are filled in correctly and try again."
         else:
+            missing = [a["destination"] for a in validated["actions"]
+                       if a["type"] == "move" and a["destination"] not in folders]
+            if missing and folders:
+                error = "Folder %s does not exist on the server." % ", ".join(missing)
+
+        if error is None:
+            fields = {
+                "name": validated["name"],
+                "match": validated["match"],
+                "conditions_json": json.dumps(validated["conditions"]),
+                "actions_json": json.dumps(validated["actions"]),
+                "continue_processing": 1 if validated.get("continue_processing") else 0,
+            }
             try:
-                insert_rule(
-                    account_id=account_id,
-                    name=validated["name"],
-                    match=validated["match"],
-                    conditions_json=json.dumps(validated["conditions"]),
-                    actions_json=json.dumps(validated["actions"]),
-                    continue_processing=1 if validated.get("continue_processing") else 0,
-                )
+                if row is None:
+                    insert_rule(account_id=account_id, **fields)
+                else:
+                    update_rule(rule_id=row["id"], enabled=row["enabled"], **fields)
                 load_rules(account_id)
-                logger.info("User created rule '%s'", validated["name"])
-                return redirect(url_for("rules_list"))
+                if folders:
+                    refresh_missing_destinations(account_id, folders)
             except Exception as e:
-                error = "Failed to save rule: %s" % e
+                logger.error("Failed to save rule '%s': %s", validated["name"], e)
+                error = "Failed to save rule. Check the logs."
+
+        if error is None:
+            logger.info("User %s rule '%s'", "updated" if row is not None else "created", validated["name"])
+            if missing:
+                flash("Could not reach the IMAP server to check folder %s. The rule was saved anyway." % ", ".join(missing), "warning")
+            return redirect(url_for("rules_list"))
 
     return render_template(
         "rule_form.html",
         rule=rule,
-        form_action=url_for("rule_new"),
+        form_action=form_action,
         error=error,
         folders=folders,
         field_labels=_FIELD_LABELS,
         action_labels=_ACTION_LABELS,
+        account_name=_account_name(account_id),
         show_logout=bool(config.WEB_PASSWORD),
     )
+
+
+@app.route("/rules/new", methods=["GET", "POST"])
+@_require_auth
+def rule_new():
+    account_id = resolve_account_id(require=True)
+    if account_id is None:
+        return _select_account_first()
+    rule = {"name": "", "match": "all", "conditions": [], "actions": [], "continue_processing": 0}
+    return _rule_form(account_id, rule, None, url_for("rule_new"))
 
 @app.route("/rules/<rule_id>/edit", methods=["GET", "POST"])
 @_require_auth
 def rule_edit(rule_id):
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
-
-    error = None
+    account_id, row = _account_rule(rule_id)
     rule = {
         "id": row["id"],
         "name": row["name"],
@@ -100,50 +128,13 @@ def rule_edit(rule_id):
         "actions": json.loads(row["actions"] or "[]"),
         "continue_processing": row["continue_processing"],
     }
-    folders = imap.get_folder_list()
-
-    if request.method == "POST":
-        _check_csrf()
-        rule = _parse_rule_form(request.form)
-        rule["id"] = rule_id
-        validated = validate_rule(rule)
-        if validated is None:
-            error = "Rule is invalid. Check that all fields are filled in correctly and try again."
-        else:
-            try:
-                update_rule(
-                    rule_id=rule_id,
-                    name=validated["name"],
-                    match=validated["match"],
-                    conditions_json=json.dumps(validated["conditions"]),
-                    actions_json=json.dumps(validated["actions"]),
-                    continue_processing=1 if validated.get("continue_processing") else 0,
-                )
-                load_rules(account_id)
-                logger.info("User updated rule '%s'", validated["name"])
-                return redirect(url_for("rules_list"))
-            except Exception as e:
-                error = "Failed to save rule: %s" % e
-
-    return render_template(
-        "rule_form.html",
-        rule=rule,
-        form_action=url_for("rule_edit", rule_id=rule_id),
-        error=error,
-        folders=folders,
-        field_labels=_FIELD_LABELS,
-        action_labels=_ACTION_LABELS,
-        show_logout=bool(config.WEB_PASSWORD),
-    )
+    return _rule_form(account_id, rule, row, url_for("rule_edit", rule_id=rule_id))
 
 @app.route("/rules/<rule_id>/run", methods=["POST"])
 @_require_auth
 @_require_csrf
 def rule_run(rule_id):
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
+    account_id, row = _account_rule(rule_id)
 
     rule_dict = {
         "name": row["name"],
@@ -153,6 +144,7 @@ def rule_run(rule_id):
     }
     rule = validate_rule(rule_dict)
     if rule is None:
+        flash("Rule '%s' is invalid and was not run." % row["name"], "danger")
         return redirect(url_for("rules_list"))
 
     logger.info("Rule '%s' run manually (DRYRUN=%s)", rule["name"], config.DRYRUN)
@@ -161,10 +153,9 @@ def rule_run(rule_id):
     actioned = 0
     would_have_actioned = 0
 
-    # Determine the folder from the account
-    from boxwatchr.database import get_account as _get_acct
-    acct_row = _get_acct(account_id)
-    run_folder = acct_row["folder"] if acct_row else config.IMAP_FOLDER
+    run_account = get_account_dict(account_id)
+    run_folder = run_account["folder"]
+    rule_matched_json = json.dumps({"name": rule["name"], "id": rule_id, "matched": [rule["name"]]})
 
     try:
         with db_connection() as conn:
@@ -188,25 +179,13 @@ def rule_run(rule_id):
                        [a for a in rule_actions if a["type"] in TERMINAL_ACTIONS]
 
     needs_rfc822 = any(a["type"] in {"learn_spam", "learn_ham"} for a in resolved_actions)
-
-    # Build an account dict for the IMAP connection
-    if acct_row:
-        from boxwatchr.crypto import decrypt_password
-        run_account = {
-            "host": acct_row["host"],
-            "port": int(acct_row["port"]),
-            "username": acct_row["username"],
-            "password": decrypt_password(acct_row["password"]),
-            "tls_mode": acct_row["tls_mode"],
-            "folder": acct_row["folder"],
-        }
-    else:
-        run_account = None
+    # Read-write only when an IMAP action has to change something.
+    needs_write = not config.DRYRUN and any(a["type"] not in {"learn_spam", "learn_ham", "keep"} for a in resolved_actions)
 
     try:
         client = imap.connect(account=run_account)
         try:
-            imap.select_folder(client, run_folder)
+            imap.select_folder(client, run_folder, readonly=not needs_write)
             current_uids = set(client.search(["ALL"]))
             logger.debug("Rule run: %s UID(s) currently in %s", len(current_uids), run_folder)
             processed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -224,10 +203,18 @@ def rule_run(rule_id):
                     "subject": email_row["subject"] or "",
                     "recipients": [r for r in (email_row["recipients"] or "").split(",") if r],
                     "raw_headers": email_row["raw_headers"] or "",
+                    "headers": parse_headers(email_row["raw_headers"] or ""),
                     "attachments": json.loads(email_row["attachments"] or "[]"),
                 }
 
-                if not check_rule(rule, email_data, spam_score=email_row["spam_score"], email_id=email_id):
+                if not check_rule(
+                    rule, email_data,
+                    spam_score=email_row["spam_score"],
+                    rspamd_action=email_row["rspamd_action"],
+                    rspamd_symbols=json.loads(email_row["rspamd_symbols"] or "[]"),
+                    list_flags=build_list_flags(account_id, email_row["sender"]),
+                    email_id=email_id,
+                ):
                     logger.debug("Rule run: UID %s did not match rule '%s'", uid, rule["name"])
                     continue
 
@@ -241,20 +228,21 @@ def rule_run(rule_id):
                 raw_message = b""
                 if needs_rfc822 and not config.DRYRUN:
                     logger.debug(
-                        "Rule run: fetching RFC822 for UID %s for learning",
+                        "Rule run: fetching the message body of UID %s for learning",
                         uid, extra={"email_id": email_id}
                     )
                     try:
-                        fetch_result = client.fetch([uid], ["RFC822"])
-                        raw_message = fetch_result.get(uid, {}).get(b"RFC822", b"")
+                        # PEEK so learning does not mark the message as read.
+                        fetch_result = client.fetch([uid], ["BODY.PEEK[]"])
+                        raw_message = fetch_result.get(uid, {}).get(b"BODY[]", b"")
                         if not raw_message:
                             logger.warning(
-                                "Rule run: RFC822 body empty for UID %s",
+                                "Rule run: message body empty for UID %s",
                                 uid, extra={"email_id": email_id}
                             )
                     except Exception as e:
                         logger.error(
-                            "Rule run: failed to fetch RFC822 for UID %s: %s",
+                            "Rule run: failed to fetch the message body of UID %s: %s",
                             uid, e, extra={"email_id": email_id}
                         )
 
@@ -291,7 +279,7 @@ def rule_run(rule_id):
                                     )
                             else:
                                 logger.warning(
-                                    "Rule run: skipping %s for UID %s: no RFC822 body",
+                                    "Rule run: skipping %s for UID %s: no message body",
                                     action_type, uid, extra={"email_id": email_id}
                                 )
                         else:
@@ -301,7 +289,7 @@ def rule_run(rule_id):
                     try:
                         imap.execute_action(client, action, uid, email_id=email_id)
                         executed.append(action)
-                        if not config.DRYRUN:
+                        if not config.DRYRUN and action_type != "keep":
                             actioned += 1
                     except Exception as e:
                         logger.error(
@@ -326,11 +314,11 @@ def rule_run(rule_id):
                         dict({"at": processed_at, "by": "boxwatchr", "action": a["type"]},
                              **{"destination": a["destination"]} if "destination" in a else {})
                         for a in executed
-                        if a["type"] not in {"learn_spam", "learn_ham"}
+                        if a["type"] not in {"learn_spam", "learn_ham", "keep"}
                     ]
                 enqueue_email_update(
                     email_id,
-                    json.dumps(rule),
+                    rule_matched_json,
                     executed,
                     processed=0 if config.DRYRUN else 1,
                     processed_at=processed_at,
@@ -348,6 +336,8 @@ def rule_run(rule_id):
             client.logout()
     except Exception as e:
         logger.error("Rule run: IMAP error for rule '%s': %s", rule["name"], e)
+        flash("Rule '%s' stopped early: IMAP error (%s). %s email(s) matched before that." % (rule["name"], e, matched), "danger")
+        return redirect(url_for("rules_list"))
 
     if config.DRYRUN:
         logger.info("Rule '%s' run manually (DRYRUN): %s matched, %s action(s) would have been taken", rule["name"], matched, would_have_actioned)

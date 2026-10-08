@@ -1,15 +1,15 @@
-import json
 import sqlite3
-from flask import render_template, request, session
+from flask import render_template, request
 from boxwatchr import config
 from boxwatchr.database import db_connection
-from boxwatchr.web.app import app, _require_auth, _score_class, _EMAILS_PAGE_SIZE, get_selected_account_id, logger
+from boxwatchr.web.app import app, _require_auth, _score_class, _matched_rule_names, _EMAILS_PAGE_SIZE, get_selected_account_id, logger
 
 @app.route("/emails")
 @_require_auth
 def emails():
     try:
-        page = max(1, int(request.args.get("page", 1)))
+        # Capped so the OFFSET stays inside SQLite's integer range.
+        page = min(max(1, int(request.args.get("page", 1))), 100000)
     except ValueError:
         page = 1
 
@@ -21,7 +21,7 @@ def emails():
             if account_id:
                 total = conn.execute("SELECT COUNT(*) FROM emails WHERE account_id = ?", (account_id,)).fetchone()[0]
                 rows = conn.execute(
-                    """SELECT e.id, e.sender, e.subject, e.date_received, e.spam_score,
+                    """SELECT e.id, e.uid, e.sender, e.subject, e.date_received, e.spam_score,
                               e.processed_notes, e.processed, e.rule_matched, a.name AS account_name
                        FROM emails e
                        LEFT JOIN accounts a ON a.id = e.account_id
@@ -33,7 +33,7 @@ def emails():
             else:
                 total = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
                 rows = conn.execute(
-                    """SELECT e.id, e.sender, e.subject, e.date_received, e.spam_score,
+                    """SELECT e.id, e.uid, e.sender, e.subject, e.date_received, e.spam_score,
                               e.processed_notes, e.processed, e.rule_matched, a.name AS account_name
                        FROM emails e
                        LEFT JOIN accounts a ON a.id = e.account_id
@@ -49,14 +49,9 @@ def emails():
 
     email_list = []
     for row in rows:
-        rule_name = None
-        if row["rule_matched"]:
-            try:
-                rule_name = json.loads(row["rule_matched"])["name"]
-            except (json.JSONDecodeError, KeyError):
-                pass
         email_list.append({
             "id": row["id"],
+            "uid": row["uid"],
             "sender": row["sender"],
             "subject": row["subject"],
             "date_received": row["date_received"],
@@ -64,7 +59,7 @@ def emails():
             "score_class": _score_class(row["spam_score"]),
             "processed_notes": row["processed_notes"],
             "processed": row["processed"],
-            "rule_name": rule_name,
+            "rule_names": _matched_rule_names(row["rule_matched"]),
             "account_name": row["account_name"],
         })
 

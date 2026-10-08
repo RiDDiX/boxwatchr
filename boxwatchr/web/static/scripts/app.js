@@ -11,6 +11,13 @@
         document.cookie = name + "=" + encodeURIComponent(value) + "; expires=" + expires + "; path=/; SameSite=Strict";
     }
 
+    document.addEventListener("submit", function (e) {
+        var form = e.target;
+        if (form.dataset && form.dataset.confirm && !window.confirm(form.dataset.confirm)) {
+            e.preventDefault();
+        }
+    });
+
     fetch("/api/version/check")
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (data) {
@@ -25,12 +32,13 @@
 
             title.textContent = "Update " + latest + " Available";
 
-            var notesHtml = "";
-            if (data.release_notes && typeof marked !== "undefined") {
-                notesHtml = "<div class=\"update-toast-notes\">" + marked.parse(data.release_notes) + "</div>";
+            body.replaceChildren();
+            if (data.release_notes) {
+                var notes = document.createElement("div");
+                notes.className = "update-toast-notes";
+                notes.textContent = data.release_notes;
+                body.appendChild(notes);
             }
-
-            body.innerHTML = notesHtml;
 
             var el = document.getElementById("update-toast");
             if (!el) return;

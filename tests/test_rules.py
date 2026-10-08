@@ -1,0 +1,275 @@
+import json
+import unittest
+
+import support
+from boxwatchr import database, notes, rules
+
+
+def make_rule(name, conditions, actions, cont=False, rule_id=None):
+    rule = rules.validate_rule({
+        "name": name,
+        "match": "all",
+        "conditions": conditions,
+        "actions": actions,
+        "continue_processing": cont,
+    })
+    assert rule is not None, name
+    rule["id"] = rule_id or name.lower()
+    rule["preset_id"] = None
+    return rule
+
+
+EMAIL = {
+    "sender": "alice@mail.example.com",
+    "subject": "Hello there",
+    "recipients": ["me@x.com", "other@y.org"],
+    "raw_headers": "",
+    "attachments": [{"name": "a.pdf", "extension": "pdf", "content_type": "application/pdf"},
+                    {"name": "b.exe", "extension": "exe", "content_type": "application/octet-stream"}],
+    "headers": {},
+}
+
+SUBJECT_HELLO = [{"field": "subject", "operator": "contains", "value": "hello"}]
+
+
+class EvaluateTests(unittest.TestCase):
+    def tearDown(self):
+        with rules._rules_lock:
+            rules._rules.clear()
+            rules._missing_destinations.clear()
+
+    def test_continue_processing_merges_actions(self):
+        r1 = make_rule("R1", SUBJECT_HELLO, [{"type": "mark_read"}, {"type": "move", "destination": "Junk"}], cont=True)
+        r2 = make_rule("R2", SUBJECT_HELLO, [{"type": "flag"}, {"type": "move", "destination": "Archive"}], cont=True)
+        r3 = make_rule("R3", SUBJECT_HELLO, [{"type": "mark_unread"}])
+        r4 = make_rule("R4", SUBJECT_HELLO, [{"type": "learn_spam"}])
+        rules._rules["acct"] = [r1, r2, r3, r4]
+
+        matched = rules.evaluate(EMAIL, account_id="acct")
+        self.assertEqual([r["name"] for r in matched], ["R1", "R2", "R3"])
+
+        merged = rules.merge_actions(matched)
+        self.assertEqual(merged, [
+            {"type": "flag"},
+            {"type": "mark_unread"},
+            {"type": "move", "destination": "Archive"},
+        ])
+
+        summary = rules.summarize_matches(matched)
+        self.assertEqual(summary, {"name": "R2", "id": "r2", "matched": ["R1", "R2", "R3"]})
+
+    def test_no_match_and_unknown_account(self):
+        rules._rules["acct"] = [make_rule("R1", [{"field": "subject", "operator": "contains", "value": "nope"}], [{"type": "flag"}])]
+        self.assertEqual(rules.evaluate(EMAIL, account_id="acct"), [])
+        self.assertIsNone(rules.summarize_matches([]))
+        self.assertEqual(rules.merge_actions([]), [])
+        # Rules of other accounts must never be used.
+        self.assertEqual(rules.evaluate(EMAIL, account_id="other"), [])
+
+    def test_missing_destination_disables_only_that_rule(self):
+        mover = make_rule("Mover", SUBJECT_HELLO, [{"type": "move", "destination": "Gone"}])
+        flagger = make_rule("Flagger", SUBJECT_HELLO, [{"type": "flag"}])
+        rules._rules["acct"] = [mover, flagger]
+        self.assertEqual(rules.refresh_missing_destinations("acct", ["INBOX", "Junk"]), ["Gone"])
+        self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Flagger"])
+        rules.refresh_missing_destinations("acct", ["INBOX", "Gone"])
+        self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Mover"])
+
+
+class KeepTests(unittest.TestCase):
+    def tearDown(self):
+        with rules._rules_lock:
+            rules._rules.clear()
+
+    def test_validation(self):
+        rule = make_rule("K", SUBJECT_HELLO, [{"type": "flag"}, {"type": "keep"}])
+        self.assertEqual(rule["actions"], [{"type": "flag"}, {"type": "keep"}])
+        self.assertIsNone(rules.validate_rule({
+            "name": "Both", "conditions": SUBJECT_HELLO,
+            "actions": [{"type": "keep"}, {"type": "move", "destination": "Junk"}],
+        }))
+
+    def test_last_matched_rule_wins_between_move_and_keep(self):
+        mover = make_rule("Mover", SUBJECT_HELLO, [{"type": "move", "destination": "Junk"}, {"type": "flag"}], cont=True)
+        keeper = make_rule("Keeper", SUBJECT_HELLO, [{"type": "keep"}, {"type": "mark_read"}], cont=True)
+        self.assertEqual(rules.merge_actions([mover, keeper]),
+                         [{"type": "flag"}, {"type": "mark_read"}, {"type": "keep"}])
+        self.assertEqual(rules.merge_actions([keeper, mover]),
+                         [{"type": "mark_read"}, {"type": "flag"}, {"type": "move", "destination": "Junk"}])
+        self.assertEqual(rules.summarize_matches([mover, keeper])["name"], "Keeper")
+
+    def test_keep_rule_stops_evaluation(self):
+        keeper = make_rule("Keeper", SUBJECT_HELLO, [{"type": "keep"}])
+        mover = make_rule("Mover", SUBJECT_HELLO, [{"type": "move", "destination": "Junk"}])
+        rules._rules["acct"] = [keeper, mover]
+        matched = rules.evaluate(EMAIL, account_id="acct")
+        self.assertEqual([r["name"] for r in matched], ["Keeper"])
+        self.assertEqual(rules.merge_actions(matched), [{"type": "keep"}])
+
+    def test_notes(self):
+        self.assertEqual(notes.action_sentence({"type": "keep"}, False), "Kept in place.")
+        self.assertEqual(notes.action_sentence({"type": "keep"}, True), "Would have kept in place.")
+
+
+class ConditionTests(unittest.TestCase):
+    def check(self, field, operator, value, email=EMAIL, **kw):
+        rule = make_rule("T", [{"field": field, "operator": operator, "value": value}], [{"type": "flag"}])
+        return rules.check_rule(rule, email, **kw)
+
+    def test_recipient_negation_uses_all(self):
+        self.assertTrue(self.check("recipient_domain", "contains", "x.com"))
+        self.assertFalse(self.check("recipient_domain", "not_contains", "x.com"))
+        self.assertTrue(self.check("recipient_domain", "not_contains", "z.net"))
+        self.assertFalse(self.check("recipient_domain", "not_equals", "y.org"))
+        self.assertTrue(self.check("recipient_domain", "equals", "y.org"))
+
+    def test_attachment_negation_uses_all(self):
+        self.assertTrue(self.check("attachment_extension", "equals", "exe"))
+        self.assertFalse(self.check("attachment_extension", "not_equals", "exe"))
+        self.assertTrue(self.check("attachment_extension", "not_equals", "zip"))
+        self.assertFalse(self.check("attachment_name", "not_contains", "b"))
+
+    def test_is_empty_unchanged(self):
+        no_attachments = dict(EMAIL, attachments=[])
+        self.assertTrue(self.check("attachment_name", "is_empty", "true", email=no_attachments))
+        self.assertFalse(self.check("attachment_name", "is_empty", "true"))
+
+    def test_rspamd_symbol_case_insensitive(self):
+        self.assertTrue(self.check("rspamd_symbol", "contains", "dmarc_policy_reject", rspamd_symbols=["DMARC_POLICY_REJECT"]))
+        self.assertTrue(self.check("rspamd_symbol", "equals", "DMARC_POLICY_REJECT", rspamd_symbols=["dmarc_policy_reject"]))
+        self.assertFalse(self.check("rspamd_symbol", "contains", "dmarc_policy_reject", rspamd_symbols=["MIME_GOOD"]))
+        self.assertTrue(self.check("rspamd_symbol", "not_contains", "dmarc_policy_reject", rspamd_symbols=["MIME_GOOD"]))
+
+
+class ValidateTests(unittest.TestCase):
+    def rule(self, **overrides):
+        base = {
+            "name": "V",
+            "match": "all",
+            "conditions": [{"field": "subject", "operator": "contains", "value": "x"}],
+            "actions": [{"type": "flag"}],
+        }
+        base.update(overrides)
+        return rules.validate_rule(base)
+
+    def test_normalized_field_rejects_empty_value(self):
+        for field in ("sender_local", "sender_domain_root", "recipient_domain_name"):
+            self.assertIsNone(self.rule(conditions=[{"field": field, "operator": "equals", "value": "."}]), field)
+            self.assertIsNone(self.rule(conditions=[{"field": field, "operator": "contains", "value": "-_"}]), field)
+        self.assertIsNotNone(self.rule(conditions=[{"field": "sender_local", "operator": "equals", "value": "a.b"}]))
+        # Not a normalized field, so punctuation is a fine value there.
+        self.assertIsNotNone(self.rule(conditions=[{"field": "subject", "operator": "contains", "value": "!"}]))
+
+    def test_bad_types_are_rejected_not_raised(self):
+        self.assertIsNone(rules.validate_rule("not a dict"))
+        self.assertIsNone(self.rule(name=5))
+        self.assertIsNone(self.rule(conditions="subject"))
+        self.assertIsNone(self.rule(conditions=["subject"]))
+        self.assertIsNone(self.rule(conditions=[{"field": 1, "operator": "equals", "value": "x"}]))
+        self.assertIsNone(self.rule(conditions=[{"field": "subject", "operator": "equals", "value": ["x"]}]))
+        self.assertIsNone(self.rule(actions=["flag"]))
+        self.assertIsNone(self.rule(actions=[{"type": "move", "destination": 3}]))
+
+    def test_scalar_values_are_coerced(self):
+        r = self.rule(conditions=[{"field": "rspamd_score", "operator": "greater_than", "value": 5}])
+        self.assertEqual(r["conditions"][0]["value"], "5")
+        r = self.rule(conditions=[{"field": "sender_in_blocklist", "operator": "equals", "value": True}])
+        self.assertEqual(r["conditions"][0]["value"], "true")
+
+
+class LoadRulesTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = database.get_rules
+
+    def tearDown(self):
+        database.get_rules = self._orig
+        with rules._rules_lock:
+            rules._rules.clear()
+
+    def row(self, rule_id, name, conditions, actions, enabled=1):
+        return {
+            "id": rule_id, "name": name, "match": "all", "enabled": enabled,
+            "conditions": conditions, "actions": actions,
+            "continue_processing": 0, "preset_id": None,
+        }
+
+    def test_bad_rows_are_skipped(self):
+        good_conditions = json.dumps([{"field": "subject", "operator": "contains", "value": "x"}])
+        rows = [
+            self.row("1", "Broken JSON", "{not json", json.dumps([{"type": "flag"}])),
+            self.row("2", "Wrong shape", json.dumps({"field": "subject"}), json.dumps([{"type": "flag"}])),
+            self.row("3", "Not objects", json.dumps(["subject"]), json.dumps([{"type": "flag"}])),
+            self.row("4", "Good", good_conditions, json.dumps([{"type": "flag"}])),
+            self.row("5", "Disabled", good_conditions, json.dumps([{"type": "flag"}]), enabled=0),
+        ]
+        database.get_rules = lambda account_id: rows
+        loaded = rules.load_rules("acct")
+        self.assertEqual([r["name"] for r in loaded], ["Good"])
+
+    def test_db_error_keeps_previous_rules(self):
+        good = self.row("4", "Good", json.dumps([{"field": "subject", "operator": "contains", "value": "x"}]), json.dumps([{"type": "flag"}]))
+        database.get_rules = lambda account_id: [good]
+        rules.load_rules("acct")
+
+        def boom(account_id):
+            raise database.sqlite3.OperationalError("database is locked")
+        database.get_rules = boom
+        with self.assertRaises(database.sqlite3.Error):
+            rules.load_rules("acct")
+        self.assertEqual([r["name"] for r in rules.get_rules("acct")], ["Good"])
+
+
+class ListFlagTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("acct")
+        with database._db() as conn:
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind) VALUES ('s1', 'Feed One', 'http://x', 'domain')")
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind) VALUES ('s2', 'Feed Two', 'http://y', 'sender')")
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind, enabled) VALUES ('s3', 'Off', 'http://z', 'domain', 0)")
+            conn.executemany("INSERT INTO blocklist_entries (source_id, value) VALUES (?, ?)", [
+                ("s1", "bad.example"), ("s2", "spam@ok.example"), ("s3", "off.example"),
+            ])
+            conn.commit()
+
+    def test_parent_domains_match_account_lists(self):
+        database.add_account_list_entry("acct", "block_domain", "example.com")
+        database.add_account_list_entry("acct", "allow_sender", "alice@a.b.example.com")
+        flags = rules.build_list_flags("acct", "Alice@A.B.Example.com")
+        self.assertTrue(flags["sender_domain_in_blocklist"])
+        self.assertTrue(flags["sender_in_allowlist"])
+        self.assertFalse(flags["sender_domain_in_allowlist"])
+        self.assertEqual(flags["blocklist_sources_hit"], [])
+        # A longer domain that merely ends with the same text is not a subdomain.
+        self.assertFalse(rules.build_list_flags("acct", "x@notexample.com")["sender_domain_in_blocklist"])
+
+    def test_blocklist_feeds(self):
+        flags = rules.build_list_flags("acct", "x@mail.bad.example")
+        self.assertTrue(flags["sender_domain_in_blocklist"])
+        self.assertFalse(flags["sender_in_blocklist"])
+        self.assertEqual(flags["blocklist_sources_hit"], ["Feed One"])
+
+        flags = rules.build_list_flags("acct", "spam@ok.example")
+        self.assertTrue(flags["sender_in_blocklist"])
+        self.assertEqual(flags["blocklist_sources_hit"], ["Feed Two"])
+
+        flags = rules.build_list_flags("acct", "x@off.example")
+        self.assertFalse(flags["sender_domain_in_blocklist"])
+
+    def test_allow_and_block_both_set(self):
+        database.add_account_list_entry("acct", "allow_domain", "bad.example")
+        flags = rules.build_list_flags("acct", "x@bad.example")
+        self.assertTrue(flags["sender_domain_in_allowlist"])
+        self.assertTrue(flags["sender_domain_in_blocklist"])
+
+
+class HeaderTests(unittest.TestCase):
+    def test_parse_headers(self):
+        headers = rules.parse_headers("Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\nReceived: a\r\nReceived: b")
+        self.assertEqual(headers["subject"], "Grüße")
+        self.assertEqual(headers["received"], "a\nb")
+        self.assertEqual(rules.parse_headers(""), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

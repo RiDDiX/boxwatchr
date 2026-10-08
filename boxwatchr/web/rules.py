@@ -1,10 +1,16 @@
 import json
-from flask import render_template, request, redirect, url_for, abort, flash, session
+from flask import render_template, request, redirect, url_for, abort, flash
 from boxwatchr import config
 from boxwatchr import rules as _rules_engine
-from boxwatchr.database import get_rules, delete_rule, move_rule_up, move_rule_down, insert_rule
 from boxwatchr.rules import validate_rule
-from boxwatchr.web.app import app, _require_auth, _require_csrf, get_selected_account_id, logger
+from boxwatchr.database import (
+    get_rules, get_rule, update_rule, delete_rule, move_rule_up, move_rule_down, insert_rule,
+    get_account, get_account_presets, set_account_preset,
+)
+from boxwatchr.web.app import (
+    app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, check_form_account,
+    get_account_folders, logger,
+)
 
 _FIELD_LABELS = {
     "sender": "Full address",
@@ -48,19 +54,31 @@ _ACTION_LABELS = {
     "unflag": "Mark as unflagged",
     "learn_spam": "Submit to rspamd as spam",
     "learn_ham": "Submit to rspamd as ham",
+    "keep": "Keep in place (stop processing)",
 }
 
 
-def _get_rules_account_id():
-    """Get account ID for rules. Rules require a specific account."""
-    acct_id = get_selected_account_id()
-    return acct_id or config.ACCOUNT_ID
+def _account_rule(rule_id):
+    account_id = resolve_account_id(require=True)
+    if account_id:
+        check_form_account(account_id, rules_list)
+    row = get_rule(rule_id) if account_id else None
+    if row is None or row["account_id"] != account_id:
+        abort(404)
+    return account_id, row
+
+
+def _truthy(value):
+    return value in (True, 1, "1", "true")
 
 
 @app.route("/rules")
 @_require_auth
 def rules_list():
-    account_id = _get_rules_account_id()
+    account_id = resolve_account_id(require=True)
+    if account_id is None:
+        return _select_account_first()
+    account = get_account(account_id)
     rows = get_rules(account_id)
     rules = []
     export = []
@@ -83,6 +101,8 @@ def rules_list():
                 "match": row["match"],
                 "conditions": conditions,
                 "actions": actions,
+                "continue_processing": bool(row["continue_processing"]),
+                "enabled": bool(row["enabled"]),
             })
     return render_template(
         "rules.html",
@@ -90,6 +110,8 @@ def rules_list():
         export_json=json.dumps(export),
         field_labels=_FIELD_LABELS,
         action_labels=_ACTION_LABELS,
+        account_name=account["name"],
+        run_folder=account["folder"],
         show_logout=bool(config.WEB_PASSWORD),
     )
 
@@ -97,29 +119,30 @@ def rules_list():
 @_require_auth
 @_require_csrf
 def rule_delete(rule_id):
-    from boxwatchr.database import get_rule
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
+    account_id, row = _account_rule(rule_id)
     rule_name = row["name"]
     try:
         delete_rule(rule_id, account_id)
+        if row["preset_id"]:
+            # Otherwise the preset stays "active" with no rule behind it and
+            # the next preset sync would silently bring the rule back.
+            override = next(
+                (ap["actions_override"] for ap in get_account_presets(account_id) if ap["id"] == row["preset_id"]),
+                None,
+            )
+            set_account_preset(account_id, row["preset_id"], False, override)
         _rules_engine.load_rules(account_id)
         logger.info("User deleted rule '%s'", rule_name)
     except Exception as e:
         logger.error("Failed to delete rule '%s': %s", rule_name, e)
+        flash("Could not delete rule '%s'. Check the logs." % rule_name, "danger")
     return redirect(url_for("rules_list"))
 
 @app.route("/rules/<rule_id>/move-up", methods=["POST"])
 @_require_auth
 @_require_csrf
 def rule_move_up(rule_id):
-    from boxwatchr.database import get_rule
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
+    account_id, _row = _account_rule(rule_id)
     try:
         move_rule_up(rule_id, account_id)
         _rules_engine.load_rules(account_id)
@@ -131,11 +154,7 @@ def rule_move_up(rule_id):
 @_require_auth
 @_require_csrf
 def rule_move_down(rule_id):
-    from boxwatchr.database import get_rule
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
+    account_id, _row = _account_rule(rule_id)
     try:
         move_rule_down(rule_id, account_id)
         _rules_engine.load_rules(account_id)
@@ -147,11 +166,7 @@ def rule_move_down(rule_id):
 @_require_auth
 @_require_csrf
 def rule_toggle_enabled(rule_id):
-    from boxwatchr.database import get_rule, update_rule
-    account_id = _get_rules_account_id()
-    row = get_rule(rule_id)
-    if row is None or row["account_id"] != account_id:
-        abort(404)
+    account_id, row = _account_rule(rule_id)
     new_enabled = 0 if row["enabled"] else 1
     update_rule(
         rule_id=rule_id,
@@ -167,47 +182,63 @@ def rule_toggle_enabled(rule_id):
     logger.info("User %s rule '%s'", label, row["name"])
     return redirect(url_for("rules_list"))
 
+def _import_error(message):
+    flash(message, "danger")
+    return rules_list(), 400
+
 @app.route("/rules/import", methods=["POST"])
 @_require_auth
 @_require_csrf
 def rules_import():
-    account_id = _get_rules_account_id()
+    account_id = resolve_account_id(require=True)
+    if account_id is None:
+        return _select_account_first()
+    check_form_account(account_id, rules_list)
     raw = request.form.get("rules_json", "").strip()
     if not raw:
-        flash("No data provided.", "danger")
-        return redirect(url_for("rules_list"))
+        return _import_error("No data provided.")
 
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError) as e:
-        flash("Invalid JSON: %s" % e, "danger")
-        return redirect(url_for("rules_list"))
+    except (ValueError, RecursionError) as e:
+        return _import_error("Invalid JSON: %s" % e)
 
     if not isinstance(data, list):
-        flash("Expected a JSON array of rules.", "danger")
-        return redirect(url_for("rules_list"))
+        return _import_error("Expected a JSON array of rules.")
+    if not all(isinstance(item, dict) for item in data):
+        return _import_error("Every entry in the array must be a rule object.")
 
-    existing_rows = get_rules(account_id)
     existing_set = set()
-    for row in existing_rows:
-        key = (
+    for row in get_rules(account_id):
+        existing_set.add((
             row["name"],
             json.dumps(json.loads(row["conditions"] or "[]"), sort_keys=True),
             json.dumps(json.loads(row["actions"] or "[]"), sort_keys=True),
-        )
-        existing_set.add(key)
+        ))
+
+    # Only ask the server when a rule moves mail; [] means it can't be reached.
+    wants_folders = any(isinstance(a, dict) and a.get("type") == "move"
+                        for item in data if isinstance(item.get("actions"), list) for a in item["actions"])
+    folders = get_account_folders(account_id) if wants_folders else []
 
     imported = 0
     skipped = 0
     duplicates = 0
+    unchecked = set()
+    missing_folders = set()
     for item in data:
-        if not isinstance(item, dict):
-            skipped += 1
-            continue
-        validated = validate_rule(item)
+        # validate_rule uses bool(), which turns the string "false" into True.
+        validated = validate_rule(dict(item, continue_processing=_truthy(item.get("continue_processing"))))
         if validated is None:
             skipped += 1
             continue
+        destinations = {a["destination"] for a in validated["actions"] if a["type"] == "move"}
+        if folders and destinations - set(folders):
+            missing_folders |= destinations - set(folders)
+            skipped += 1
+            continue
+        if not folders:
+            unchecked |= destinations
         key = (
             validated["name"],
             json.dumps(validated["conditions"], sort_keys=True),
@@ -223,6 +254,8 @@ def rules_import():
                 match=validated["match"],
                 conditions_json=json.dumps(validated["conditions"]),
                 actions_json=json.dumps(validated["actions"]),
+                continue_processing=1 if validated.get("continue_processing") else 0,
+                enabled=0 if item.get("enabled") in (False, 0, "0", "false") else 1,
             )
             existing_set.add(key)
             imported += 1
@@ -232,12 +265,18 @@ def rules_import():
 
     if imported:
         _rules_engine.load_rules(account_id)
+        if folders:
+            _rules_engine.refresh_missing_destinations(account_id, folders)
         logger.info("User imported %s rule(s) (%s duplicate(s), %s skipped)", imported, duplicates, skipped)
 
     parts = ["Imported %s rule(s)." % imported]
     if duplicates:
         parts.append("%s already existed and were skipped." % duplicates)
     if skipped:
-        parts.append("%s skipped (invalid or missing required fields)." % skipped)
-    flash(" ".join(parts), "success")
+        parts.append("%s skipped (invalid, missing required fields, or moving to a folder that does not exist)." % skipped)
+    if missing_folders:
+        parts.append("Missing folder(s): %s." % ", ".join(sorted(missing_folders)))
+    if unchecked and imported:
+        parts.append("Could not reach the IMAP server to check folder(s) %s." % ", ".join(sorted(unchecked)))
+    flash(" ".join(parts), "success" if not (skipped or unchecked) else "warning")
     return redirect(url_for("rules_list"))

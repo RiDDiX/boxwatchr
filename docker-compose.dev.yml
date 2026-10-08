@@ -1,0 +1,9 @@
+# Local development: builds the image from source and mounts the code read-only.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+services:
+  boxwatchr:
+    build: .
+    image: boxwatchr:dev
+    volumes:
+      - ./boxwatchr:/app/boxwatchr:ro
+      - ./main.py:/app/main.py:ro

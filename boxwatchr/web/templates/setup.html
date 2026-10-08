@@ -5,8 +5,8 @@
 {% if completed %}
 <div class="text-center py-5">
     <h1 class="h4 fw-semibold mb-3 page-title"><i class="bi bi-check-lg page-title-icon"></i>Setup Complete</h1>
-    <p class="text-secondary mb-4">Your configuration has been saved. Restart the container to begin monitoring.</p>
-    <code class="d-block text-secondary small">docker compose restart</code>
+    <p class="text-secondary mb-4">Your configuration has been saved and monitoring has started; no restart is needed.</p>
+    <a href="/dashboard" class="btn btn-primary btn-sm">Go to the dashboard</a>
 </div>
 {% else %}
 <h1 class="h4 fw-semibold mb-1 page-title"><i class="bi bi-box-arrow-in-right page-title-icon"></i>Setup</h1>
@@ -22,6 +22,19 @@
 
 <form method="post" action="/setup" id="setup-form">
 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="card-subtitle">Setup Token</h2>
+            <div class="row g-3">
+                <div class="col-12 col-md-6">
+                    <label class="form-label">Setup Token <span class="text-danger">*</span></label>
+                    <input type="text" name="setup_token" id="setup_token" class="form-control font-monospace" value="{{ request.form.setup_token or '' }}" autocomplete="off" required>
+                    <div class="form-text">{{ setup_token_hint }}</div>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <div class="card mb-4">
         <div class="card-body">
@@ -91,7 +104,7 @@
                 <div class="col-12 col-md-4">
                     <label class="form-label">Log Retention</label>
                     <input type="number" name="db_prune_days" class="form-control" value="0" min="0">
-                    <div class="form-text">Delete log entries older than this many days. 0 keeps everything.</div>
+                    <div class="form-text">Delete log entries and email records older than this many days. 0 keeps everything.</div>
                 </div>
                 <div class="col-12 col-md-4">
                     <label class="form-label">Dry Run</label>

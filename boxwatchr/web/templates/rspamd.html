@@ -1,0 +1,233 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / rspamd{% endblock %}
+
+{% block content %}
+<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-cpu-fill page-title-icon"></i>rspamd</h1>
+
+{% if errors %}
+<div class="alert alert-danger py-2 px-3 small mb-4" role="alert">
+    {% for error in errors %}<div>{{ error }}</div>{% endfor %}
+</div>
+{% endif %}
+
+{% if result %}
+<div class="card mb-4">
+    <div class="card-body">
+        <div class="d-flex align-items-center gap-2 mb-2">
+            <h2 class="h6 fw-semibold mb-0">{{ result.title }}</h2>
+            {% if result.ok is none %}
+            <span class="badge text-bg-secondary">not available</span>
+            {% elif result.ok %}
+            <span class="badge text-bg-success">OK</span>
+            {% else %}
+            <span class="badge text-bg-danger">failed</span>
+            {% endif %}
+        </div>
+        <pre class="small mb-0 text-wrap">{{ result.output or "(no output)" }}</pre>
+    </div>
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Status</h2>
+        <div class="row g-3 small">
+            <div class="col-12 col-md-6">
+                <table class="table table-sm mb-0">
+                    <tbody>
+                        <tr><td class="detail-label">Controller</td><td>{% if status.ping %}<span class="badge text-bg-success">responding</span>{% else %}<span class="badge text-bg-danger">not responding</span>{% endif %}</td></tr>
+                        <tr><td class="detail-label">Installed version</td><td>{{ status.version or "unknown" }}</td></tr>
+                        <tr><td class="detail-label">Latest release</td><td>
+                            {% if not status.check_for_updates %}update check disabled in Config
+                            {% elif status.latest %}{{ status.latest }}{% if status.update_available %} <span class="badge text-bg-warning">update available</span>{% endif %}
+                            {% else %}checking...{% endif %}
+                        </td></tr>
+                        <tr><td class="detail-label">Uptime</td><td>{{ status.uptime or "-" }}</td></tr>
+                        <tr><td class="detail-label">Scanned</td><td>{{ status.scanned if status.scanned is not none else "-" }}</td></tr>
+                        <tr><td class="detail-label">Learned</td><td>{{ status.learned if status.learned is not none else "-" }}</td></tr>
+                        <tr><td class="detail-label">Bayes learns</td><td>{% if status.learns %}spam {{ status.learns.spam }}, ham {{ status.learns.ham }}{% else %}-{% endif %}</td></tr>
+                    </tbody>
+                </table>
+                {% if status.update_available %}
+                <p class="text-secondary mt-2 mb-0">{{ status.update_note }}</p>
+                {% endif %}
+            </div>
+            <div class="col-12 col-md-6">
+                <div class="text-secondary mb-1">Actions taken</div>
+                {% if status.actions %}
+                <table class="table table-sm mb-3">
+                    <tbody>
+                        {% for name, count in status.actions %}
+                        <tr><td>{{ name }}</td><td>{{ count }}</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p class="mb-3">-</p>
+                {% endif %}
+                <div class="text-secondary mb-1">Blocklist maps</div>
+                {% if status.maps is none %}
+                <p class="mb-0">unknown (rspamd not reachable)</p>
+                {% elif status.maps %}
+                <ul class="list-unstyled mb-0">
+                    {% for m in status.maps %}
+                    <li><code>{{ m.uri }}</code> {% if m.loaded %}<span class="badge text-bg-success">loaded</span>{% else %}<span class="badge text-bg-secondary">not loaded</span>{% endif %}</li>
+                    {% endfor %}
+                </ul>
+                {% else %}
+                <p class="mb-0">Not configured in the running rspamd. Restart rspamd after the first <a href="/blocklists">blocklist</a> refresh.</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<form method="post" action="/rspamd/settings">
+<input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Settings</h2>
+        <p class="small text-secondary">
+            Saved into <code>actions.conf</code>, <code>classifier-bayes.conf</code> and <code>rbl.conf</code> in
+            <code>{{ local_d }}</code>. Saving runs the configuration test and keeps the old files if it fails.
+            rspamd uses the new values after a restart (Apply).
+        </p>
+        <div class="row g-3">
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="reject">Reject at score</label>
+                <input type="number" step="0.01" id="reject" name="reject" value="{{ settings.reject }}" class="form-control" required>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="add_header">Add header at score</label>
+                <input type="number" step="0.01" id="add_header" name="add_header" value="{{ settings.add_header }}" class="form-control" required>
+                <div class="form-text">Must be lower than reject.</div>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="greylist">Greylist at score</label>
+                <input type="number" step="0.01" id="greylist" name="greylist" value="{{ settings.greylist }}" class="form-control" required>
+                <div class="form-text">Not higher than add header.</div>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="min_learns">Bayes min_learns</label>
+                <input type="number" min="1" max="10000" id="min_learns" name="min_learns" value="{{ settings.min_learns }}" class="form-control" required>
+                <div class="form-text">Messages of each class rspamd needs before Bayes scores anything.</div>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="spam_threshold">Autolearn as spam from score</label>
+                <input type="number" step="0.01" id="spam_threshold" name="spam_threshold" value="{{ settings.spam_threshold }}" class="form-control" required>
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label" for="ham_threshold">Autolearn as ham below score</label>
+                <input type="number" step="0.01" id="ham_threshold" name="ham_threshold" value="{{ settings.ham_threshold }}" class="form-control" required>
+            </div>
+            <div class="col-12">
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="checkbox" id="autolearn" name="autolearn" value="1"{% if settings.autolearn %} checked{% endif %}>
+                    <label class="form-check-label" for="autolearn">Autolearn</label>
+                </div>
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="checkbox" id="check_balance" name="check_balance" value="1"{% if settings.check_balance %} checked{% endif %}>
+                    <label class="form-check-label" for="check_balance">Keep spam and ham learns balanced</label>
+                </div>
+            </div>
+        </div>
+        <h3 class="h6 fw-semibold mt-4 mb-2">DNS block lists</h3>
+        <p class="small text-secondary mb-2">Unticked lists are switched off in <code>rbl.conf</code>.</p>
+        <div class="row g-1 mb-3">
+            {% for name in rbl_names %}
+            <div class="col-6 col-md-4 col-lg-3">
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" id="rbl-{{ name }}" name="rbl" value="{{ name }}"{% if name not in settings.disabled_rbls %} checked{% endif %}>
+                    <label class="form-check-label small" for="rbl-{{ name }}">{{ name }}</label>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Save</button>
+    </div>
+</div>
+</form>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Test and apply</h2>
+        <div class="d-flex gap-2 flex-wrap align-items-center">
+            <form method="post" action="/rspamd/test">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-secondary btn-sm">Test configuration</button>
+            </form>
+            <form method="post" action="/rspamd/apply" data-confirm="Restart rspamd now? Mail checks pause for a few seconds.">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-warning btn-sm"{% if not can_restart %} disabled{% endif %}>Apply (restart rspamd)</button>
+            </form>
+            {% if not can_restart %}
+            <span class="small text-secondary">Restarting rspamd only works inside the boxwatchr container.</span>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <div class="d-flex align-items-center justify-content-between mb-2">
+            <h2 class="card-subtitle mb-0">Files in local.d</h2>
+            <a href="/rspamd?new=1" class="btn btn-outline-primary btn-sm">New file</a>
+        </div>
+        <p class="small text-secondary">
+            Your own <code>.conf</code> and <code>.inc</code> files, copied into rspamd's <code>local.d</code> on every start.
+            Files marked "boxwatchr" are written from the settings above and the blocklist feeds.
+        </p>
+        {% if files %}
+        <div class="table-responsive">
+        <table class="table table-sm align-middle mb-0">
+            <tbody>
+                {% for f in files %}
+                <tr>
+                    <td><code>{{ f.name }}</code>
+                        {% if f.managed %}<span class="badge text-bg-secondary fw-normal">boxwatchr</span>{% endif %}
+                        {% if f.foreign %}<div class="small text-warning">Not written by boxwatchr. {% if f.name == "multimap.conf" %}boxwatchr leaves it alone, so the blocklist feeds are not passed to rspamd.{% else %}Saving the settings replaces it and keeps a copy as {{ f.name }}.bak.{% endif %}</div>{% endif %}
+                    </td>
+                    <td class="small text-secondary">{{ "{:,}".format(f.size) }} bytes</td>
+                    <td class="text-end">
+                        {% if not f.managed %}
+                        <div class="d-flex gap-1 justify-content-end">
+                            <a href="/rspamd?edit={{ f.name|urlencode }}" class="btn btn-outline-secondary btn-sm">Edit</a>
+                            <form method="post" action="/rspamd/files/{{ f.name|urlencode }}/delete" data-confirm="Delete {{ f.name }}?">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
+                            </form>
+                        </div>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% else %}
+        <p class="small text-secondary mb-0">No files yet.</p>
+        {% endif %}
+
+        {% if editor %}
+        <form method="post" action="/rspamd/files" class="mt-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="new" value="{{ '1' if editor.new else '0' }}">
+            <div class="mb-2">
+                <label class="form-label" for="file-name">File name</label>
+                <input type="text" id="file-name" name="name" value="{{ editor.name }}" maxlength="69" pattern="[A-Za-z0-9_.\-]{1,64}\.(conf|inc)" class="form-control form-control-sm" placeholder="phishing.conf" {% if not editor.new %}readonly{% endif %} required>
+            </div>
+            <div class="mb-2">
+                <label class="form-label" for="file-content">Content</label>
+                <textarea id="file-content" name="content" rows="14" class="form-control font-monospace small" spellcheck="false">{{ editor.content }}</textarea>
+                <div class="form-text">Up to {{ max_file_kb }} KB. The configuration test runs on save; if rspamd rejects the file, the previous version stays.</div>
+                <div class="form-text text-warning">Custom files run with rspamd's privileges. <code>.include</code>, <code>lua_script</code> and <code>rspamd_config</code> are refused.</div>
+            </div>
+            <div class="d-flex gap-2">
+                <button type="submit" class="btn btn-primary btn-sm">Save file</button>
+                <a href="/rspamd" class="btn btn-outline-secondary btn-sm">Cancel</a>
+            </div>
+        </form>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

@@ -1,7 +1,14 @@
 # rspamd local.d overrides
 
-Place `.conf` files here to customize rspamd. They are copied into rspamd's `local.d` on container startup.
+Place `.conf` and `.inc` files here to customize rspamd. Every time rspamd starts, `/etc/rspamd/local.d` inside the container is rebuilt in this order, and later files replace earlier ones with the same name:
 
-Do not create `classifier-bayes.conf`, `redis.conf`, `options.inc`, or `worker-controller.inc` here. These are auto-generated at startup and will overwrite anything you put here.
+1. Built-in defaults from the image (`actions.conf`, `logging.inc`, `replies.conf`, the disabled modules and workers).
+2. Generated files you may override: `greylist.conf` (greylisting off) and `classifier-bayes.conf` (Bayes in Redis with autolearn).
+3. Your `*.conf` and `*.inc` files from this folder. Other file types are ignored.
+4. Generated files that always win: `worker-controller.inc`, `redis.conf` and `options.inc`. Copies of these placed here are ignored.
 
-`greylist.conf` is also written automatically at startup to disable rspamd greylisting. You can override it by placing your own `greylist.conf` here, but do so with caution.
+boxwatchr itself also writes files here: `actions.conf`, `classifier-bayes.conf` and `rbl.conf` from the settings on the rspamd page, and `multimap.conf` for the blocklist feeds. Map files referenced from `multimap.conf` live in `../maps/` and are reloaded by rspamd within a minute of being changed. When `multimap.conf` is created for the first time, boxwatchr restarts rspamd once so it is loaded; later changes to it wait for Apply on the rspamd page. If one of the settings files is missing when boxwatchr starts and settings were saved before, it is written again and rspamd is restarted.
+
+Changes to files in this folder take effect when rspamd restarts (boxwatchr restarts it after changing its own files, or restart the container). If rspamd's config check fails with your files in place, rspamd starts without any of the files from this folder and logs the error, so a typo cannot take the whole container down.
+
+The rspamd web interface password is set with `RSPAMD_PASSWORD`, and the interface only listens on 127.0.0.1 inside the container unless `RSPAMD_UI_EXPOSE=true` is set.

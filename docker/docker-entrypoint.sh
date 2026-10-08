@@ -1,65 +1,24 @@
 #!/bin/sh
 set -e
 
-PUID=${PUID:-1000}
-PGID=${PGID:-1000}
-export PUID PGID
+USER_LOCAL_D=/app/config/rspamd/local.d
 
-case "$PUID" in
-    *[!0-9]*) echo "ERROR: PUID must be a number, got '$PUID'."; exit 1 ;;
-esac
-case "$PGID" in
-    *[!0-9]*) echo "ERROR: PGID must be a number, got '$PGID'."; exit 1 ;;
-esac
+# Fill an rspamd local.d directory. Order matters, later files win:
+#   1. baked defaults from the image
+#   2. generated files the user may override (greylist.conf, classifier-bayes.conf)
+#   3. *.conf and *.inc from /app/config/rspamd/local.d (only when $2 is "user")
+#   4. generated files that must win (worker-controller.inc, redis.conf, options.inc)
+build_rspamd_local_d() {
+    dir=$1
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp /usr/share/boxwatchr/rspamd-local.d/* "$dir"/
 
-if [ -n "$TIMEZONE" ] && [ -z "$TZ" ]; then
-    export TZ="$TIMEZONE"
-fi
-
-mkdir -p /etc/rspamd/local.d
-mkdir -p /app/data/redis
-
-if ! touch /app/data/.preflight 2>/dev/null; then
-    echo "ERROR: /app/data is not writable. Check that the data volume is mounted with correct permissions."
-    exit 1
-fi
-rm -f /app/data/.preflight
-
-if ! getent group "$PGID" > /dev/null 2>&1; then
-    groupadd -g "$PGID" boxwatchr
-fi
-
-if ! getent passwd "$PUID" > /dev/null 2>&1; then
-    useradd -u "$PUID" -g "$PGID" -M -s /usr/sbin/nologin boxwatchr 2>/dev/null
-fi
-
-chown -R "$PUID:$PGID" /app/data /app/config
-
-if [ -z "$RSPAMD_PASSWORD" ]; then
-    RSPAMD_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24)
-    export RSPAMD_PASSWORD
-    echo "INFO: RSPAMD_PASSWORD not set. A random password has been generated for this session."
-    echo "INFO: rspamd web interface password: $RSPAMD_PASSWORD"
-fi
-
-RSPAMD_HASH=$(rspamadm pw -q -p "$RSPAMD_PASSWORD")
-
-cat > /etc/rspamd/local.d/worker-controller.inc << EOF
-# This file is generated automatically on container startup.
-# Do not edit it manually. Set RSPAMD_PASSWORD in your .env file instead.
-password = "$RSPAMD_HASH";
-bind_socket = "*:11334";
-EOF
-
-cat > /etc/rspamd/local.d/greylist.conf << 'EOF'
+    cat > "$dir/greylist.conf" << 'EOF'
 enabled = false;
 EOF
 
-if [ -d "/app/config/rspamd/local.d" ]; then
-    cp /app/config/rspamd/local.d/* /etc/rspamd/local.d/ 2>/dev/null || true
-fi
-
-cat > /etc/rspamd/local.d/classifier-bayes.conf << 'EOF'
+    cat > "$dir/classifier-bayes.conf" << 'EOF'
 backend = "redis";
 new_schema = true;
 min_tokens = 11;
@@ -72,17 +31,180 @@ autolearn {
 }
 EOF
 
-cat > /etc/rspamd/local.d/redis.conf << 'EOF'
+    if [ "$2" = "user" ]; then
+        for f in "$USER_LOCAL_D"/*.conf "$USER_LOCAL_D"/*.inc; do
+            if [ -f "$f" ]; then
+                cp "$f" "$dir"/
+            fi
+        done
+    fi
+
+    case "$RSPAMD_UI_EXPOSE" in
+        true|TRUE|True|1|yes) bind="*:11334" ;;
+        *) bind="127.0.0.1:11334" ;;
+    esac
+    hash=$(rspamadm pw -q -p "$RSPAMD_PASSWORD")
+
+    cat > "$dir/worker-controller.inc" << EOF
+# This file is generated automatically on every rspamd start.
+# Do not edit it manually. Set RSPAMD_PASSWORD and RSPAMD_UI_EXPOSE in the .env file instead.
+password = "$hash";
+enable_password = "$hash";
+bind_socket = "$bind";
+allow_file_and_shm_inputs = false;
+EOF
+
+    cat > "$dir/redis.conf" << 'EOF'
 servers = "127.0.0.1";
 EOF
 
-cat > /etc/rspamd/local.d/options.inc << 'EOF'
+    cat > "$dir/options.inc" << 'EOF'
 dns {
     nameserver = ["127.0.0.1:5335"];
 }
+map_watch_interval = 60s;
 EOF
+}
+
+# supervisord starts rspamd through here so every (re)start picks up the
+# current files in /app/config/rspamd/local.d.
+if [ "$1" = "rspamd" ]; then
+    build_rspamd_local_d /etc/rspamd/local.d user
+    if ! out=$(rspamadm configtest 2>&1); then
+        echo "$out" >&2
+        echo "ERROR: rspamd config check failed with the files from $USER_LOCAL_D. Starting rspamd without them until the file is fixed." >&2
+        build_rspamd_local_d /etc/rspamd/local.d
+    fi
+    exec /usr/bin/rspamd -f -u _rspamd -g _rspamd
+fi
+
+# Checks the files in /app/config/rspamd/local.d against a scratch copy of
+# the config, so the app can test its changes before restarting rspamd.
+if [ "$1" = "rspamd-configtest" ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' TERM INT
+    build_rspamd_local_d "$tmp/local.d" user
+    status=0
+    rspamadm --var=LOCAL_CONFDIR="$tmp" configtest || status=$?
+    exit "$status"
+fi
+
+PUID=${PUID:-1000}
+PGID=${PGID:-1000}
+export PUID PGID
+
+case "$PUID" in
+    ''|*[!0-9]*) echo "ERROR: PUID must be a number, got '$PUID'."; exit 1 ;;
+esac
+case "$PGID" in
+    ''|*[!0-9]*) echo "ERROR: PGID must be a number, got '$PGID'."; exit 1 ;;
+esac
+
+if [ -n "$TIMEZONE" ] && [ -z "$TZ" ]; then
+    export TZ="$TIMEZONE"
+fi
+
+# Everything below runs as root and changes owners and modes, so none of
+# these may point somewhere else.
+for path in /app/config/rspamd /app/config/rspamd/local.d /app/config/rspamd/maps \
+            /app/data/redis /app/data/rspamd-ui-password; do
+    if [ -L "$path" ]; then
+        echo "ERROR: $path is a symbolic link. Replace it with a real directory or file."
+        exit 1
+    fi
+done
+
+mkdir -p /app/data/redis /app/config/rspamd/local.d /app/config/rspamd/maps
+
+rm -f /app/data/.preflight
+if ! touch /app/data/.preflight 2>/dev/null; then
+    echo "ERROR: /app/data is not writable. Check that the data volume is mounted with correct permissions."
+    exit 1
+fi
+rm -f /app/data/.preflight
+
+group=$(getent group "$PGID" | cut -d: -f1)
+if [ -z "$group" ]; then
+    if ! groupadd -g "$PGID" boxwatchr; then
+        echo "ERROR: could not create a group with PGID $PGID."
+        exit 1
+    fi
+    group=boxwatchr
+fi
+
+user=$(getent passwd "$PUID" | cut -d: -f1)
+if [ -z "$user" ]; then
+    if ! useradd -u "$PUID" -g "$PGID" -M -s /usr/sbin/nologin boxwatchr; then
+        echo "ERROR: could not create a user with PUID $PUID."
+        exit 1
+    fi
+else
+    echo "INFO: PUID $PUID already exists as user '$user', running boxwatchr as that user."
+    # The supervisor socket is group-owned by PGID, so the user needs that group.
+    if ! id -G "$user" | tr ' ' '\n' | grep -qx "$PGID"; then
+        if ! usermod -a -G "$group" "$user"; then
+            echo "ERROR: could not add user '$user' to group '$group' (PGID $PGID)."
+            exit 1
+        fi
+    fi
+fi
+
+# Give PUID:PGID whatever it does not own yet. Symbolic links are skipped,
+# never followed. Redis data belongs to the redis user, not PUID.
+find /app/config \( ! -user "$PUID" -o ! -group "$PGID" \) ! -type l -exec chown -h "$PUID:$PGID" {} +
+find /app/data -path /app/data/redis -prune -o \( ! -user "$PUID" -o ! -group "$PGID" \) ! -type l \
+    -exec chown -h "$PUID:$PGID" {} +
+# rspamd runs as _rspamd and reads the map files, redis needs to reach /app/data/redis.
+chmod o+x /app/config /app/config/rspamd /app/data
+chmod 0755 /app/config/rspamd/maps
+if [ "$(stat -c %U /app/data/redis)" != "redis" ]; then
+    chown -R -h redis:redis /app/data/redis
+fi
+
+RSPAMD_PASSWORD_FILE=/app/data/rspamd-ui-password
+if [ -z "$RSPAMD_PASSWORD" ]; then
+    if [ -s "$RSPAMD_PASSWORD_FILE" ]; then
+        RSPAMD_PASSWORD=$(cat "$RSPAMD_PASSWORD_FILE")
+    else
+        RSPAMD_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24)
+        # mktemp creates the file 0600; mv replaces whatever is at the target.
+        pwtmp=$(mktemp /app/data/.rspamd-ui-password.XXXXXX)
+        printf '%s\n' "$RSPAMD_PASSWORD" > "$pwtmp"
+        mv -f "$pwtmp" "$RSPAMD_PASSWORD_FILE"
+    fi
+    chown -h "$PUID:$PGID" "$RSPAMD_PASSWORD_FILE"
+    chmod 0600 "$RSPAMD_PASSWORD_FILE"
+    echo "INFO: RSPAMD_PASSWORD not set. The rspamd web interface password is in $RSPAMD_PASSWORD_FILE."
+fi
+export RSPAMD_PASSWORD
+
+if [ ! -e /var/lib/rspamd/stats.ucl ]; then
+    touch /var/lib/rspamd/stats.ucl
+    chown _rspamd:_rspamd /var/lib/rspamd/stats.ucl
+fi
+
+# Socket directory for supervisord, readable by PGID so the app can restart rspamd.
+mkdir -p /run/supervisor
+chown "root:$PGID" /run/supervisor
+chmod 0750 /run/supervisor
 
 SUPERVISOR_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24)
 export SUPERVISOR_PASSWORD
 
-exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
+# Not exec'd: supervisord exits 0 after the fatal listener stops it, so the
+# exit code is decided here. Signals are passed on to supervisord.
+rm -f /run/supervisor/fatal
+/usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null' TERM INT
+rc=0
+while :; do
+    wait "$pid" && rc=0 || rc=$?
+    # wait returns early when a trapped signal arrives.
+    kill -0 "$pid" 2>/dev/null || break
+done
+if [ -f /run/supervisor/fatal ]; then
+    exit 1
+fi
+exit "$rc"

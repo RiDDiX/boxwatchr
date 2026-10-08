@@ -3,7 +3,7 @@
 
 {% block content %}
 <div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-funnel-fill page-title-icon"></i>Rules</h1>
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-funnel-fill page-title-icon"></i>Rules <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
     <div class="d-flex gap-2">
         <button type="button" class="btn btn-outline-secondary btn-sm" id="import-btn">Import</button>
         <button type="button" class="btn btn-outline-secondary btn-sm" id="export-btn">Export</button>
@@ -31,6 +31,7 @@
             <p class="small text-secondary mb-2">Paste exported rules JSON below. Duplicates will be skipped automatically.</p>
             <form method="post" action="/rules/import" id="import-form">
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                 <textarea name="rules_json" class="form-control font-monospace small" rows="10" placeholder='[{"name": "My Rule", ...}]'></textarea>
             </form>
             <div class="d-flex justify-content-end gap-2 mt-3">
@@ -58,7 +59,7 @@
     <div class="card overlay-box">
         <div class="card-body">
             <p class="section-label mb-3">Run Rule</p>
-            <p class="small mb-0">Run the <strong class="overlay-rule-name"></strong> rule against all emails in your watched folder?</p>
+            <p class="small mb-0">Run the <strong class="overlay-rule-name"></strong> rule against all recorded emails in <code>{{ run_folder }}</code> on {{ account_name }}?</p>
             <div class="d-flex justify-content-end gap-2 mt-3">
                 <button type="button" class="btn btn-outline-secondary btn-sm" id="run-cancel">Cancel</button>
                 <button type="button" class="btn btn-outline-primary btn-sm" id="run-confirm">Run Rule</button>
@@ -67,11 +68,6 @@
     </div>
 </div>
 
-{% with messages = get_flashed_messages(with_categories=true) %}
-{% for category, message in messages %}
-<div class="alert alert-{{ category }} py-2 px-3 small mb-4">{{ message }}</div>
-{% endfor %}
-{% endwith %}
 
 {% if not rules %}
 <div class="card">
@@ -96,23 +92,28 @@
             <div class="d-flex gap-2">
                 <form method="post" action="/rules/{{ rule.id }}/move-up">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-secondary btn-sm" {{ 'disabled' if loop.first }}>&#8593;</button>
                 </form>
                 <form method="post" action="/rules/{{ rule.id }}/move-down">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-secondary btn-sm" {{ 'disabled' if loop.last }}>&#8595;</button>
                 </form>
                 <form method="post" action="/rules/{{ rule.id }}/toggle-enabled">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-secondary btn-sm">{% if rule.enabled %}Disable{% else %}Enable{% endif %}</button>
                 </form>
                 <a href="/rules/{{ rule.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
                 <form method="post" action="/rules/{{ rule.id }}/run" data-rule-name="{{ rule.name }}">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-primary btn-sm">Run Rule</button>
                 </form>
                 <form method="post" action="/rules/{{ rule.id }}/delete" data-rule-name="{{ rule.name }}">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
                 </form>
             </div>

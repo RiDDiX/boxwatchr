@@ -3,7 +3,7 @@
 
 {% block content %}
 <div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions</h1>
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
     <a href="/presets" class="btn btn-link btn-sm">back to presets</a>
 </div>
 
@@ -22,6 +22,18 @@
 
 <form method="post">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+
+    <div class="mb-3">
+        <label class="form-label fw-semibold">Move destination</label>
+        <select name="destination" class="form-select">
+            <option value="">(as written in the JSON below)</option>
+            {% for f in folders %}
+            <option value="{{ f }}"{% if f == current_destination %} selected{% endif %}>{{ f }}</option>
+            {% endfor %}
+        </select>
+        <div class="form-text">{% if folders %}Applies to every move action below.{% else %}Could not read the folder list from the server.{% endif %}</div>
+    </div>
 
     <div class="mb-3">
         <label class="form-label fw-semibold">Override for this account</label>

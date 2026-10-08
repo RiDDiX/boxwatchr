@@ -1,1 +1,2 @@
+type = "console";
 level = "warning";

@@ -16,7 +16,7 @@
     <div class="col-12 col-sm-6 col-lg-3">
         <div class="card h-100">
             <div class="card-body">
-                <h2 class="card-subtitle">Trained: Spam</h2>
+                <h2 class="card-subtitle">Trained: Spam{% if stats.trained_from_rspamd %} <span class="small text-secondary fw-normal" title="Bayes learn count reported by rspamd, all accounts">(from rspamd)</span>{% endif %}</h2>
                 <div class="stat-value score-high">{{ stats.spam_caught }}</div>
             </div>
         </div>
@@ -24,7 +24,7 @@
     <div class="col-12 col-sm-6 col-lg-3">
         <div class="card h-100">
             <div class="card-body">
-                <h2 class="card-subtitle">Trained: Ham</h2>
+                <h2 class="card-subtitle">Trained: Ham{% if stats.trained_from_rspamd %} <span class="small text-secondary fw-normal" title="Bayes learn count reported by rspamd, all accounts">(from rspamd)</span>{% endif %}</h2>
                 <div class="stat-value score-low">{{ stats.ham_learned }}</div>
             </div>
         </div>
@@ -38,6 +38,28 @@
         </div>
     </div>
 </div>
+
+{% if watcher_cards %}
+<div class="row g-3 mb-4">
+    {% for card in watcher_cards %}
+    {% set w = card.watcher %}
+    <div class="col-12 col-sm-6 col-lg-3">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">{{ card.name }}</h2>
+                {% if w %}
+                <span class="badge {% if w.alive %}text-bg-success{% else %}text-bg-secondary{% endif %}">{{ w.state or ("running" if w.alive else "stopped") }}</span>
+                <div class="small text-secondary mt-2">last ok: {{ (w.last_ok_at | localtime) or "never" }}</div>
+                {% if w.last_error %}<div class="small text-danger mt-1 text-truncate" title="{{ w.last_error }}">{{ w.last_error }}</div>{% endif %}
+                {% else %}
+                <span class="badge text-bg-secondary">{% if card.enabled %}not running{% else %}disabled{% endif %}</span>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
 
 <div class="row g-4">
     <div class="col-12 col-md-6">

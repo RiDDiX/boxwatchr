@@ -1,46 +1,39 @@
 import sqlite3
-from flask import render_template, session
-from boxwatchr import config
-from boxwatchr.database import db_connection
+from flask import render_template
+from boxwatchr import config, spam, watchers
+from boxwatchr.database import db_connection, get_all_accounts
 from boxwatchr.web.app import app, _require_auth, get_selected_account_id, logger
 
 def _get_stats(account_id=None):
+    # (? IS NULL OR account_id = ?) keeps the queries static; None means all accounts.
+    params = (account_id, account_id)
     try:
         with db_connection() as conn:
-            if account_id:
-                where = " WHERE account_id = ?"
-                params = (account_id,)
-            else:
-                where = ""
-                params = ()
-
-            total = conn.execute("SELECT COUNT(*) FROM emails" + where, params).fetchone()[0]
-            pending = conn.execute("SELECT COUNT(*) FROM emails WHERE processed = 0" + (" AND account_id = ?" if account_id else ""), params).fetchone()[0]
-
-            spam_caught = conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE rspamd_learned = 'spam'" + (" AND account_id = ?" if account_id else ""),
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(processed = 0), 0),"
+                " COALESCE(SUM(rspamd_learned = 'spam'), 0), COALESCE(SUM(rspamd_learned = 'ham'), 0)"
+                " FROM emails WHERE (? IS NULL OR account_id = ?)",
                 params
-            ).fetchone()[0]
+            ).fetchone()
+            total, pending, spam_caught, ham_learned = row
 
-            ham_learned = conn.execute(
-                "SELECT COUNT(*) FROM emails WHERE rspamd_learned = 'ham'" + (" AND account_id = ?" if account_id else ""),
+            # rule_matched holds {"name": last, "matched": [all names]}; older
+            # rows only have "name". Count every matched rule.
+            rule_rows = conn.execute(
+                "SELECT j.value AS rule_name, COUNT(*) AS cnt"
+                " FROM emails, json_each(COALESCE(JSON_EXTRACT(emails.rule_matched, '$.matched'),"
+                " JSON_ARRAY(JSON_EXTRACT(emails.rule_matched, '$.name')))) AS j"
+                " WHERE emails.rule_matched IS NOT NULL AND json_valid(emails.rule_matched)"
+                " AND (? IS NULL OR emails.account_id = ?)"
+                " GROUP BY rule_name ORDER BY cnt DESC",
                 params
-            ).fetchone()[0]
-
-            rule_query = (
-                "SELECT JSON_EXTRACT(rule_matched, '$.name') AS rule_name, COUNT(*) AS cnt"
-                " FROM emails WHERE rule_matched IS NOT NULL"
-            )
-            if account_id:
-                rule_query += " AND account_id = ?"
-            rule_query += " GROUP BY rule_name ORDER BY cnt DESC"
-            rule_rows = conn.execute(rule_query, params).fetchall()
+            ).fetchall()
             rule_counts = [(row["rule_name"], row["cnt"]) for row in rule_rows if row["rule_name"]]
 
-            score_query = "SELECT spam_score FROM emails WHERE spam_score IS NOT NULL"
-            if account_id:
-                score_query += " AND account_id = ?"
-            score_rows = conn.execute(score_query, params).fetchall()
+            score_rows = conn.execute(
+                "SELECT spam_score FROM emails WHERE spam_score IS NOT NULL AND (? IS NULL OR account_id = ?)",
+                params
+            ).fetchall()
 
             buckets = {"<0": 0, "0-2": 0, "2-5": 0, "5-10": 0, "10-15": 0, "15+": 0}
             for row in score_rows:
@@ -63,6 +56,7 @@ def _get_stats(account_id=None):
                 "pending": pending,
                 "spam_caught": spam_caught,
                 "ham_learned": ham_learned,
+                "trained_from_rspamd": False,
                 "rule_counts": rule_counts,
                 "score_buckets": buckets,
             }
@@ -75,8 +69,26 @@ def _get_stats(account_id=None):
 def dashboard():
     account_id = get_selected_account_id()
     stats = _get_stats(account_id or None)
+    # rspamd's own Bayes learn counts cover every way a message got learned
+    # (rules, training page, autolearn). The database counts are the fallback.
+    learns = spam.bayes_learns(spam.get_stat())
+    if learns is not None:
+        stats["spam_caught"] = learns["spam"]
+        stats["ham_learned"] = learns["ham"]
+        stats["trained_from_rspamd"] = True
+    try:
+        status = {s["account_id"]: s for s in watchers.status()}
+    except Exception as e:
+        logger.warning("Could not read watcher status: %s", e)
+        status = {}
+    watcher_cards = [
+        {"name": a["name"], "enabled": a["enabled"], "watcher": status.get(a["id"])}
+        for a in get_all_accounts()
+        if not account_id or a["id"] == account_id
+    ]
     return render_template(
         "dashboard.html",
         stats=stats,
+        watcher_cards=watcher_cards,
         show_logout=bool(config.WEB_PASSWORD),
     )

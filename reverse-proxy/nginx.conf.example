@@ -39,7 +39,7 @@ server {
     access_log /var/log/nginx/boxwatchr.access.log;
     error_log /var/log/nginx/boxwatchr.error.log;
 
-    client_max_body_size 0;
+    client_max_body_size 2m;
     client_body_buffer_size 128k;
 
     # --- Proxy settings ---
@@ -51,7 +51,8 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto https;
+    # These headers are only trusted when the container runs with TRUST_PROXY=true.
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Ssl on;
     proxy_redirect http:// $scheme://;
@@ -64,18 +65,25 @@ server {
     proxy_headers_hash_max_size 1024;
 
     # --- rspamd web UI ---
-    # Accessible at https://boxwatchr.example.com/rspamd/
-    # rspamd handles its own password prompt.
-    location = /rspamd {
-        return 301 /rspamd/;
+    # Accessible at https://boxwatchr.example.com/rspamd-ui/
+    # (/rspamd itself is boxwatchr's own rspamd settings page.)
+    # Requires RSPAMD_UI_EXPOSE=true in the container. rspamd asks for its own
+    # password, but the UI can retrain Bayes and change settings, so it is also
+    # limited to private networks here. Adjust the ranges to the LAN.
+    location = /rspamd-ui {
+        return 301 /rspamd-ui/;
     }
 
-    location /rspamd/ {
+    location /rspamd-ui/ {
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 192.168.0.0/16;
+        deny all;
         proxy_pass http://CONTAINER_IP:11334/;
     }
 
     # --- boxwatchr ---
     location / {
-        proxy_pass http://CONTAINER_IP:80;
+        proxy_pass http://CONTAINER_IP:8143;
     }
 }

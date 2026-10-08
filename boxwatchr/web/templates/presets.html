@@ -3,16 +3,11 @@
 
 {% block content %}
 <div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Presets</h1>
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Presets <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
 </div>
 
 <p class="small text-secondary mb-4">Preset packs contain ready-made filter patterns for common spam topics. Enable a preset to automatically create rules that match those patterns. You can inspect and edit the patterns in each preset.</p>
 
-{% with messages = get_flashed_messages(with_categories=true) %}
-{% for category, message in messages %}
-<div class="alert alert-{{ category }} py-2 px-3 small mb-4">{{ message }}</div>
-{% endfor %}
-{% endwith %}
 
 {% if not presets %}
 <div class="card">
@@ -50,6 +45,7 @@
             <div class="d-flex gap-2">
                 <form method="post" action="/presets/{{ preset.id }}/toggle">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-sm {% if preset.enabled %}btn-outline-warning{% else %}btn-outline-success{% endif %}">
                         {% if preset.enabled %}Disable{% else %}Enable{% endif %}
                     </button>
@@ -57,7 +53,7 @@
                 <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
                 <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Actions</a>
                 {% if not preset.built_in %}
-                <form method="post" action="/presets/{{ preset.id }}/delete" onsubmit="return confirm('Delete this preset?');">
+                <form method="post" action="/presets/{{ preset.id }}/delete" data-confirm="Delete preset {{ preset.name }}?">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
                 </form>

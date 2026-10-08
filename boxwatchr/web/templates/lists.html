@@ -3,25 +3,35 @@
 
 {% block content %}
 <div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists</h1>
+    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-check page-title-icon"></i>Allow + Block lists <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
 </div>
 
-<p class="text-secondary small mb-1">
-    Entries here turn into rule fields you can use: <code>sender_in_allowlist</code>,
-    <code>sender_in_blocklist</code>, <code>sender_domain_in_allowlist</code>,
-    <code>sender_domain_in_blocklist</code>. Lookups are case-insensitive.
-</p>
-<p class="text-secondary small mb-3">
-    Active account:
-    {% for a in accounts %}
-        {% if a.id == active_account_id %}
-            <strong>{{ a.name }}</strong>
+<div class="card mb-3">
+    <div class="card-body small">
+        <p class="text-secondary mb-2">
+            Lists do nothing on their own. Rules read them through four condition fields:
+            <code>sender_in_allowlist</code>, <code>sender_domain_in_allowlist</code>,
+            <code>sender_in_blocklist</code> and <code>sender_domain_in_blocklist</code>
+            (each one "equals yes / no"). Lookups are case-insensitive, and a domain entry
+            also matches its subdomains, so <code>example.com</code> covers <code>mail.example.com</code>.
+            Wildcards like <code>*.example.com</code> are not needed and not accepted.
+        </p>
+        <p class="text-secondary mb-2">
+            The allow lists only keep mail away from the block rule and the other rules below "Allowlisted senders".
+            They don't train rspamd as ham or lower the spam score: the From address is not authenticated and can be forged.
+        </p>
+        {% if missing_rules %}
+        <form method="post" action="/lists/rules" class="d-flex align-items-center gap-2 flex-wrap">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+            <button type="submit" class="btn btn-outline-primary btn-sm">Add matching rules</button>
+            <span class="text-secondary">Creates {{ missing_rules|join(" and ") }} at the top of the rule list: allowlisted mail is kept in place, blocklisted mail is trained as spam and moved to the spam folder.</span>
+        </form>
+        {% else %}
+        <p class="text-secondary mb-0">The "Allowlisted senders" and "Blocklisted senders" rules exist. Edit them on the <a href="/rules">Rules page</a>.</p>
         {% endif %}
-    {% endfor %}
-    {% if accounts|length > 1 %}
-    <span class="ms-1">(switch with the account picker in the navbar)</span>
-    {% endif %}
-</p>
+    </div>
+</div>
 
 {% for list in lists %}
 <div class="card mb-3">
@@ -33,8 +43,9 @@
 
         <form method="post" action="/lists/add" class="d-flex gap-2 mb-3">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
             <input type="hidden" name="kind" value="{{ list.kind }}">
-            <input type="text" name="value" class="form-control form-control-sm"
+            <input type="text" name="value" maxlength="254" class="form-control form-control-sm"
                    placeholder="{% if 'domain' in list.kind %}example.com{% else %}user@example.com{% endif %}" required>
             <button type="submit" class="btn btn-primary btn-sm">Add</button>
         </form>
@@ -46,6 +57,7 @@
                 <code class="small">{{ value }}</code>
                 <form method="post" action="/lists/remove" class="d-inline">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <input type="hidden" name="kind" value="{{ list.kind }}">
                     <input type="hidden" name="value" value="{{ value }}">
                     <button type="submit" class="btn btn-link btn-sm text-danger p-0">remove</button>

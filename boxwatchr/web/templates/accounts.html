@@ -17,7 +17,7 @@
 {% endif %}
 
 {% for account in accounts %}
-<div class="card mb-3">
+<div class="card mb-3" data-name="{{ account.name }}">
     <div class="card-body">
         <div class="d-flex align-items-start justify-content-between gap-3 flex-wrap">
             <div>
@@ -37,6 +37,20 @@
                     <span>{{ account.folder }}</span>
                     <span class="mx-1">&middot;</span>
                     <span>{{ account.tls_mode }}</span>
+                    <span class="mx-1">&middot;</span>
+                    <span>poll {{ account.poll_interval }}s</span>
+                </div>
+                {% set w = account.watcher %}
+                <div class="small mt-1">
+                    {% if w %}
+                    <span class="badge {% if w.alive %}text-bg-success{% else %}text-bg-secondary{% endif %}">watcher: {{ w.state or ("running" if w.alive else "stopped") }}</span>
+                    {% if w.last_ok_at %}<span class="text-secondary ms-2">last ok {{ w.last_ok_at | localtime }}</span>{% endif %}
+                    {% if w.processed_count %}<span class="text-secondary ms-2">{{ w.processed_count }} processed</span>{% endif %}
+                    {% if w.backoff %}<span class="text-warning ms-2">retry in {{ w.backoff }}s</span>{% endif %}
+                    {% if w.last_error %}<div class="text-danger mt-1">{{ w.last_error }}{% if w.last_error_at %} <span class="text-secondary">({{ w.last_error_at | localtime }})</span>{% endif %}</div>{% endif %}
+                    {% else %}
+                    <span class="badge text-bg-secondary">watcher: not running</span>
+                    {% endif %}
                 </div>
             </div>
             <div class="d-flex gap-2">
@@ -46,9 +60,15 @@
                         {% if account.enabled %}Disable{% else %}Enable{% endif %}
                     </button>
                 </form>
+                {% if account.enabled %}
+                <form method="post" action="/accounts/{{ account.id }}/restart">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-outline-secondary btn-sm">Restart</button>
+                </form>
+                {% endif %}
                 <a href="/accounts/{{ account.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
                 {% if accounts|length > 1 %}
-                <form method="post" action="/accounts/{{ account.id }}/delete" onsubmit="return confirm('Delete account {{ account.name }}? This will also delete all associated rules and email records.');">
+                <form method="post" action="/accounts/{{ account.id }}/delete" data-confirm="Delete account {{ account.name }}? This will also delete all associated rules and email records.">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
                 </form>
@@ -60,6 +80,6 @@
 {% endfor %}
 
 <div class="small text-secondary mt-4">
-    <p class="mb-1">Each account runs its own independent IMAP watcher. Adding or removing accounts requires a container restart to take effect.</p>
+    <p class="mb-1">Each account runs its own independent IMAP watcher. Changes here start, stop, or restart the watcher right away.</p>
 </div>
 {% endblock %}

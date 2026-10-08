@@ -4,40 +4,43 @@ import time
 import urllib.request
 from flask import jsonify
 from boxwatchr import config
-from boxwatchr.web.app import app, APP_VERSION
+from boxwatchr.web.app import app, _require_auth, APP_VERSION
 
 _cache_lock = threading.Lock()
-_cache_value = None
-_cache_time = 0
+_cache = {"value": None, "expires": 0.0, "fetching": False}
 _CACHE_TTL = 3600
+_FAILURE_TTL = 600
 
-_GITHUB_RELEASES_URL = "https://api.github.com/repos/nulcraft/boxwatchr/releases/latest"
+_GITHUB_RELEASES_URL = "https://api.github.com/repos/RiDDiX/boxwatchr/releases/latest"
 
-def _fetch_latest():
-    global _cache_value, _cache_time
-    now = time.monotonic()
-    with _cache_lock:
-        if _cache_value is not None and now - _cache_time < _CACHE_TTL:
-            return _cache_value
-    release_notes = ""
+def _refresh():
     try:
         req = urllib.request.Request(_GITHUB_RELEASES_URL, headers={"Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
-            latest = data["tag_name"].lstrip("v")
-            release_notes = data.get("body", "")
+        value = (str(data["tag_name"]).lstrip("v"), str(data.get("body") or ""))
+        ttl = _CACHE_TTL
     except Exception:
-        return None
+        value, ttl = None, _FAILURE_TTL
     with _cache_lock:
-        _cache_value = (latest, release_notes)
-        _cache_time = time.monotonic()
-    return latest, release_notes
+        _cache["value"] = value
+        _cache["expires"] = time.monotonic() + ttl
+        _cache["fetching"] = False
+
+def _latest():
+    """Cached (version, notes); never blocks. Starts a background refresh when stale."""
+    with _cache_lock:
+        value = _cache["value"]
+        if _cache["fetching"] or time.monotonic() < _cache["expires"]:
+            return value
+        _cache["fetching"] = True
+    threading.Thread(target=_refresh, daemon=True, name="version-check").start()
+    return value
 
 @app.route("/api/version/check")
+@_require_auth
 def version_check():
-    if not config.CHECK_FOR_UPDATES:
-        return jsonify({"current": APP_VERSION, "latest": None, "update_available": False, "release_notes": ""})
-    result = _fetch_latest()
+    result = _latest() if config.CHECK_FOR_UPDATES else None
     if result is None:
         return jsonify({"current": APP_VERSION, "latest": None, "update_available": False, "release_notes": ""})
     latest, release_notes = result

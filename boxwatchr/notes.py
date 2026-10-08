@@ -4,6 +4,8 @@ def action_sentence(action, dry_run):
     if dry_run:
         if t == "move":
             return "Would have moved to %s." % dest
+        if t == "keep":
+            return "Would have kept in place."
         if t == "mark_read":
             return "Would have marked as read."
         if t == "mark_unread":
@@ -19,6 +21,8 @@ def action_sentence(action, dry_run):
     else:
         if t == "move":
             return "Moved to %s." % dest
+        if t == "keep":
+            return "Kept in place."
         if t == "mark_read":
             return "Marked as read."
         if t == "mark_unread":
@@ -31,7 +35,9 @@ def action_sentence(action, dry_run):
             return "Submitted to rspamd as spam."
         if t == "learn_ham":
             return "Submitted to rspamd as ham."
-    return ""
+    if dry_run:
+        return "Would have run action %s." % t
+    return "Ran action %s." % t
 
 def failed_action_sentence(action):
     t = action["type"]
@@ -60,8 +66,17 @@ def skipped_learn_sentence(action):
         return "Skipped rspamd ham learning: raw message not available."
     return ""
 
-def build_notes_opener(matched_rule, dry_run):
+def rule_list_sentence(matched_rules):
+    names = ["'%s'" % r["name"] for r in matched_rules or []]
+    if not names:
+        return "No rule matched."
+    if len(names) == 1:
+        return "The rule %s matched." % names[0]
+    return "The rules %s and %s matched." % (", ".join(names[:-1]), names[-1])
+
+def build_notes_opener(matched_rules, dry_run):
+    # Accepts the list from rules.evaluate, or a single rule dict / None.
+    if isinstance(matched_rules, dict):
+        matched_rules = [matched_rules]
     prefix = "[DRY RUN] " if dry_run else ""
-    if matched_rule:
-        return "%sThe rule '%s' matched." % (prefix, matched_rule["name"])
-    return "%sNo rule matched." % prefix
+    return prefix + rule_list_sentence(matched_rules)

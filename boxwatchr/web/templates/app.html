@@ -6,11 +6,8 @@
     <title>{% block title %}boxwatchr{% endblock %}</title>
     <link rel="icon" type="image/png" href="{{ url_for('static', filename='images/logo.png') }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='images/logo-128.png') }}">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+    <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='vendor/bootstrap-icons/bootstrap-icons.min.css') }}" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='styles/main.css') }}">
     <meta name="csrf-token" content="{{ csrf_token() }}">
 </head>
@@ -31,7 +28,9 @@
                     <a href="/rules" class="nav-link site-nav-link{% if request.path.startswith('/rules') %} active{% endif %}"><i class="bi bi-funnel-fill site-nav-icon"></i>rules</a>
                     <a href="/presets" class="nav-link site-nav-link{% if request.path.startswith('/presets') %} active{% endif %}"><i class="bi bi-shield-fill site-nav-icon"></i>presets</a>
                     <a href="/lists" class="nav-link site-nav-link{% if request.path.startswith('/lists') %} active{% endif %}"><i class="bi bi-shield-check site-nav-icon"></i>lists</a>
+                    <a href="/blocklists" class="nav-link site-nav-link{% if request.path.startswith('/blocklists') %} active{% endif %}"><i class="bi bi-slash-circle site-nav-icon"></i>blocklists</a>
                     <a href="/training" class="nav-link site-nav-link{% if request.path.startswith('/training') %} active{% endif %}"><i class="bi bi-mortarboard-fill site-nav-icon"></i>training</a>
+                    <a href="/rspamd" class="nav-link site-nav-link{% if request.path.startswith('/rspamd') %} active{% endif %}"><i class="bi bi-cpu-fill site-nav-icon"></i>rspamd</a>
                     <a href="/logs" class="nav-link site-nav-link{% if request.path == '/logs' %} active{% endif %}"><i class="bi bi-file-text-fill site-nav-icon"></i>logs</a>
                     <a href="/accounts" class="nav-link site-nav-link{% if request.path.startswith('/accounts') %} active{% endif %}"><i class="bi bi-people-fill site-nav-icon"></i>accounts</a>
                     <a href="/config" class="nav-link site-nav-link{% if request.path == '/config' %} active{% endif %}"><i class="bi bi-gear-fill site-nav-icon"></i>config</a>
@@ -77,6 +76,11 @@
     </div>
     {% endif %}
     <div class="container-xl py-4 px-3 px-md-4">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+        <div class="alert alert-{{ category if category in ('success', 'danger', 'warning', 'info') else 'info' }} py-2 px-3 small mb-4" role="alert">{{ message }}</div>
+        {% endfor %}
+        {% endwith %}
         {% block content %}{% endblock %}
     </div>
     <div class="toast-container position-fixed bottom-0 end-0 p-3">
@@ -89,8 +93,7 @@
             <div class="toast-body" id="update-toast-body"></div>
         </div>
     </div>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/marked@17.0.5/lib/marked.umd.min.js"></script>
+    <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
     <script src="{{ url_for('static', filename='scripts/app.js') }}"></script>
     {% block scripts %}{% endblock %}
 </body>

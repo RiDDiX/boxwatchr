@@ -50,7 +50,7 @@
 {% endmacro %}
 
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title">{% if rule.id %}<i class="bi bi-pencil-fill page-title-icon"></i>Edit Rule{% else %}<i class="bi bi-plus-lg page-title-icon"></i>New Rule{% endif %}</h1>
+<h1 class="h4 fw-semibold mb-4 page-title">{% if rule.id %}<i class="bi bi-pencil-fill page-title-icon"></i>Edit Rule{% else %}<i class="bi bi-plus-lg page-title-icon"></i>New Rule{% endif %} <span class="badge text-bg-secondary fw-normal ms-2">{{ account_name }}</span></h1>
 
 {% if error %}
 <div class="alert alert-danger py-2 px-3 small mb-4">{{ error }}</div>
@@ -58,6 +58,7 @@
 
 <form method="post" action="{{ form_action }}">
 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+<input type="hidden" name="account_id" value="{{ resolved_account_id }}">
 
     <div class="card mb-3">
         <div class="card-body">
@@ -160,6 +161,7 @@
                         <option value="unflag" {% if a.type == "unflag" %}selected{% endif %}>Mark as unflagged</option>
                         <option value="learn_spam" {% if a.type == "learn_spam" %}selected{% endif %}>Submit to rspamd as spam</option>
                         <option value="learn_ham" {% if a.type == "learn_ham" %}selected{% endif %}>Submit to rspamd as ham</option>
+                        <option value="keep" {% if a.type == "keep" %}selected{% endif %}>Keep in place (stop processing)</option>
                     </select>
                     {% if folders %}
                     <select name="action_destination" class="form-select action-dest flex-grow-1{% if a.type != 'move' %} d-none{% endif %}"{% if a.type != 'move' %} disabled{% endif %}>
@@ -235,6 +237,7 @@
             <option value="unflag">Mark as unflagged</option>
             <option value="learn_spam">Submit to rspamd as spam</option>
             <option value="learn_ham">Submit to rspamd as ham</option>
+            <option value="keep">Keep in place (stop processing)</option>
         </select>
         {% if folders %}
         <select name="action_destination" class="form-select action-dest flex-grow-1 d-none" disabled>

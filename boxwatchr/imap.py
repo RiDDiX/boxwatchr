@@ -9,60 +9,52 @@ logger = get_logger("boxwatchr.imap")
 
 IDLE_TIMEOUT = 1740  # 29 minutes, RFC 2177 recommended maximum before server-side timeout (typically 30m)
 RESCAN_INTERVAL = 300  # 5 minutes
+_FOLDER_CACHE_TTL = 30.0
+HEADER_FETCH_BATCH = 200
 
-_stop_event = threading.Event()
-_reconnect_event = threading.Event()
+# Server responses that mean the credentials are wrong. Anything else a
+# login can fail with (throttling, maintenance, "try again later") is
+# treated as transient and retried with backoff.
+_AUTH_FAILURE_MARKERS = (
+    "authenticationfailed",
+    "invalid credentials",
+    "login failed",
+    "authentication failed",
+)
 
-_folder_list_cache = {"folders": [], "expires": 0.0, "fetching": False}
-_folder_list_lock = threading.Lock()
+_folder_cache = {}  # {account key: (expires, [folder names])}
+_folder_cache_lock = threading.Lock()
 
-def get_folder_list(account=None):
-    if account:
-        try:
-            client = connect(account=account)
-            try:
-                folders = sorted(name for flags, delimiter, name in client.list_folders())
-            finally:
-                client.logout()
-            return folders
-        except Exception as e:
-            logger.warning("Could not fetch IMAP folder list: %s", e)
-            return []
+def _account_key(account):
+    return account.get("id") or (account["host"], account["port"], account["username"])
 
-    with _folder_list_lock:
-        now = time.monotonic()
-        if _folder_list_cache["expires"] > now:
-            return _folder_list_cache["folders"]
-        if _folder_list_cache["fetching"]:
-            return _folder_list_cache["folders"]
-        _folder_list_cache["fetching"] = True
+def get_folder_list(account):
+    key = _account_key(account)
+    with _folder_cache_lock:
+        cached = _folder_cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return list(cached[1])
 
     try:
-        client = connect()
+        client = connect(account=account)
         try:
             folders = sorted(name for flags, delimiter, name in client.list_folders())
         finally:
             client.logout()
     except Exception as e:
         logger.warning("Could not fetch IMAP folder list: %s", e)
-        folders = []
+        return []
 
-    with _folder_list_lock:
-        _folder_list_cache["folders"] = folders
-        _folder_list_cache["expires"] = time.monotonic() + 10.0
-        _folder_list_cache["fetching"] = False
-
-    return folders
+    with _folder_cache_lock:
+        _folder_cache[key] = (time.monotonic() + _FOLDER_CACHE_TTL, folders)
+    return list(folders)
 
 class FatalImapError(Exception):
     pass
 
-def request_stop():
-    _stop_event.set()
-    _reconnect_event.set()
-
-def request_reconnect():
-    _reconnect_event.set()
+def is_auth_failure(error):
+    text = str(error).lower()
+    return any(marker in text for marker in _AUTH_FAILURE_MARKERS)
 
 def connect(tls_mode=None, account=None):
     if account:
@@ -94,33 +86,56 @@ def connect(tls_mode=None, account=None):
         )
         return client
     except LoginError as e:
-        logger.error("Authentication failed for %s: %s", username, e)
-        raise FatalImapError("Authentication failed") from e
+        if is_auth_failure(e):
+            logger.error("Authentication failed for %s: %s", username, e)
+            raise FatalImapError("Authentication failed: %s" % e) from e
+        logger.warning("Login for %s was refused, will retry: %s", username, e)
+        raise
     except Exception as e:
         logger.error("Failed to connect to IMAP server: %s", e)
         raise
 
-def select_folder(client, folder=None):
+def select_folder(client, folder=None, readonly=False):
     folder = folder or config.IMAP_FOLDER
-    logger.debug("Selecting folder: %s", folder)
+    logger.debug("Selecting folder: %s (readonly=%s)", folder, readonly)
     try:
-        info = client.select_folder(folder)
+        info = client.select_folder(folder, readonly=readonly)
         logger.debug("Folder %s selected: %s message(s)", folder, info.get(b"EXISTS", "?"))
+        return info
     except Exception as e:
         logger.error("Failed to select folder %s: %s", folder, e)
         raise
 
 def fetch_message(client, uid):
+    """Fetch one message. Returns the fetch response, or None when the
+    server didn't return that UID (expunged in the meantime)."""
     logger.debug("Fetching message UID %s (BODY.PEEK[] + SIZE + ENVELOPE)", uid)
     try:
         response = client.fetch([uid], ["BODY.PEEK[]", "RFC822.SIZE", "ENVELOPE"])
-        msg_data = response.get(uid, {})
-        size = msg_data.get(b"RFC822.SIZE", 0)
-        logger.debug("Fetched message UID %s: %s bytes", uid, size)
-        return response
     except Exception as e:
         logger.error("Failed to fetch message UID %s: %s", uid, e)
         raise
+    msg_data = response.get(uid)
+    if not msg_data:
+        logger.debug("UID %s missing from fetch response", uid)
+        return None
+    logger.debug("Fetched message UID %s: %s bytes", uid, msg_data.get(b"RFC822.SIZE", 0))
+    return response
+
+def fetch_headers(client, uids):
+    """Fetch envelope, size and header block (no body) for many UIDs."""
+    result = {}
+    uids = sorted(uids)
+    for start in range(0, len(uids), HEADER_FETCH_BATCH):
+        batch = uids[start:start + HEADER_FETCH_BATCH]
+        result.update(client.fetch(batch, ["BODY.PEEK[HEADER]", "RFC822.SIZE", "ENVELOPE"]))
+    return result
+
+def uid_exists(client, uid):
+    return bool(client.search(["UID", str(uid)]))
+
+def search_since(client, since_date):
+    return set(client.search(["SINCE", since_date]))
 
 def list_folder_names(client):
     logger.debug("Listing IMAP folders")
@@ -144,37 +159,60 @@ def get_existing_uids(client):
         logger.error("Failed to fetch existing UIDs: %s", e)
         raise
 
-def watch(callback, account=None, stop_event=None, reconnect_event=None, rescan_callback=None):
-    _stop = stop_event or _stop_event
-    _reconnect = reconnect_event or _reconnect_event
-    _reconnect.clear()
+def watch(client, known_uids, callback, account, stop_event, rescan_callback=None):
+    """Watch the selected folder on client until stop_event is set.
 
-    folder = account["folder"] if account else config.IMAP_FOLDER
-
-    client = connect(account=account)
-    select_folder(client, folder)
-    known_uids = get_existing_uids(client)
+    known_uids is the set of UIDs already handled. rescan_callback, if
+    given, runs every RESCAN_INTERVAL and returns the folder's current UID
+    set. Exceptions from the connection propagate so the caller reconnects.
+    """
+    folder = account["folder"]
     logger.info("Watching %s for new mail (%s existing messages)", folder, len(known_uids))
+    if client.has_capability("IDLE"):
+        logger.info("IMAP IDLE is supported, using push notifications")
+        _watch_idle(client, known_uids, callback, stop_event, rescan_callback)
+    else:
+        poll_interval = account["poll_interval"]
+        logger.warning("IMAP IDLE is not supported, falling back to polling every %s seconds", poll_interval)
+        _watch_poll(client, known_uids, callback, poll_interval, stop_event, rescan_callback)
 
-    try:
-        if client.has_capability("IDLE"):
-            logger.info("IMAP IDLE is supported, using push notifications")
-            _watch_idle(client, known_uids, callback, stop_event=_stop, reconnect_event=_reconnect, rescan_callback=rescan_callback)
-        else:
-            poll_interval = account["poll_interval"] if account else config.IMAP_POLL_INTERVAL
-            logger.warning("IMAP IDLE is not supported, falling back to polling every %s seconds", poll_interval)
-            _watch_poll(client, known_uids, callback, poll_interval=poll_interval, stop_event=_stop, reconnect_event=_reconnect)
-    finally:
+def _dispatch_new(client, known_uids, callback, stop_event=None):
+    current_uids = get_existing_uids(client)
+    new_uids = current_uids - known_uids
+    removed_uids = known_uids - current_uids
+
+    if removed_uids:
+        logger.debug("UIDs removed from folder since last check: %s", sorted(removed_uids))
+    if not new_uids:
+        logger.debug("No new messages")
+        return current_uids
+
+    logger.info("Detected %s new message(s): UIDs %s", len(new_uids), sorted(new_uids))
+    for uid in sorted(new_uids):
+        if stop_event is not None and stop_event.is_set():
+            # The rest is untracked, so the next startup scan picks it up.
+            break
+        # A fetch failure is a connection problem: let it propagate.
+        message = fetch_message(client, uid)
+        if message is None:
+            logger.info("UID %s disappeared before it could be fetched, skipping", uid)
+            continue
+        logger.debug("Dispatching callback for new message UID %s", uid)
         try:
-            client.logout()
-        except Exception:
-            pass
+            callback(client, uid, message)
+        except Exception as e:
+            # Not tracked in the database, so the next rescan retries it.
+            logger.error("Failed to process UID %s: %s", uid, e)
+    return current_uids
 
-def _watch_idle(client, known_uids, callback, stop_event=None, reconnect_event=None, rescan_callback=None):
-    _stop = stop_event or _stop_event
-    _reconnect = reconnect_event or _reconnect_event
+def _rescan(client, known_uids, rescan_callback):
+    logger.info("Running periodic rescan")
+    result = rescan_callback(client)
+    return result if isinstance(result, set) else known_uids
+
+def _watch_idle(client, known_uids, callback, stop_event, rescan_callback=None):
     last_rescan = time.monotonic()
-    while not _stop.is_set() and not _reconnect.is_set():
+    while not stop_event.is_set():
         idle_started = False
         try:
             logger.debug("Starting IDLE session (timeout=%ss)", IDLE_TIMEOUT)
@@ -185,7 +223,7 @@ def _watch_idle(client, known_uids, callback, stop_event=None, reconnect_event=N
             rescan_due = False
             deadline = time.monotonic() + IDLE_TIMEOUT
             while time.monotonic() < deadline:
-                if _stop.is_set() or _reconnect.is_set():
+                if stop_event.is_set():
                     break
                 if rescan_callback and time.monotonic() - last_rescan >= RESCAN_INTERVAL:
                     rescan_due = True
@@ -201,31 +239,16 @@ def _watch_idle(client, known_uids, callback, stop_event=None, reconnect_event=N
             if responses:
                 logger.debug("IDLE responses: %s", responses)
 
-            if _stop.is_set() or _reconnect.is_set():
+            if stop_event.is_set():
                 break
 
             if rescan_due:
-                logger.info("Running periodic rescan")
-                rescan_callback(client)
+                known_uids = _rescan(client, known_uids, rescan_callback)
                 last_rescan = time.monotonic()
                 continue
 
             if responses:
-                current_uids = get_existing_uids(client)
-                new_uids = current_uids - known_uids
-                removed_uids = known_uids - current_uids
-                known_uids = current_uids
-
-                if removed_uids:
-                    logger.debug("UIDs removed from folder since last check: %s", sorted(removed_uids))
-                if new_uids:
-                    logger.info("Detected %s new message(s): UIDs %s", len(new_uids), sorted(new_uids))
-                    for uid in new_uids:
-                        logger.debug("Dispatching callback for new message UID %s", uid)
-                        message = fetch_message(client, uid)
-                        callback(client, uid, message)
-                else:
-                    logger.debug("IDLE response received but no new messages (flags changed or expunge)")
+                known_uids = _dispatch_new(client, known_uids, callback, stop_event)
 
         except Exception as e:
             if idle_started:
@@ -236,36 +259,20 @@ def _watch_idle(client, known_uids, callback, stop_event=None, reconnect_event=N
             logger.warning("IDLE connection interrupted: %s", e)
             raise
 
-def _watch_poll(client, known_uids, callback, poll_interval=None, stop_event=None, reconnect_event=None):
-    _stop = stop_event or _stop_event
-    _reconnect = reconnect_event or _reconnect_event
-    interval = poll_interval if poll_interval is not None else config.IMAP_POLL_INTERVAL
-    while not _stop.is_set() and not _reconnect.is_set():
+def _watch_poll(client, known_uids, callback, poll_interval, stop_event, rescan_callback=None):
+    interval = poll_interval if poll_interval else config.IMAP_POLL_INTERVAL
+    last_rescan = time.monotonic()
+    while True:
+        logger.debug("Polling: waiting %s seconds", interval)
+        if stop_event.wait(interval):
+            break
         try:
-            logger.debug("Polling: sleeping %s seconds", interval)
-            time.sleep(interval)
-
-            if _stop.is_set() or _reconnect.is_set():
-                break
-
+            if rescan_callback and time.monotonic() - last_rescan >= RESCAN_INTERVAL:
+                known_uids = _rescan(client, known_uids, rescan_callback)
+                last_rescan = time.monotonic()
+                continue
             logger.debug("Polling for new messages")
-
-            current_uids = get_existing_uids(client)
-            new_uids = current_uids - known_uids
-            removed_uids = known_uids - current_uids
-            known_uids = current_uids
-
-            if removed_uids:
-                logger.debug("UIDs removed from folder since last poll: %s", sorted(removed_uids))
-            if new_uids:
-                logger.info("Detected %s new message(s): UIDs %s", len(new_uids), sorted(new_uids))
-                for uid in new_uids:
-                    logger.debug("Dispatching callback for new message UID %s", uid)
-                    message = fetch_message(client, uid)
-                    callback(client, uid, message)
-            else:
-                logger.debug("Poll complete: no new messages")
-
+            known_uids = _dispatch_new(client, known_uids, callback, stop_event)
         except Exception as e:
             logger.warning("Poll connection interrupted: %s", e)
             raise
@@ -359,5 +366,7 @@ def execute_action(client, action, uid, email_id=None):
         unflag_message(client, uid, email_id=email_id)
     elif action_type == "move":
         move_message(client, uid, dest, email_id=email_id)
+    elif action_type == "keep":
+        logger.debug("Keeping UID %s where it is", uid, extra={"email_id": email_id})
     else:
         logger.warning("Unknown action type %r for UID %s", action_type, uid, extra={"email_id": email_id})

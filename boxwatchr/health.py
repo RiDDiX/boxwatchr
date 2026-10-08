@@ -1,16 +1,12 @@
-import os
 import sys
-import signal
 import time
 import socket
 import threading
 import collections
 import requests
-from imapclient import IMAPClient
-from boxwatchr import config
-from boxwatchr.database import flush as flush_db, initialize as db_initialize, start_flusher as db_start_flusher, verify as db_verify, DB_PATH as _db_path
+from boxwatchr import config, crypto, rules, watchers
+from boxwatchr.database import initialize as db_initialize, start_flusher as db_start_flusher, verify as db_verify, DB_PATH as _db_path
 from boxwatchr import imap as _imap
-from boxwatchr.rules import load_rules as _load_rules
 from boxwatchr.logger import get_logger
 
 _CheckResult = collections.namedtuple("_CheckResult", ["ok", "reason", "fatal"])
@@ -18,11 +14,15 @@ _CheckResult = collections.namedtuple("_CheckResult", ["ok", "reason", "fatal"])
 logger = get_logger("boxwatchr.health")
 
 _MONITOR_INTERVAL = 60
-_RETRY_INTERVAL = 5
 _MAX_FAILURES = 10
 _STARTUP_CHECK_INTERVAL = 5
-_STARTUP_PER_SERVICE_TIMEOUT = 30
+_STARTUP_PER_SERVICE_TIMEOUT = 90
 _DIVIDER = "=" * 35
+
+# Set when the process should stop. The main thread polls it and does the
+# actual shutdown (stop watchers, flush, exit with exit_code).
+shutdown_event = threading.Event()
+exit_code = 0
 
 def _tcp_check(host, port):
     logger.debug("TCP check: connecting to %s:%s", host, port)
@@ -56,98 +56,7 @@ def _check_unbound():
     return _tcp_check("127.0.0.1", 5335)
 
 def _check_web():
-    return _tcp_check("127.0.0.1", 80)
-
-def _check_imap():
-    if not config.SETUP_COMPLETE or not config.IMAP_HOST:
-        return _CheckResult(True, "", False)
-    logger.debug("IMAP health check: connecting to %s:%s", config.IMAP_HOST, config.IMAP_PORT)
-    try:
-        _use_ssl = config.IMAP_TLS_MODE != "none" and config.IMAP_TLS_MODE != "starttls"
-        client = IMAPClient(config.IMAP_HOST, port=config.IMAP_PORT, ssl=_use_ssl, timeout=10)
-        if config.IMAP_TLS_MODE == "starttls":
-            client.starttls()
-    except Exception as e:
-        logger.debug("IMAP health check: connection failed: %s", e)
-        return _CheckResult(False, str(e), False)
-
-    try:
-        client.login(config.IMAP_USERNAME, config.IMAP_PASSWORD)
-    except Exception as e:
-        try:
-            client.logout()
-        except Exception:
-            pass
-        logger.debug("IMAP health check: authentication failed: %s", e)
-        return _CheckResult(False, "authentication failed: %s" % e, True)
-
-    try:
-        client.select_folder(config.IMAP_FOLDER)
-        client.logout()
-        logger.debug("IMAP health check: OK")
-        return _CheckResult(True, "", False)
-    except Exception:
-        reason = "folder %r does not exist on the server" % config.IMAP_FOLDER
-        try:
-            folders = client.list_folders()
-            names = sorted(f[2] for f in folders)
-            reason += ". We found these folders:\n" + "\n".join("- %s" % n for n in names)
-        except Exception:
-            pass
-        try:
-            client.logout()
-        except Exception:
-            pass
-        logger.debug("IMAP health check: folder check failed for %r", config.IMAP_FOLDER)
-        return _CheckResult(False, reason, True)
-
-def _check_imap_account(account):
-    """Health check for a specific account."""
-    host = account["host"]
-    port = account["port"]
-    tls_mode = account.get("tls_mode", "ssl")
-    username = account["username"]
-    password = account["password"]
-    folder = account["folder"]
-
-    logger.debug("[%s] IMAP health check: connecting to %s:%s", account["name"], host, port)
-    try:
-        use_ssl = tls_mode not in ("none", "starttls")
-        client = IMAPClient(host, port=port, ssl=use_ssl, timeout=10)
-        if tls_mode == "starttls":
-            client.starttls()
-    except Exception as e:
-        logger.debug("[%s] IMAP health check: connection failed: %s", account["name"], e)
-        return _CheckResult(False, str(e), False)
-
-    try:
-        client.login(username, password)
-    except Exception as e:
-        try:
-            client.logout()
-        except Exception:
-            pass
-        logger.debug("[%s] IMAP health check: authentication failed", account["name"])
-        return _CheckResult(False, "authentication failed: %s" % e, True)
-
-    try:
-        client.select_folder(folder)
-        client.logout()
-        logger.debug("[%s] IMAP health check: OK", account["name"])
-        return _CheckResult(True, "", False)
-    except Exception:
-        reason = "folder %r does not exist on the server" % folder
-        try:
-            folders = client.list_folders()
-            names = sorted(f[2] for f in folders)
-            reason += ". We found these folders:\n" + "\n".join("- %s" % n for n in names)
-        except Exception:
-            pass
-        try:
-            client.logout()
-        except Exception:
-            pass
-        return _CheckResult(False, reason, True)
+    return _tcp_check("127.0.0.1", config.WEB_PORT)
 
 def initialize_database():
     print(_DIVIDER, flush=True)
@@ -162,30 +71,25 @@ def initialize_database():
         db_verify()
     except Exception as e:
         logger.error("Fatal: database initialization failed: %s\n\nShutting down.", e)
-        fatal_shutdown()
+        fatal_shutdown(1)
 
     logger.info("Database ready.")
     print(flush=True)
 
-def fatal_shutdown():
-    flush_db()
-    os.kill(os.getpid(), signal.SIGTERM)
-    sys.exit(2)
+def request_shutdown():
+    # Safe for a signal handler: only sets the event.
+    shutdown_event.set()
 
-def load_rules_startup():
-    print(_DIVIDER, flush=True)
-    print("Loading rules...", flush=True)
-    print(_DIVIDER, flush=True)
-
-    try:
-        loaded_rules = _load_rules()
-    except Exception as e:
-        logger.error("Fatal: could not load rules: %s\n\nShutting down.", e)
-        fatal_shutdown()
-
-    logger.info("Loaded %s valid rule(s)", len(loaded_rules))
-    print(flush=True)
-    return loaded_rules
+def fatal_shutdown(code=1):
+    """Stop the process with exit code `code`. Works from any thread: it
+    records the code and wakes the main thread, which stops the watchers,
+    flushes the database and exits. Called on the main thread it raises
+    SystemExit right away so startup stops where it is."""
+    global exit_code
+    exit_code = code
+    shutdown_event.set()
+    if threading.current_thread() is threading.main_thread():
+        sys.exit(code)
 
 _STARTUP_SERVICES = [
     ("Unbound", _check_unbound),
@@ -204,6 +108,8 @@ def start_services_sequentially():
         last_reason = ""
 
         while time.monotonic() < deadline:
+            if shutdown_event.is_set():
+                return
             result = check_fn()
             if result.ok:
                 ready = True
@@ -213,7 +119,7 @@ def start_services_sequentially():
                     "Fatal: %s service failed to start: %s\n\nShutting down.",
                     name, result.reason
                 )
-                fatal_shutdown()
+                fatal_shutdown(1)
             last_reason = result.reason
             logger.debug("Waiting for %s to be ready...", name)
             time.sleep(_STARTUP_CHECK_INTERVAL)
@@ -229,160 +135,72 @@ def start_services_sequentially():
                     "Fatal: %s service did not start within %ds.\n\nShutting down.",
                     name, _STARTUP_PER_SERVICE_TIMEOUT
                 )
-            fatal_shutdown()
+            fatal_shutdown(1)
 
         logger.info("%s service is up and ready.", name)
         print(flush=True)
 
-def start_imap(loaded_rules):
-    """Legacy single-account IMAP start. Used when config globals are populated."""
-    print(_DIVIDER, flush=True)
-    print("Starting: IMAP service...", flush=True)
-    print(_DIVIDER, flush=True)
-
-    deadline = time.monotonic() + _STARTUP_PER_SERVICE_TIMEOUT
-    client = None
-    last_reason = ""
-
-    while time.monotonic() < deadline:
-        logger.debug("Attempting IMAP connection to %s:%s", config.IMAP_HOST, config.IMAP_PORT)
-        try:
-            client = _imap.connect()
-        except _imap.FatalImapError as e:
-            logger.error("Fatal: IMAP authentication failed: %s\n\nShutting down.", e)
-            fatal_shutdown()
-        except Exception as e:
-            last_reason = str(e)
-            logger.debug("IMAP connection attempt failed: %s", e)
-            time.sleep(_STARTUP_CHECK_INTERVAL)
-            continue
-
-        logger.info("Connected to %s:%s as %s", config.IMAP_HOST, config.IMAP_PORT, config.IMAP_USERNAME)
-        break
-    else:
-        logger.error(
-            "Fatal: IMAP service did not start within %ds: %s\n\nShutting down.",
-            _STARTUP_PER_SERVICE_TIMEOUT, last_reason
-        )
-        fatal_shutdown()
-
-    try:
-        try:
-            folder_names = _imap.list_folder_names(client)
-        except Exception as e:
-            logger.error("Fatal: Could not list IMAP folders: %s\n\nShutting down.", e)
-            fatal_shutdown()
-
-        folder_set = set(folder_names)
-        folder_list = "\n".join("- %s" % f for f in folder_names)
-        logger.debug("Found %s IMAP folder(s): %s", len(folder_names), ", ".join(sorted(folder_names)))
-
-        if config.IMAP_FOLDER not in folder_set:
-            logger.error(
-                "Fatal: Watched folder %r does not exist on the server. We found these folders:\n%s\n\nShutting down.",
-                config.IMAP_FOLDER, folder_list
-            )
-            fatal_shutdown()
-
-        logger.debug("Watched folder %r verified on server", config.IMAP_FOLDER)
-
-        destinations = {
-            action["destination"]
-            for rule in loaded_rules
-            for action in rule["actions"]
-            if action["type"] == "move"
-        }
-        logger.debug(
-            "Verifying %s rule move destination(s): %s",
-            len(destinations), ", ".join(sorted(destinations)) if destinations else "none"
-        )
-        missing = [d for d in sorted(destinations) if d not in folder_set]
-        if missing:
-            logger.error(
-                "Fatal: Rule destination folder(s) not found on the server: %s\n\nWe found these folders:\n%s\n\nShutting down.",
-                ", ".join(missing), folder_list
-            )
-            fatal_shutdown()
-
-        logger.info("All IMAP folders verified on server")
-
-    finally:
-        try:
-            client.logout()
-        except Exception:
-            pass
-
-    logger.info("IMAP service is up and ready.")
-    print(flush=True)
-
-
-def start_imap_for_account(account, loaded_rules):
-    """Verify IMAP connectivity and folder existence for a specific account."""
+def start_imap_for_account(account):
+    """Check IMAP login and folders for one account before its watcher
+    starts. Returns False when the watcher should not start; the failure
+    is recorded in the watcher status and retried later. Problems that
+    can go away on their own only log a warning, the watcher retries
+    those with backoff."""
     acct_name = account["name"]
     print(_DIVIDER, flush=True)
     print("Starting: IMAP for [%s]..." % acct_name, flush=True)
     print(_DIVIDER, flush=True)
 
-    deadline = time.monotonic() + _STARTUP_PER_SERVICE_TIMEOUT
-    client = None
-    last_reason = ""
+    if not account["password"] and crypto.key_missing():
+        logger.error("[%s] The encryption key is missing, so the IMAP password can't be read. Skipping this account.", acct_name)
+        watchers.mark_failed(account, "auth_failed", "encryption key missing")
+        print(flush=True)
+        return False
 
-    while time.monotonic() < deadline:
-        logger.debug("[%s] Attempting IMAP connection to %s:%s", acct_name, account["host"], account["port"])
-        try:
-            client = _imap.connect(account=account)
-        except _imap.FatalImapError as e:
-            logger.error("[%s] Fatal: IMAP authentication failed: %s\n\nShutting down.", acct_name, e)
-            fatal_shutdown()
-        except Exception as e:
-            last_reason = str(e)
-            logger.debug("[%s] IMAP connection attempt failed: %s", acct_name, e)
-            time.sleep(_STARTUP_CHECK_INTERVAL)
-            continue
-
-        logger.info("[%s] Connected to %s:%s as %s", acct_name, account["host"], account["port"], account["username"])
-        break
-    else:
+    logger.debug("[%s] Attempting IMAP connection to %s:%s", acct_name, account["host"], account["port"])
+    try:
+        client = _imap.connect(account=account)
+    except _imap.FatalImapError as e:
         logger.error(
-            "[%s] Fatal: IMAP did not connect within %ds: %s\n\nShutting down.",
-            acct_name, _STARTUP_PER_SERVICE_TIMEOUT, last_reason
+            "[%s] IMAP authentication failed: %s. Skipping this account until its settings change "
+            "(or retrying every %s minutes).", acct_name, e, watchers.AUTH_RETRY_INTERVAL // 60
         )
-        fatal_shutdown()
+        watchers.mark_failed(account, "auth_failed", str(e))
+        print(flush=True)
+        return False
+    except Exception as e:
+        logger.warning("[%s] Could not connect to IMAP yet (%s); the watcher will keep retrying", acct_name, e)
+        print(flush=True)
+        return True
+
+    logger.info("[%s] Connected to %s:%s as %s", acct_name, account["host"], account["port"], account["username"])
 
     try:
-        try:
-            folder_names = _imap.list_folder_names(client)
-        except Exception as e:
-            logger.error("[%s] Fatal: Could not list IMAP folders: %s\n\nShutting down.", acct_name, e)
-            fatal_shutdown()
-
-        folder_set = set(folder_names)
+        folder_names = _imap.list_folder_names(client)
         folder_list = "\n".join("- %s" % f for f in folder_names)
         logger.debug("[%s] Found %s IMAP folder(s)", acct_name, len(folder_names))
 
-        if account["folder"] not in folder_set:
+        if account["folder"] not in folder_names:
             logger.error(
-                "[%s] Fatal: Watched folder %r does not exist on the server. We found these folders:\n%s\n\nShutting down.",
+                "[%s] Watched folder %r does not exist on the server. We found these folders:\n%s\n\nSkipping this account.",
                 acct_name, account["folder"], folder_list
             )
-            fatal_shutdown()
+            watchers.mark_failed(
+                account, "stopped", "watched folder %r not found on the server" % account["folder"], config_error=True
+            )
+            return False
 
-        destinations = {
-            action["destination"]
-            for rule in loaded_rules
-            for action in rule["actions"]
-            if action["type"] == "move"
-        }
-        missing = [d for d in sorted(destinations) if d not in folder_set]
+        missing = rules.refresh_missing_destinations(account["id"], folder_names)
         if missing:
-            logger.error(
-                "[%s] Fatal: Rule destination folder(s) not found: %s\n\nWe found these folders:\n%s\n\nShutting down.",
+            logger.warning(
+                "[%s] Rule destination folder(s) not found: %s\n\nWe found these folders:\n%s\n\n"
+                "Rules that move mail there are skipped until the folders exist.",
                 acct_name, ", ".join(missing), folder_list
             )
-            fatal_shutdown()
-
-        logger.info("[%s] All IMAP folders verified on server", acct_name)
-
+        else:
+            logger.info("[%s] All IMAP folders verified on server", acct_name)
+    except Exception as e:
+        logger.warning("[%s] Could not check IMAP folders (%s); the watcher will retry", acct_name, e)
     finally:
         try:
             client.logout()
@@ -391,7 +209,10 @@ def start_imap_for_account(account, loaded_rules):
 
     logger.info("[%s] IMAP service is up and ready.", acct_name)
     print(flush=True)
+    return True
 
+# Only these count towards a shutdown. The web check is informational.
+_CORE_SERVICES = ("rspamd", "redis", "unbound")
 
 def service_check():
     logger.debug("Running service health check")
@@ -404,9 +225,6 @@ def service_check():
     failed = []
     for name, fn in checks.items():
         result = fn()
-        if result.fatal:
-            logger.error("Fatal service failure (%s): %s. Shutting down.", name, result.reason)
-            fatal_shutdown()
         if not result.ok:
             failed.append(name)
     if failed:
@@ -415,37 +233,32 @@ def service_check():
         logger.debug("All services healthy")
     return failed
 
-def wait_for_services():
-    logger.info("Waiting for all services to recover...")
-    while True:
-        failed = service_check()
-        if not failed:
-            logger.info("All services recovered")
-            return
-        time.sleep(_RETRY_INTERVAL)
-
 def _monitor_loop():
     consecutive_failures = 0
-    while True:
-        time.sleep(_MONITOR_INTERVAL)
+    while not shutdown_event.wait(_MONITOR_INTERVAL):
         logger.debug("Health monitor: running periodic service check")
-        failed = service_check()
+        try:
+            watchers.ensure_alive()
+        except Exception as e:
+            logger.error("Health monitor: could not check account watchers: %s", e)
+        failed = [name for name in service_check() if name in _CORE_SERVICES]
         if not failed:
             if consecutive_failures > 0:
                 logger.info("All services recovered after %s failure(s)", consecutive_failures)
             consecutive_failures = 0
-        else:
-            consecutive_failures += 1
-            logger.warning(
-                "Services not yet available, retrying (%s/%s)",
-                consecutive_failures, _MAX_FAILURES
+            continue
+        consecutive_failures += 1
+        logger.warning(
+            "Services not yet available, retrying (%s/%s)",
+            consecutive_failures, _MAX_FAILURES
+        )
+        if consecutive_failures >= _MAX_FAILURES:
+            logger.error(
+                "Services have been unavailable for too long. Still failing: %s. Shutting down.",
+                ", ".join(failed)
             )
-            if consecutive_failures >= _MAX_FAILURES:
-                logger.error(
-                    "Services have been unavailable for too long. Still failing: %s. Shutting down.",
-                    ", ".join(failed)
-                )
-                fatal_shutdown()
+            fatal_shutdown(1)
+            return
 
 def start_monitor():
     t = threading.Thread(target=_monitor_loop, daemon=True, name="health-monitor")

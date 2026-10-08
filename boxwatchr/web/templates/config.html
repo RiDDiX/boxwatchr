@@ -22,7 +22,7 @@
                 <div class="col-12 col-md-4">
                     <label class="form-label">Log Retention (days)</label>
                     <input type="number" name="db_prune_days" class="form-control" value="{{ db_prune_days }}" min="0">
-                    <div class="form-text">Delete log entries older than this many days. 0 keeps everything.</div>
+                    <div class="form-text">Delete log entries and email records older than this many days. 0 keeps everything.</div>
                 </div>
                 <div class="col-12 col-md-4">
                     <label class="form-label">Dry Run</label>
@@ -47,10 +47,17 @@
         <div class="card-body">
             <h2 class="card-subtitle">Security</h2>
             <div class="row g-3">
+                {% if has_password %}
                 <div class="col-12 col-md-6">
-                    <label class="form-label">Web Password</label>
+                    <label class="form-label">Current Password</label>
+                    <input type="password" name="current_password" class="form-control" autocomplete="current-password">
+                    <div class="form-text">Required to change or remove the password.</div>
+                </div>
+                {% endif %}
+                <div class="col-12 col-md-6">
+                    <label class="form-label">{% if has_password %}New {% endif %}Web Password</label>
                     <input type="password" name="web_password" class="form-control" autocomplete="new-password" placeholder="Leave blank to keep current password">
-                    <div class="form-text">Changing the password will end your current session.</div>
+                    <div class="form-text">Changing the password signs out every open session.</div>
                 </div>
                 {% if has_password %}
                 <div class="col-12">

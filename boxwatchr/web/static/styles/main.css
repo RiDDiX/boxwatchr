@@ -203,6 +203,7 @@
 .update-toast-notes {
     max-height: 25vh;
     overflow-y: auto;
+    white-space: pre-wrap;
 }
 
 .update-toast-notes h2 {
@@ -614,4 +615,7 @@ pre {
     .action-forms .btn {
         width: 100%;
     }
+}
+.training-folder {
+    max-width: 320px;
 }

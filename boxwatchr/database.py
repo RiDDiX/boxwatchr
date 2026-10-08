@@ -1,8 +1,6 @@
 import hashlib
 import sqlite3
 import os
-import signal
-import sys
 import uuid
 import time
 import json
@@ -15,16 +13,18 @@ from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.database")
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "boxwatchr.db")
+DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 4
+CURRENT_VERSION = 7
 
 _log_queue = collections.deque()
 _email_queue = collections.deque()
 _email_update_queue = collections.deque()
 _queue_lock = threading.Lock()
 _flusher_lock = threading.Lock()
+_flush_run_lock = threading.Lock()
 _flusher_started = False
+_FORCE_FLUSH_INTERVAL = 5.0
 _last_prune_time = 0.0
 _PRUNE_INTERVAL = 3600.0
 _processing_count = 0
@@ -67,6 +67,23 @@ def _get_version(conn):
 def _set_version(conn, version):
     conn.execute(f"PRAGMA user_version = {version}")
 
+@contextmanager
+def _transaction(conn):
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+def _add_column(conn, table, column, declaration):
+    # ALTER TABLE has no IF NOT EXISTS, so check first to keep migrations
+    # safe to re-run after a partial failure.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+    if column not in cols:
+        conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, declaration))
+
 def compute_content_hash(sender, subject, date_received, recipients):
     parts = "|".join([
         (sender or "").lower(),
@@ -76,9 +93,15 @@ def compute_content_hash(sender, subject, date_received, recipients):
     ])
     return hashlib.sha256(parts.encode("utf-8")).hexdigest()
 
+def compute_dedup_hash(message_id, sender, subject, date_received, recipients):
+    # Stored rows keep the hash they were written with.
+    if message_id:
+        return hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    return compute_content_hash(sender, subject, date_received, recipients)
+
 def _migrate_v1_to_v2(conn):
     logger.info("Migrating database schema from v1 to v2 (adding content_hash)")
-    conn.execute("ALTER TABLE emails ADD COLUMN content_hash TEXT")
+    _add_column(conn, "emails", "content_hash", "TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_emails_content_hash ON emails (content_hash)")
     rows = conn.execute(
         "SELECT id, sender, subject, date_received, recipients FROM emails WHERE content_hash IS NULL"
@@ -91,9 +114,9 @@ def _migrate_v1_to_v2(conn):
 
 def _migrate_v2_to_v3(conn):
     logger.info("Migrating database schema from v2 to v3 (multi-account + presets)")
-    conn.execute("ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
-    conn.execute("ALTER TABLE rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
-    conn.execute("ALTER TABLE rules ADD COLUMN preset_id TEXT")
+    _add_column(conn, "accounts", "enabled", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "rules", "enabled", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "rules", "preset_id", "TEXT")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS presets (
             id           TEXT PRIMARY KEY,
@@ -121,8 +144,8 @@ def _migrate_v2_to_v3(conn):
 
 def _migrate_v3_to_v4(conn):
     logger.info("Migrating database schema from v3 to v4 (rspamd action and symbols, account lists)")
-    conn.execute("ALTER TABLE emails ADD COLUMN rspamd_action TEXT")
-    conn.execute("ALTER TABLE emails ADD COLUMN rspamd_symbols TEXT NOT NULL DEFAULT '[]'")
+    _add_column(conn, "emails", "rspamd_action", "TEXT")
+    _add_column(conn, "emails", "rspamd_symbols", "TEXT NOT NULL DEFAULT '[]'")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS account_lists (
             account_id TEXT NOT NULL REFERENCES accounts(id),
@@ -134,8 +157,95 @@ def _migrate_v3_to_v4(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_account_lists_kind ON account_lists (account_id, kind)")
     logger.info("Migration v3 to v4 complete")
 
+# Shared by _create_schema and the v4 -> v5 migration so both end up with
+# the same shape.
+_V5_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS folder_state (
+        account_id  TEXT NOT NULL REFERENCES accounts(id),
+        folder      TEXT NOT NULL,
+        uidvalidity INTEGER,
+        PRIMARY KEY (account_id, folder)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS blocklist_sources (
+        id              TEXT PRIMARY KEY,
+        name            TEXT NOT NULL,
+        url             TEXT NOT NULL,
+        kind            TEXT NOT NULL CHECK(kind IN ('domain','sender')),
+        format          TEXT NOT NULL DEFAULT 'plain',
+        enabled         INTEGER NOT NULL DEFAULT 1,
+        refresh_hours   INTEGER NOT NULL DEFAULT 24,
+        last_fetched_at TEXT,
+        last_status     TEXT,
+        entry_count     INTEGER NOT NULL DEFAULT 0,
+        built_in        INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS blocklist_entries (
+        source_id TEXT NOT NULL REFERENCES blocklist_sources(id) ON DELETE CASCADE,
+        value     TEXT NOT NULL,
+        PRIMARY KEY (source_id, value)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_blocklist_entries_value ON blocklist_entries (value)",
+    "CREATE INDEX IF NOT EXISTS idx_emails_account_folder ON emails (account_id, folder)",
+    "CREATE INDEX IF NOT EXISTS idx_emails_account_processed ON emails (account_id, processed)",
+    "CREATE INDEX IF NOT EXISTS idx_logs_email_id ON logs (email_id)",
+    "CREATE INDEX IF NOT EXISTS idx_logs_logged_at ON logs (logged_at)",
+]
+
+def _migrate_v4_to_v5(conn):
+    logger.info("Migrating database schema from v4 to v5 (indexes, UIDVALIDITY, retry count, blocklists)")
+    _add_column(conn, "emails", "uidvalidity", "INTEGER")
+    _add_column(conn, "emails", "retry_count", "INTEGER NOT NULL DEFAULT 0")
+    for statement in _V5_STATEMENTS:
+        conn.execute(statement)
+    logger.info("Migration v4 to v5 complete")
+
+def _apply_v6(conn):
+    # Conditional GET state and the last error per feed.
+    _add_column(conn, "blocklist_sources", "etag", "TEXT")
+    _add_column(conn, "blocklist_sources", "last_modified", "TEXT")
+    _add_column(conn, "blocklist_sources", "last_error", "TEXT")
+    from boxwatchr.blocklists import seed_builtin_sources
+    seed_builtin_sources(conn)
+
+def _migrate_v5_to_v6(conn):
+    logger.info("Migrating database schema from v5 to v6 (blocklist feed state, built-in feeds)")
+    _apply_v6(conn)
+    logger.info("Migration v5 to v6 complete")
+
+def _apply_v7(conn):
+    # Set once the first scan of a folder is done, so the new-account
+    # baseline never runs twice.
+    _add_column(conn, "folder_state", "baseline_done", "INTEGER NOT NULL DEFAULT 0")
+
+def _migrate_v6_to_v7(conn):
+    logger.info("Migrating database schema from v6 to v7 (baseline flag per folder)")
+    _apply_v7(conn)
+    # Every folder already stored is past its first scan.
+    conn.execute("UPDATE folder_state SET baseline_done = 1")
+    conn.execute(
+        "INSERT INTO folder_state (account_id, folder, baseline_done)"
+        " SELECT DISTINCT account_id, folder, 1 FROM emails WHERE account_id IN (SELECT id FROM accounts)"
+        " ON CONFLICT(account_id, folder) DO UPDATE SET baseline_done = 1"
+    )
+    logger.info("Migration v6 to v7 complete")
+
+_MIGRATIONS = [
+    (2, _migrate_v1_to_v2),
+    (3, _migrate_v2_to_v3),
+    (4, _migrate_v3_to_v4),
+    (5, _migrate_v4_to_v5),
+    (6, _migrate_v5_to_v6),
+    (7, _migrate_v6_to_v7),
+]
+
 def _create_schema(conn):
-    logger.info("Creating database schema (v2)")
+    logger.info("Creating database schema (v%s)", CURRENT_VERSION)
 
     conn.execute("""
         CREATE TABLE accounts (
@@ -196,6 +306,8 @@ def _create_schema(conn):
             message_id TEXT,
             rspamd_learned TEXT,
             content_hash TEXT,
+            uidvalidity INTEGER,
+            retry_count INTEGER NOT NULL DEFAULT 0,
             UNIQUE(uid, folder, account_id)
         )
     """)
@@ -260,10 +372,16 @@ def _create_schema(conn):
     conn.execute("CREATE INDEX idx_account_lists_kind ON account_lists (account_id, kind)")
     logger.debug("Account lists table created")
 
+    for statement in _V5_STATEMENTS:
+        conn.execute(statement)
+    _apply_v6(conn)
+    _apply_v7(conn)
+    logger.debug("Folder state and blocklist tables created")
+
     from boxwatchr.presets import seed_presets
     seed_presets(conn)
 
-    logger.info("Database schema v4 created")
+    logger.info("Database schema v%s created", CURRENT_VERSION)
 
 def initialize():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -284,23 +402,20 @@ def initialize():
                 raise RuntimeError("Database version is newer than the application supports")
 
             if current_version == 0:
-                _create_schema(conn)
-                _set_version(conn, CURRENT_VERSION)
-                conn.commit()
+                with _transaction(conn):
+                    _create_schema(conn)
+                    _set_version(conn, CURRENT_VERSION)
                 logger.info("Database initialized at version %s", CURRENT_VERSION)
                 return
 
-            if current_version < 2:
-                _migrate_v1_to_v2(conn)
+            # One transaction per step, so a failed step rolls back cleanly
+            # and the earlier steps stay applied.
+            for version, migrate in _MIGRATIONS:
+                if current_version < version:
+                    with _transaction(conn):
+                        migrate(conn)
+                        _set_version(conn, version)
 
-            if current_version < 3:
-                _migrate_v2_to_v3(conn)
-
-            if current_version < 4:
-                _migrate_v3_to_v4(conn)
-
-            _set_version(conn, CURRENT_VERSION)
-            conn.commit()
             logger.info("Database migrated to version %s", CURRENT_VERSION)
 
     except sqlite3.Error as e:
@@ -314,7 +429,7 @@ def get_config(key, default=None):
             return row["value"] if row else default
     except sqlite3.Error as e:
         logger.error("Failed to read config key %r: %s", key, e)
-        return default
+        raise
 
 def set_config(key, value):
     try:
@@ -346,7 +461,7 @@ def bulk_set_config(items_dict):
 def get_first_account():
     try:
         with _db() as conn:
-            return conn.execute("SELECT * FROM accounts LIMIT 1").fetchone()
+            return conn.execute("SELECT * FROM accounts ORDER BY created_at, rowid LIMIT 1").fetchone()
     except sqlite3.Error as e:
         logger.error("Failed to fetch account: %s", e)
         return None
@@ -383,7 +498,7 @@ def get_rules(account_id):
             return rows
     except sqlite3.Error as e:
         logger.error("Failed to fetch rules for account %s: %s", account_id, e)
-        return []
+        raise
 
 def get_rule(rule_id):
     try:
@@ -499,17 +614,22 @@ def start_flusher():
     logger.debug("Database flusher thread started (interval=0.25s)")
 
 def _flush_loop():
-    global _flush_failures
+    last_flush = time.monotonic()
     while True:
         time.sleep(0.25)
-        _flush()
+        # Busy multi-account setups can keep the processing gate closed
+        # for a long time, so force a flush every few seconds anyway.
+        force = time.monotonic() - last_flush >= _FORCE_FLUSH_INTERVAL
+        if _flush(force=force):
+            last_flush = time.monotonic()
         if _flush_failures >= _MAX_FLUSH_FAILURES:
             logger.error(
                 "Database flush has failed %s times in a row. Shutting down.",
                 _flush_failures
             )
-            os.kill(os.getpid(), signal.SIGTERM)
-            sys.exit(2)
+            from boxwatchr import health
+            health.fatal_shutdown(1)
+            return
 
 def _maybe_prune(conn):
     global _last_prune_time
@@ -520,196 +640,232 @@ def _maybe_prune(conn):
         return
     _last_prune_time = now
     cutoff = (datetime.now(timezone.utc) - timedelta(days=config.DB_PRUNE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
-    result = conn.execute("DELETE FROM logs WHERE logged_at < ?", (cutoff,))
-    if result.rowcount > 0:
-        logger.info("Pruned %s log entries older than %s days", result.rowcount, config.DB_PRUNE_DAYS)
+    logs_deleted = conn.execute("DELETE FROM logs WHERE logged_at < ?", (cutoff,)).rowcount
+    conn.execute(
+        "UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE processed_at < ?)",
+        (cutoff,)
+    )
+    emails_deleted = conn.execute("DELETE FROM emails WHERE processed_at < ?", (cutoff,)).rowcount
+    if logs_deleted > 0 or emails_deleted > 0:
+        logger.info(
+            "Pruned %s log entries and %s email record(s) older than %s days",
+            logs_deleted, emails_deleted, config.DB_PRUNE_DAYS
+        )
 
-def _flush():
-    global _flush_failures
-    with _processing_lock:
-        if _processing_count > 0:
-            return
+_INSERT_EMAIL_SQL = """
+    INSERT INTO emails (
+        id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
+        spam_score, rspamd_action, rspamd_symbols, rule_matched, actions, history, raw_headers, attachments,
+        processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash,
+        uidvalidity, retry_count
+    ) VALUES (
+        :id, :account_id, :uid, :folder, :sender, :recipients, :subject, :date_received, :message_size,
+        :spam_score, :rspamd_action, :rspamd_symbols, :rule_matched, :actions, :history, :raw_headers, :attachments,
+        :processed, :processed_at, :processed_notes, :message_id, :rspamd_learned, :content_hash,
+        :uidvalidity, :retry_count
+    )
+    ON CONFLICT(uid, folder, account_id) DO UPDATE SET
+        sender = excluded.sender,
+        recipients = excluded.recipients,
+        subject = excluded.subject,
+        date_received = excluded.date_received,
+        message_size = excluded.message_size,
+        spam_score = excluded.spam_score,
+        rspamd_action = excluded.rspamd_action,
+        rspamd_symbols = excluded.rspamd_symbols,
+        rule_matched = excluded.rule_matched,
+        actions = excluded.actions,
+        history = excluded.history,
+        raw_headers = excluded.raw_headers,
+        attachments = excluded.attachments,
+        processed = excluded.processed,
+        processed_at = excluded.processed_at,
+        processed_notes = excluded.processed_notes,
+        message_id = excluded.message_id,
+        rspamd_learned = excluded.rspamd_learned,
+        content_hash = excluded.content_hash,
+        uidvalidity = excluded.uidvalidity,
+        retry_count = excluded.retry_count
+"""
 
+# history and the rspamd / retry fields are optional: COALESCE keeps the
+# stored value when the queued one is None.
+_UPDATE_EMAIL_SQL = """
+    UPDATE emails SET
+        rule_matched = :rule_matched,
+        actions = :actions,
+        processed = :processed,
+        processed_at = :processed_at,
+        processed_notes = :processed_notes,
+        history = COALESCE(:history, history),
+        rspamd_learned = COALESCE(:rspamd_learned, rspamd_learned),
+        spam_score = COALESCE(:spam_score, spam_score),
+        rspamd_action = COALESCE(:rspamd_action, rspamd_action),
+        rspamd_symbols = COALESCE(:rspamd_symbols, rspamd_symbols),
+        retry_count = COALESCE(:retry_count, retry_count)
+    WHERE id = :id
+"""
+
+def _requeue(emails_batch, logs_batch, updates_batch):
     with _queue_lock:
-        if not _log_queue and not _email_queue and not _email_update_queue:
-            return
-        emails_batch = list(_email_queue)
-        logs_batch = list(_log_queue)
-        updates_batch = list(_email_update_queue)
-        _email_queue.clear()
-        _log_queue.clear()
-        _email_update_queue.clear()
+        for item in reversed(emails_batch):
+            _email_queue.appendleft(item)
+        for item in reversed(logs_batch):
+            _log_queue.appendleft(item)
+        for item in reversed(updates_batch):
+            _email_update_queue.appendleft(item)
 
-    if emails_batch or updates_batch:
-        logger.debug(
-            "Flushing DB queues: %s email(s), %s update(s), %s log(s)",
-            len(emails_batch), len(updates_batch), len(logs_batch)
-        )
+def _flush(force=False):
+    """Write the queued rows. Returns False when skipped because an email
+    is being processed and force is not set."""
+    global _flush_failures
+    with _flush_run_lock:
+        # Take the snapshot while holding the processing lock, so a thread
+        # that starts processing right after the check can't get logs for
+        # an email row it hasn't queued yet into this batch.
+        with _processing_lock:
+            busy = _processing_count > 0
+            if busy and not force:
+                return False
+            with _queue_lock:
+                if not _log_queue and not _email_queue and not _email_update_queue:
+                    return True
+                emails_batch = list(_email_queue)
+                logs_batch = list(_log_queue)
+                updates_batch = list(_email_update_queue)
+                _email_queue.clear()
+                _log_queue.clear()
+                _email_update_queue.clear()
 
-    try:
-        conn = get_connection()
-    except sqlite3.Error as e:
-        _flush_failures += 1
-        logger.error(
-            "Failed to open database connection for flush: %s (%s/%s consecutive failures)",
-            e, _flush_failures, _MAX_FLUSH_FAILURES
-        )
-        with _queue_lock:
-            for item in reversed(emails_batch):
-                _email_queue.appendleft(item)
-            for item in reversed(logs_batch):
-                _log_queue.appendleft(item)
-            for item in reversed(updates_batch):
-                _email_update_queue.appendleft(item)
-        return
-
-    skipped_emails = 0
-    skipped_updates = 0
-    detached_logs = 0
-
-    try:
-        for item in emails_batch:
-            try:
-                conn.execute("SAVEPOINT email_row")
-                conn.execute("""
-                    INSERT INTO emails (
-                        id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
-                        spam_score, rspamd_action, rspamd_symbols, rule_matched, actions, history, raw_headers, attachments,
-                        processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(uid, folder, account_id) DO UPDATE SET
-                        sender = excluded.sender,
-                        recipients = excluded.recipients,
-                        subject = excluded.subject,
-                        date_received = excluded.date_received,
-                        message_size = excluded.message_size,
-                        raw_headers = excluded.raw_headers
-                """, (
-                    item["id"], item["account_id"], item["uid"], item["folder"], item["sender"],
-                    item["recipients"], item["subject"], item["date_received"], item["message_size"],
-                    item["spam_score"], item.get("rspamd_action"), item.get("rspamd_symbols", "[]"),
-                    item["rule_matched"], item["actions"], item["history"],
-                    item["raw_headers"], item["attachments"],
-                    item["processed"], item["processed_at"], item["processed_notes"],
-                    item["message_id"], item["rspamd_learned"], item.get("content_hash")
-                ))
-                conn.execute("RELEASE email_row")
-            except sqlite3.IntegrityError as ie:
-                conn.execute("ROLLBACK TO email_row")
-                conn.execute("RELEASE email_row")
-                skipped_emails += 1
-                logger.warning(
-                    "Dropped queued email (id=%s, account_id=%s): %s",
-                    item.get("id"), item.get("account_id"), ie
-                )
-
-        for item in updates_batch:
-            cols = [
-                "rule_matched = ?",
-                "actions = ?",
-                "processed = ?",
-                "processed_at = ?",
-                "processed_notes = ?",
-            ]
-            vals = [
-                item["rule_matched"],
-                item["actions"],
-                item["processed"],
-                item["processed_at"],
-                item["processed_notes"],
-            ]
-            if item["history"] is not None:
-                cols.append("history = ?")
-                vals.append(json.dumps(item["history"]))
-            if item["rspamd_learned"] is not None:
-                cols.append("rspamd_learned = ?")
-                vals.append(item["rspamd_learned"])
-            vals.append(item["id"])
-            try:
-                conn.execute("SAVEPOINT update_row")
-                conn.execute(
-                    "UPDATE emails SET %s WHERE id = ?" % ", ".join(cols),
-                    vals
-                )
-                conn.execute("RELEASE update_row")
-            except sqlite3.IntegrityError as ie:
-                conn.execute("ROLLBACK TO update_row")
-                conn.execute("RELEASE update_row")
-                skipped_updates += 1
-                logger.warning("Dropped queued email update (id=%s): %s", item.get("id"), ie)
-
-        for item in logs_batch:
-            try:
-                conn.execute("SAVEPOINT log_row")
-                conn.execute(
-                    "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        item["id"], item["level"], item["logger_name"],
-                        item["message"], item["logged_at"], item["email_id"]
-                    )
-                )
-                conn.execute("RELEASE log_row")
-            except sqlite3.IntegrityError:
-                # Log refers to an email_id that never made it to the DB
-                # (e.g. dedup skip, or processing aborted before the email
-                # row was queued). Keep the log message, drop the FK.
-                conn.execute("ROLLBACK TO log_row")
-                conn.execute("RELEASE log_row")
-                try:
-                    conn.execute(
-                        "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
-                        " VALUES (?, ?, ?, ?, ?, NULL)",
-                        (
-                            item["id"], item["level"], item["logger_name"],
-                            item["message"], item["logged_at"]
-                        )
-                    )
-                    detached_logs += 1
-                except sqlite3.Error as e:
-                    logger.error("Failed to insert log without email_id: %s", e)
-
-        _maybe_prune(conn)
-        conn.commit()
-
-    except sqlite3.Error as e:
-        _flush_failures += 1
-        logger.error(
-            "Failed to flush queued items to database: %s (%s/%s consecutive failures)",
-            e, _flush_failures, _MAX_FLUSH_FAILURES
-        )
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        with _queue_lock:
-            for item in reversed(emails_batch):
-                _email_queue.appendleft(item)
-            for item in reversed(logs_batch):
-                _log_queue.appendleft(item)
-            for item in reversed(updates_batch):
-                _email_update_queue.appendleft(item)
-
-    else:
-        _flush_failures = 0
-        if skipped_emails or skipped_updates or detached_logs:
-            logger.warning(
-                "Flush had integrity issues: %s email(s) dropped, %s update(s) dropped, %s log(s) detached",
-                skipped_emails, skipped_updates, detached_logs
-            )
         if emails_batch or updates_batch:
             logger.debug(
-                "Flush complete: wrote %s email(s), %s update(s), %s log(s)",
-                len(emails_batch) - skipped_emails,
-                len(updates_batch) - skipped_updates,
-                len(logs_batch)
+                "Flushing DB queues: %s email(s), %s update(s), %s log(s)",
+                len(emails_batch), len(updates_batch), len(logs_batch)
             )
 
-    finally:
-        conn.close()
+        try:
+            conn = get_connection()
+        except sqlite3.Error as e:
+            _flush_failures += 1
+            logger.error(
+                "Failed to open database connection for flush: %s (%s/%s consecutive failures)",
+                e, _flush_failures, _MAX_FLUSH_FAILURES
+            )
+            _requeue(emails_batch, logs_batch, updates_batch)
+            return True
+
+        skipped_emails = 0
+        skipped_updates = 0
+        detached_logs = 0
+        deferred_logs = []
+
+        try:
+            for item in emails_batch:
+                try:
+                    conn.execute("SAVEPOINT email_row")
+                    conn.execute(_INSERT_EMAIL_SQL, item)
+                    conn.execute("RELEASE email_row")
+                except sqlite3.IntegrityError as ie:
+                    conn.execute("ROLLBACK TO email_row")
+                    conn.execute("RELEASE email_row")
+                    skipped_emails += 1
+                    logger.warning(
+                        "Dropped queued email (id=%s, account_id=%s): %s",
+                        item.get("id"), item.get("account_id"), ie
+                    )
+
+            for item in updates_batch:
+                params = dict(item)
+                if item["history"] is not None:
+                    params["history"] = json.dumps(item["history"])
+                try:
+                    conn.execute("SAVEPOINT update_row")
+                    conn.execute(_UPDATE_EMAIL_SQL, params)
+                    conn.execute("RELEASE update_row")
+                except sqlite3.IntegrityError as ie:
+                    conn.execute("ROLLBACK TO update_row")
+                    conn.execute("RELEASE update_row")
+                    skipped_updates += 1
+                    logger.warning("Dropped queued email update (id=%s): %s", item.get("id"), ie)
+
+            for item in logs_batch:
+                # During a forced flush another thread may still be building
+                # the email row these logs belong to. Hold them back for the
+                # next flush instead of detaching them.
+                if busy and item["email_id"] is not None and conn.execute(
+                    "SELECT 1 FROM emails WHERE id = ?", (item["email_id"],)
+                ).fetchone() is None:
+                    deferred_logs.append(item)
+                    continue
+                try:
+                    conn.execute("SAVEPOINT log_row")
+                    conn.execute(
+                        "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
+                        " VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            item["id"], item["level"], item["logger_name"],
+                            item["message"], item["logged_at"], item["email_id"]
+                        )
+                    )
+                    conn.execute("RELEASE log_row")
+                except sqlite3.IntegrityError:
+                    # Log refers to an email_id that never made it to the DB
+                    # (e.g. dedup skip, or processing aborted before the email
+                    # row was queued). Keep the log message, drop the FK.
+                    conn.execute("ROLLBACK TO log_row")
+                    conn.execute("RELEASE log_row")
+                    try:
+                        conn.execute(
+                            "INSERT INTO logs (id, level, logger_name, message, logged_at, email_id)"
+                            " VALUES (?, ?, ?, ?, ?, NULL)",
+                            (
+                                item["id"], item["level"], item["logger_name"],
+                                item["message"], item["logged_at"]
+                            )
+                        )
+                        detached_logs += 1
+                    except sqlite3.Error as e:
+                        logger.error("Failed to insert log without email_id: %s", e)
+
+            _maybe_prune(conn)
+            conn.commit()
+
+        except sqlite3.Error as e:
+            _flush_failures += 1
+            logger.error(
+                "Failed to flush queued items to database: %s (%s/%s consecutive failures)",
+                e, _flush_failures, _MAX_FLUSH_FAILURES
+            )
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            _requeue(emails_batch, logs_batch, updates_batch)
+
+        else:
+            _flush_failures = 0
+            if deferred_logs:
+                _requeue([], deferred_logs, [])
+            if skipped_emails or skipped_updates or detached_logs:
+                logger.warning(
+                    "Flush had integrity issues: %s email(s) dropped, %s update(s) dropped, %s log(s) detached",
+                    skipped_emails, skipped_updates, detached_logs
+                )
+            if emails_batch or updates_batch:
+                logger.debug(
+                    "Flush complete: wrote %s email(s), %s update(s), %s log(s)",
+                    len(emails_batch) - skipped_emails,
+                    len(updates_batch) - skipped_updates,
+                    len(logs_batch) - len(deferred_logs)
+                )
+
+        finally:
+            conn.close()
+
+    return True
 
 def flush():
-    _flush()
+    _flush(force=True)
 
 def enqueue_log(level, logger_name, message, logged_at, email_id=None):
     with _queue_lock:
@@ -749,16 +905,41 @@ def get_email_by_content_hash(content_hash, account_id=None):
         logger.error("Failed to query email by content_hash: %s", e)
         return None
 
-def update_email_uid(email_id, uid, account_id=None):
+def get_email_by_uid(account_id, folder, uid):
+    with _db() as conn:
+        return conn.execute(
+            "SELECT * FROM emails WHERE account_id IS ? AND folder = ? AND uid = ?",
+            (account_id, folder, str(uid))
+        ).fetchone()
+
+def get_emails_by_message_id(message_id, account_id=None):
+    if not message_id:
+        return []
     try:
         with _db() as conn:
             if account_id:
-                conn.execute(
-                    "UPDATE emails SET uid = ? WHERE id = ? AND account_id = ?",
-                    (uid, email_id, account_id)
-                )
-            else:
-                conn.execute("UPDATE emails SET uid = ? WHERE id = ?", (uid, email_id))
+                return conn.execute(
+                    "SELECT * FROM emails WHERE message_id = ? AND account_id = ? ORDER BY rowid",
+                    (message_id, account_id)
+                ).fetchall()
+            return conn.execute(
+                "SELECT * FROM emails WHERE message_id = ? ORDER BY rowid",
+                (message_id,)
+            ).fetchall()
+    except sqlite3.Error as e:
+        logger.error("Failed to query email by message_id: %s", e)
+        return []
+
+def update_email_uid(email_id, uid, account_id=None, folder=None, uidvalidity=None):
+    # folder, uidvalidity and the account filter only apply when given.
+    account_id = account_id or None
+    try:
+        with _db() as conn:
+            conn.execute(
+                "UPDATE emails SET uid = ?, folder = COALESCE(?, folder), uidvalidity = COALESCE(?, uidvalidity)"
+                " WHERE id = ? AND (? IS NULL OR account_id = ?)",
+                (uid, folder, uidvalidity, email_id, account_id, account_id)
+            )
             conn.commit()
             logger.debug("Updated UID to %s for email %s", uid, email_id)
     except sqlite3.Error as e:
@@ -769,7 +950,7 @@ def enqueue_email(uid, folder, sender, recipients, subject, date_received, messa
                   spam_score, rule_matched, actions, raw_headers, attachments, processed,
                   processed_at, processed_notes, email_id=None, history=None,
                   message_id=None, rspamd_learned=None, account_id=None, content_hash=None,
-                  rspamd_action=None, rspamd_symbols=None):
+                  rspamd_action=None, rspamd_symbols=None, uidvalidity=None, retry_count=0):
     with _queue_lock:
         _email_queue.append({
             "id": email_id,
@@ -795,13 +976,16 @@ def enqueue_email(uid, folder, sender, recipients, subject, date_received, messa
             "message_id": message_id,
             "rspamd_learned": rspamd_learned,
             "content_hash": content_hash,
+            "uidvalidity": uidvalidity,
+            "retry_count": retry_count,
         })
         queue_size = len(_email_queue)
     logger.debug("Enqueued email uid=%s id=%s (email queue size: %s)", uid, email_id, queue_size)
     return email_id
 
 def enqueue_email_update(email_id, rule_matched, actions, processed, processed_at, processed_notes,
-                         history=None, rspamd_learned=None):
+                         history=None, rspamd_learned=None, spam_score=None, rspamd_action=None,
+                         rspamd_symbols=None, retry_count=None):
     with _queue_lock:
         _email_update_queue.append({
             "id": email_id,
@@ -812,6 +996,10 @@ def enqueue_email_update(email_id, rule_matched, actions, processed, processed_a
             "processed_notes": processed_notes,
             "history": history,
             "rspamd_learned": rspamd_learned,
+            "spam_score": spam_score,
+            "rspamd_action": rspamd_action,
+            "rspamd_symbols": json.dumps(rspamd_symbols) if rspamd_symbols is not None else None,
+            "retry_count": retry_count,
         })
         queue_size = len(_email_update_queue)
     logger.debug("Enqueued email update id=%s processed=%s (update queue size: %s)", email_id, processed, queue_size)
@@ -827,7 +1015,10 @@ def verify():
             if version != CURRENT_VERSION:
                 raise RuntimeError(f"Database version mismatch: expected {CURRENT_VERSION}, got {version}")
 
-            expected_tables = {"accounts", "rules", "emails", "logs", "config", "presets", "account_presets"}
+            expected_tables = {
+                "accounts", "rules", "emails", "logs", "config", "presets", "account_presets",
+                "account_lists", "folder_state", "blocklist_sources", "blocklist_entries",
+            }
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             found_tables = {row["name"] for row in rows}
             missing = expected_tables - found_tables
@@ -862,24 +1053,202 @@ def get_known_uids(folder, account_id=None):
         logger.error("Failed to fetch known UIDs for folder %s: %s", folder, e)
         raise
 
-def get_unprocessed_emails(account_id=None):
+def get_unprocessed_emails(account_id=None, folder=None):
     logger.debug("Fetching unprocessed email records")
 
+    sql = "SELECT * FROM emails WHERE processed = 0"
+    params = []
+    if account_id is not None:
+        sql += " AND account_id = ?"
+        params.append(account_id)
+    if folder is not None:
+        sql += " AND folder = ?"
+        params.append(folder)
     try:
         with _db() as conn:
-            if account_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM emails WHERE processed = 0 AND account_id = ?",
-                    (account_id,)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM emails WHERE processed = 0").fetchall()
+            rows = conn.execute(sql, params).fetchall()
             logger.debug("Found %s unprocessed email record(s)", len(rows))
             return rows
 
     except sqlite3.Error as e:
         logger.error("Failed to fetch unprocessed email records: %s", e)
         raise
+
+def count_encrypted_passwords(prefix):
+    with _db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM accounts WHERE password LIKE ?", (prefix + "%",)
+        ).fetchone()[0]
+
+def baseline_done(account_id, folder):
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT baseline_done FROM folder_state WHERE account_id = ? AND folder = ?",
+            (account_id, folder)
+        ).fetchone()
+    return bool(row and row["baseline_done"])
+
+def mark_baseline_done(account_id, folder):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO folder_state (account_id, folder, baseline_done) VALUES (?, ?, 1)"
+            " ON CONFLICT(account_id, folder) DO UPDATE SET baseline_done = 1",
+            (account_id, folder)
+        )
+        conn.commit()
+
+def record_uidvalidity(account_id, folder, uidvalidity):
+    """Store the folder's UIDVALIDITY. Returns the previous value when it
+    changed, otherwise None."""
+    with _db() as conn:
+        with _transaction(conn):
+            row = conn.execute(
+                "SELECT uidvalidity FROM folder_state WHERE account_id = ? AND folder = ?",
+                (account_id, folder)
+            ).fetchone()
+            previous = row["uidvalidity"] if row else None
+            changed = previous is not None and previous != uidvalidity
+            if changed:
+                processed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute(
+                    "UPDATE emails SET processed = 1, processed_at = ?,"
+                    " processed_notes = TRIM(COALESCE(processed_notes, '') || ' Folder UIDVALIDITY changed, no further action taken.')"
+                    " WHERE processed = 0 AND account_id = ? AND folder = ? AND (uidvalidity IS NULL OR uidvalidity != ?)",
+                    (processed_at, account_id, folder, uidvalidity)
+                )
+                # The old UIDs are meaningless. Park them on -rowid, which is
+                # unique and never matches a server UID, so they stop counting
+                # as known and free their slot in UNIQUE(uid, folder, account_id).
+                # Message-ID / content hash dedup still finds these rows.
+                conn.execute(
+                    "UPDATE emails SET uid = CAST(-rowid AS TEXT) WHERE CAST(uid AS INTEGER) > 0"
+                    " AND account_id = ? AND folder = ? AND (uidvalidity IS NULL OR uidvalidity != ?)",
+                    (account_id, folder, uidvalidity)
+                )
+            else:
+                # First time we see this folder: rows from before v5 belong to
+                # the current UIDVALIDITY.
+                conn.execute(
+                    "UPDATE emails SET uidvalidity = ? WHERE account_id = ? AND folder = ? AND uidvalidity IS NULL",
+                    (uidvalidity, account_id, folder)
+                )
+            conn.execute(
+                "INSERT INTO folder_state (account_id, folder, uidvalidity) VALUES (?, ?, ?)"
+                " ON CONFLICT(account_id, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity",
+                (account_id, folder, uidvalidity)
+            )
+    return previous if changed else None
+
+def get_blocklist_hits(domain_candidates, sender):
+    """Return {"domain": [source names], "sender": [source names]} for the
+    enabled blocklists containing one of the domains or the sender address."""
+    hits = {"domain": [], "sender": []}
+    domains = [d for d in (domain_candidates or []) if d]
+    if not domains and not sender:
+        return hits
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT s.name, s.kind FROM blocklist_entries e"
+            " JOIN blocklist_sources s ON s.id = e.source_id"
+            " WHERE s.enabled = 1 AND ("
+            "(s.kind = 'domain' AND e.value IN (SELECT value FROM json_each(?)))"
+            " OR (s.kind = 'sender' AND e.value = ?)"
+            ") ORDER BY s.name",
+            (json.dumps(domains), sender or "")
+        ).fetchall()
+    for row in rows:
+        hits[row["kind"]].append(row["name"])
+    return hits
+
+# ---------------------------------------------------------------------------
+# Blocklist feed helpers
+# ---------------------------------------------------------------------------
+
+def get_blocklist_sources():
+    with _db() as conn:
+        return conn.execute("SELECT * FROM blocklist_sources ORDER BY built_in DESC, name").fetchall()
+
+def get_blocklist_source(source_id):
+    with _db() as conn:
+        return conn.execute("SELECT * FROM blocklist_sources WHERE id = ?", (source_id,)).fetchone()
+
+def add_blocklist_source(name, url, kind, refresh_hours=24, fmt="auto", enabled=True):
+    source_id = str(uuid.uuid4())
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (source_id, name, url, kind, fmt, int(enabled), int(refresh_hours))
+        )
+        conn.commit()
+    return source_id
+
+def set_blocklist_source_enabled(source_id, enabled):
+    with _db() as conn:
+        conn.execute("UPDATE blocklist_sources SET enabled = ? WHERE id = ?", (int(enabled), source_id))
+        conn.commit()
+
+def delete_blocklist_source(source_id):
+    # Entries go with it through ON DELETE CASCADE.
+    with _db() as conn:
+        conn.execute("DELETE FROM blocklist_sources WHERE id = ?", (source_id,))
+        conn.commit()
+
+def replace_blocklist_entries(source_id, values, fetched_at, status="ok", etag=None, last_modified=None):
+    """Swap all entries of one source in a single transaction and record
+    the successful fetch."""
+    with _db() as conn:
+        with _transaction(conn):
+            conn.execute("DELETE FROM blocklist_entries WHERE source_id = ?", (source_id,))
+            conn.executemany(
+                "INSERT OR IGNORE INTO blocklist_entries (source_id, value) VALUES (?, ?)",
+                ((source_id, v) for v in values)
+            )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM blocklist_entries WHERE source_id = ?", (source_id,)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE blocklist_sources SET entry_count = ?, last_fetched_at = ?, last_status = ?,"
+                " last_error = NULL, etag = ?, last_modified = ? WHERE id = ?",
+                (count, fetched_at, status, etag, last_modified, source_id)
+            )
+    return count
+
+def record_blocklist_not_modified(source_id, fetched_at):
+    with _db() as conn:
+        conn.execute(
+            "UPDATE blocklist_sources SET last_fetched_at = ?, last_status = 'not modified', last_error = NULL"
+            " WHERE id = ?",
+            (fetched_at, source_id)
+        )
+        conn.commit()
+
+def record_blocklist_error(source_id, error):
+    # last_fetched_at stays at the last good fetch; the entries are kept.
+    with _db() as conn:
+        conn.execute(
+            "UPDATE blocklist_sources SET last_status = 'error', last_error = ? WHERE id = ?",
+            (error, source_id)
+        )
+        conn.commit()
+
+def count_entries(source_id=None):
+    with _db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM blocklist_entries WHERE (? IS NULL OR source_id = ?)",
+            (source_id, source_id)
+        ).fetchone()[0]
+
+def get_enabled_blocklist_values(kind):
+    """Distinct entries of all enabled sources of one kind, sorted."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT e.value FROM blocklist_entries e"
+            " JOIN blocklist_sources s ON s.id = e.source_id"
+            " WHERE s.enabled = 1 AND s.kind = ? ORDER BY e.value",
+            (kind,)
+        ).fetchall()
+    return [row[0] for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1305,7 @@ def delete_account(account_id):
     try:
         with _db() as conn:
             conn.execute("DELETE FROM account_lists WHERE account_id = ?", (account_id,))
+            conn.execute("DELETE FROM folder_state WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM account_presets WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM rules WHERE account_id = ?", (account_id,))
             conn.execute("UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE account_id = ?)", (account_id,))
@@ -1113,26 +1483,43 @@ def set_account_preset(account_id, preset_id, enabled, actions_override=None):
         logger.error("Failed to set account preset %s/%s: %s", account_id, preset_id, e)
         raise
 
-def get_preset_rules_for_account(account_id):
+def sync_preset_rules(account_id, preset_row, enabled, actions_override=None):
+    """Create, update or remove the rule generated from a preset for one
+    account. An existing rule is updated in place, so it keeps its position
+    and the user's enabled / continue choices instead of jumping to the end."""
+    from boxwatchr.presets import expand_preset_to_rule
+    preset_id = preset_row["id"]
     try:
         with _db() as conn:
-            return conn.execute(
-                "SELECT * FROM rules WHERE account_id = ? AND preset_id IS NOT NULL ORDER BY position ASC",
-                (account_id,)
-            ).fetchall()
+            with _transaction(conn):
+                existing = conn.execute(
+                    "SELECT id FROM rules WHERE account_id = ? AND preset_id = ? ORDER BY position ASC",
+                    (account_id, preset_id)
+                ).fetchall()
+                if not enabled:
+                    if existing:
+                        conn.execute("DELETE FROM rules WHERE account_id = ? AND preset_id = ?", (account_id, preset_id))
+                        _renumber_rule_positions(conn, account_id)
+                    return
+                rule = expand_preset_to_rule(dict(preset_row), actions_override=actions_override)
+                values = (rule["name"], rule["match"], json.dumps(rule["conditions"]), json.dumps(rule["actions"]))
+                if not existing:
+                    position = conn.execute(
+                        "SELECT COALESCE(MAX(position), 0) + 1 FROM rules WHERE account_id = ?", (account_id,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO rules (id, account_id, position, name, match, conditions, actions, preset_id)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (str(uuid.uuid4()), account_id, position) + values + (preset_id,)
+                    )
+                    return
+                conn.execute(
+                    "UPDATE rules SET name = ?, match = ?, conditions = ?, actions = ? WHERE id = ?",
+                    values + (existing[0]["id"],)
+                )
+                if len(existing) > 1:
+                    conn.executemany("DELETE FROM rules WHERE id = ?", [(r["id"],) for r in existing[1:]])
+                    _renumber_rule_positions(conn, account_id)
     except sqlite3.Error as e:
-        logger.error("Failed to fetch preset rules for account %s: %s", account_id, e)
-        return []
-
-def delete_preset_rules_for_account(account_id, preset_id):
-    try:
-        with _db() as conn:
-            conn.execute(
-                "DELETE FROM rules WHERE account_id = ? AND preset_id = ?",
-                (account_id, preset_id)
-            )
-            _renumber_rule_positions(conn, account_id)
-            conn.commit()
-    except sqlite3.Error as e:
-        logger.error("Failed to delete preset rules for account %s preset %s: %s", account_id, preset_id, e)
+        logger.error("Failed to sync preset %s rules for account %s: %s", preset_id, account_id, e)
         raise

@@ -1,0 +1,429 @@
+import json
+import os
+import sqlite3
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import support
+from boxwatchr import config, database
+
+# v1 schema, frozen so the migration chain can be checked.
+V1_SCHEMA = [
+    """CREATE TABLE accounts (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL,
+        port INTEGER NOT NULL DEFAULT 993, username TEXT NOT NULL,
+        password TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL DEFAULT 'INBOX',
+        poll_interval INTEGER NOT NULL DEFAULT 60, tls_mode TEXT NOT NULL DEFAULT 'ssl',
+        created_at TEXT NOT NULL)""",
+    """CREATE TABLE rules (
+        id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
+        position INTEGER NOT NULL, name TEXT NOT NULL, match TEXT NOT NULL DEFAULT 'all',
+        conditions TEXT NOT NULL DEFAULT '[]', actions TEXT NOT NULL DEFAULT '[]',
+        continue_processing INTEGER NOT NULL DEFAULT 0)""",
+    "CREATE INDEX idx_rules_account_position ON rules (account_id, position)",
+    """CREATE TABLE emails (
+        id TEXT PRIMARY KEY, account_id TEXT REFERENCES accounts(id), uid TEXT NOT NULL,
+        folder TEXT NOT NULL DEFAULT '', sender TEXT, recipients TEXT, subject TEXT,
+        date_received TEXT, message_size INTEGER, spam_score REAL, rule_matched TEXT,
+        actions TEXT NOT NULL DEFAULT '[]', history TEXT NOT NULL DEFAULT '[]',
+        raw_headers TEXT, attachments TEXT, processed INTEGER NOT NULL DEFAULT 0,
+        processed_at TEXT NOT NULL, processed_notes TEXT, message_id TEXT, rspamd_learned TEXT,
+        UNIQUE(uid, folder, account_id))""",
+    "CREATE INDEX idx_emails_message_id ON emails (message_id)",
+    """CREATE TABLE logs (
+        id TEXT PRIMARY KEY, level TEXT NOT NULL, logger_name TEXT NOT NULL,
+        message TEXT NOT NULL, logged_at TEXT NOT NULL, email_id TEXT DEFAULT NULL,
+        FOREIGN KEY (email_id) REFERENCES emails (id))""",
+    "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+]
+
+
+def schema_of(path):
+    conn = sqlite3.connect(path)
+    try:
+        names = {(r[0], r[1]) for r in conn.execute("SELECT type, name FROM sqlite_master")}
+        columns = {}
+        for kind, name in names:
+            if kind == "table":
+                columns[name] = {
+                    r[1]: (r[2].upper(), r[3], r[4], r[5])
+                    for r in conn.execute("PRAGMA table_info(%s)" % name)
+                }
+        indexes = {}
+        for kind, name in names:
+            if kind == "index" and not name.startswith("sqlite_autoindex"):
+                indexes[name] = [r[2] for r in conn.execute("PRAGMA index_info(%s)" % name)]
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        return names, columns, indexes, version
+    finally:
+        conn.close()
+
+
+def queue_email(account_id, uid, **overrides):
+    fields = dict(
+        uid=str(uid), folder="INBOX", sender="a@b.c", recipients="me@x.y", subject="s",
+        date_received=support.now(), message_size=10, spam_score=1.0, rule_matched=None,
+        actions=[], raw_headers="", attachments=[], processed=1, processed_at=support.now(),
+        processed_notes="first", email_id=uuid.uuid4().hex[:12], history=[], account_id=account_id,
+        content_hash="h-%s" % uid,
+    )
+    fields.update(overrides)
+    database.enqueue_email(**fields)
+    return fields["email_id"]
+
+
+class MigrationTests(unittest.TestCase):
+    def make_v1(self):
+        path = os.path.join(support.TMP_DIR, "v1-%s.db" % uuid.uuid4().hex[:6])
+        conn = sqlite3.connect(path)
+        for statement in V1_SCHEMA:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO accounts VALUES ('a1', 'A', 'h', 993, 'u', '', 'INBOX', 60, 'ssl', '2024-01-01 00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO emails (id, account_id, uid, folder, sender, subject, date_received, recipients, processed_at)"
+            " VALUES ('e1', 'a1', '7', 'INBOX', 'x@y.z', 'hi', '2024-01-01 00:00:00', 'me@x.y', '2024-01-01 00:00:00')"
+        )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_migrated_matches_fresh(self):
+        fresh_path = support.fresh_db()
+        migrated_path = self.make_v1()
+        database.DB_PATH = migrated_path
+        database.initialize()
+        database.verify()
+
+        fresh = schema_of(fresh_path)
+        migrated = schema_of(migrated_path)
+        self.assertEqual(fresh[3], 7)
+        self.assertEqual(migrated[3], 7)
+        self.assertEqual(fresh[0], migrated[0])
+        self.assertEqual(fresh[1], migrated[1])
+        self.assertEqual(fresh[2], migrated[2])
+
+        self.assertEqual(fresh[2]["idx_emails_account_folder"], ["account_id", "folder"])
+        self.assertEqual(fresh[2]["idx_emails_account_processed"], ["account_id", "processed"])
+        self.assertEqual(fresh[2]["idx_logs_email_id"], ["email_id"])
+        self.assertEqual(fresh[2]["idx_logs_logged_at"], ["logged_at"])
+        self.assertEqual(fresh[2]["idx_blocklist_entries_value"], ["value"])
+        for column in ("uidvalidity", "retry_count", "content_hash", "rspamd_action", "rspamd_symbols"):
+            self.assertIn(column, fresh[1]["emails"])
+        for column in ("etag", "last_modified", "last_error"):
+            self.assertIn(column, fresh[1]["blocklist_sources"])
+        self.assertIn("baseline_done", fresh[1]["folder_state"])
+
+        def builtin_rows(path):
+            conn = sqlite3.connect(path)
+            try:
+                return conn.execute(
+                    "SELECT id, name, url, kind, format, enabled, refresh_hours, built_in"
+                    " FROM blocklist_sources ORDER BY id"
+                ).fetchall()
+            finally:
+                conn.close()
+
+        seeded = builtin_rows(fresh_path)
+        self.assertEqual(seeded, builtin_rows(migrated_path))
+        self.assertEqual({r[0] for r in seeded}, {
+            "builtin-disposable", "builtin-sfs-toxic", "builtin-burner", "builtin-disposable-extended"})
+        self.assertEqual({r[0] for r in seeded if r[5]}, {"builtin-disposable", "builtin-sfs-toxic"})
+
+        with database._db() as conn:
+            row = conn.execute("SELECT content_hash, retry_count FROM emails WHERE id = 'e1'").fetchone()
+        self.assertTrue(row["content_hash"])
+        self.assertEqual(row["retry_count"], 0)
+
+    def test_v5_migration_is_idempotent(self):
+        support.fresh_db()
+        with database._db() as conn:
+            with database._transaction(conn):
+                database._migrate_v4_to_v5(conn)
+
+    def test_v6_migration_is_idempotent_and_keeps_choices(self):
+        support.fresh_db()
+        database.set_blocklist_source_enabled("builtin-disposable", False)
+        with database._db() as conn:
+            with database._transaction(conn):
+                database._migrate_v5_to_v6(conn)
+        row = database.get_blocklist_source("builtin-disposable")
+        self.assertEqual(row["enabled"], 0)
+        self.assertEqual(len(database.get_blocklist_sources()), 4)
+
+    def test_v7_marks_scanned_folders_as_baselined(self):
+        support.fresh_db()
+        support.add_account("a1")
+        support.add_account("a2")
+        queue_email("a1", 1)
+        database._flush(force=True)
+        with database._db() as conn:
+            conn.execute("INSERT INTO folder_state (account_id, folder, uidvalidity) VALUES ('a2', 'Spam', 5)")
+            conn.commit()
+            with database._transaction(conn):
+                database._migrate_v6_to_v7(conn)
+                database._migrate_v6_to_v7(conn)
+        # Folders with mail or a stored UIDVALIDITY had their first scan.
+        self.assertTrue(database.baseline_done("a1", "INBOX"))
+        self.assertTrue(database.baseline_done("a2", "Spam"))
+        self.assertFalse(database.baseline_done("a2", "INBOX"))
+        database.mark_baseline_done("a2", "INBOX")
+        self.assertTrue(database.baseline_done("a2", "INBOX"))
+
+    def test_failed_step_rolls_back(self):
+        path = self.make_v1()
+        database.DB_PATH = path
+        original = database._MIGRATIONS
+
+        def broken(conn):
+            conn.execute("ALTER TABLE emails ADD COLUMN half_done TEXT")
+            raise sqlite3.OperationalError("boom")
+
+        database._MIGRATIONS = original[:1] + [(3, broken)]
+        try:
+            with self.assertRaises(sqlite3.Error):
+                database.initialize()
+        finally:
+            database._MIGRATIONS = original
+        _, columns, _, version = schema_of(path)
+        self.assertEqual(version, 2)
+        self.assertNotIn("half_done", columns["emails"])
+        self.assertIn("content_hash", columns["emails"])
+
+
+class FlushTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("acct")
+
+    def test_insert_conflict_updates_content(self):
+        first_id = queue_email("acct", 5, subject="old", spam_score=1.0, processed=0, uidvalidity=1)
+        database._flush()
+        queue_email("acct", 5, subject="new", spam_score=9.5, processed=1, processed_notes="second",
+                    message_id="<m@x>", content_hash="h-new", uidvalidity=2, rule_matched='{"name": "R"}')
+        database._flush()
+        with database._db() as conn:
+            rows = conn.execute("SELECT * FROM emails WHERE account_id = 'acct'").fetchall()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["id"], first_id)
+        self.assertEqual(row["subject"], "new")
+        self.assertEqual(row["spam_score"], 9.5)
+        self.assertEqual(row["processed"], 1)
+        self.assertEqual(row["processed_notes"], "second")
+        self.assertEqual(row["message_id"], "<m@x>")
+        self.assertEqual(row["content_hash"], "h-new")
+        self.assertEqual(row["uidvalidity"], 2)
+        self.assertEqual(row["rule_matched"], '{"name": "R"}')
+
+    def test_forced_flush_keeps_log_link(self):
+        support.drain_logs()
+        email_id = uuid.uuid4().hex[:12]
+        database.set_processing(True)
+        try:
+            database.enqueue_log("INFO", "t", "about the email", support.now(), email_id=email_id)
+            self.assertFalse(database._flush())
+            self.assertTrue(database._flush(force=True))
+            with database._db() as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM logs WHERE message = 'about the email'").fetchone())
+            queue_email("acct", 9, email_id=email_id)
+        finally:
+            database.set_processing(False)
+        database._flush()
+        with database._db() as conn:
+            row = conn.execute("SELECT email_id FROM logs WHERE message = 'about the email'").fetchone()
+        self.assertEqual(row["email_id"], email_id)
+
+    def test_update_writes_optional_fields(self):
+        email_id = queue_email("acct", 3, spam_score=None, processed=0)
+        database._flush()
+        database.enqueue_email_update(email_id, None, [], processed=0, processed_at=support.now(),
+                                      processed_notes="retry", spam_score=4.0, rspamd_action="no action",
+                                      rspamd_symbols=["A"], retry_count=2)
+        database._flush()
+        with database._db() as conn:
+            row = conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
+        self.assertEqual((row["spam_score"], row["rspamd_action"], row["retry_count"]), (4.0, "no action", 2))
+        self.assertEqual(json.loads(row["rspamd_symbols"]), ["A"])
+
+
+class PruneTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("acct")
+        self._days = config.DB_PRUNE_DAYS
+
+    def tearDown(self):
+        config.DB_PRUNE_DAYS = self._days
+
+    def test_prune_deletes_old_emails_and_logs(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
+        old_id = queue_email("acct", 1, processed_at=old)
+        new_id = queue_email("acct", 2)
+        database._flush()
+        with database._db() as conn:
+            conn.execute("INSERT INTO logs VALUES ('l1', 'INFO', 't', 'old log', ?, ?)", (old, old_id))
+            conn.execute("INSERT INTO logs VALUES ('l2', 'INFO', 't', 'recent log', ?, ?)", (support.now(), old_id))
+            conn.execute("INSERT INTO logs VALUES ('l3', 'INFO', 't', 'new email log', ?, ?)", (support.now(), new_id))
+            conn.commit()
+
+        config.DB_PRUNE_DAYS = 30
+        database._last_prune_time = 0.0
+        with database._db() as conn:
+            database._maybe_prune(conn)
+            conn.commit()
+            ids = {r["id"] for r in conn.execute("SELECT id FROM emails")}
+            logs = {r["id"]: r["email_id"] for r in conn.execute("SELECT id, email_id FROM logs")}
+        self.assertEqual(ids, {new_id})
+        self.assertNotIn("l1", logs)
+        self.assertIsNone(logs["l2"])
+        self.assertEqual(logs["l3"], new_id)
+
+
+class QueryTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("acct")
+
+    def test_unprocessed_filtered_by_folder(self):
+        queue_email("acct", 1, processed=0, folder="INBOX")
+        queue_email("acct", 2, processed=0, folder="Other")
+        queue_email("acct", 3, processed=1, folder="INBOX")
+        database._flush()
+        rows = database.get_unprocessed_emails(account_id="acct", folder="INBOX")
+        self.assertEqual([r["uid"] for r in rows], ["1"])
+        self.assertEqual(len(database.get_unprocessed_emails(account_id="acct")), 2)
+
+    def test_blocklist_hits(self):
+        with database._db() as conn:
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind) VALUES ('d', 'Domains', 'u', 'domain')")
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind) VALUES ('s', 'Senders', 'u', 'sender')")
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind, enabled) VALUES ('off', 'Off', 'u', 'domain', 0)")
+            conn.executemany("INSERT INTO blocklist_entries VALUES (?, ?)", [
+                ("d", "example.com"), ("s", "bob@example.com"), ("off", "example.com"),
+                # A sender-kind entry that looks like a domain must not count as a domain hit.
+                ("s", "example.org"),
+            ])
+            conn.commit()
+        hits = database.get_blocklist_hits(["a.example.com", "example.com", "com"], "bob@example.com")
+        self.assertEqual(hits, {"domain": ["Domains"], "sender": ["Senders"]})
+        self.assertEqual(database.get_blocklist_hits(["example.org", "org"], "x@example.org"), {"domain": [], "sender": []})
+        self.assertEqual(database.get_blocklist_hits([], ""), {"domain": [], "sender": []})
+
+        with database._db() as conn:
+            conn.execute("DELETE FROM blocklist_sources WHERE id = 'd'")
+            conn.commit()
+            left = conn.execute("SELECT COUNT(*) FROM blocklist_entries WHERE source_id = 'd'").fetchone()[0]
+        self.assertEqual(left, 0)
+
+    def test_blocklist_source_crud(self):
+        source_id = database.add_blocklist_source("Mine", "https://example.org/x.txt", "sender", 12)
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["kind"], row["refresh_hours"], row["built_in"], row["enabled"]), ("sender", 12, 0, 1))
+
+        count = database.replace_blocklist_entries(
+            source_id, ["a@x.example", "b@x.example"], support.now(), etag='"e1"', last_modified="lm")
+        self.assertEqual(count, 2)
+        database.record_blocklist_error(source_id, "boom")
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["entry_count"], row["etag"], row["last_status"], row["last_error"]),
+                         (2, '"e1"', "error", "boom"))
+        database.replace_blocklist_entries(source_id, ["c@x.example"], support.now())
+        self.assertEqual(database.count_entries(source_id), 1)
+        self.assertIsNone(database.get_blocklist_source(source_id)["last_error"])
+        self.assertEqual(database.get_enabled_blocklist_values("sender"), ["c@x.example"])
+
+        database.set_blocklist_source_enabled(source_id, False)
+        self.assertEqual(database.get_enabled_blocklist_values("sender"), [])
+        database.record_blocklist_not_modified(source_id, support.now())
+        self.assertEqual(database.get_blocklist_source(source_id)["last_status"], "not modified")
+
+        database.delete_blocklist_source(source_id)
+        self.assertIsNone(database.get_blocklist_source(source_id))
+        self.assertEqual(database.count_entries(source_id), 0)
+
+    def test_update_email_uid_optional_fields(self):
+        email_id = queue_email("acct", 4, uidvalidity=7)
+        database._flush()
+        database.update_email_uid(email_id, "9", account_id="other")
+        self.assertEqual(database.get_email_by_uid("acct", "INBOX", 4)["id"], email_id)
+        database.update_email_uid(email_id, "9", account_id="acct")
+        row = database.get_email_by_uid("acct", "INBOX", 9)
+        self.assertEqual((row["folder"], row["uidvalidity"]), ("INBOX", 7))
+        database.update_email_uid(email_id, "10", folder="Junk", uidvalidity=8)
+        row = database.get_email_by_uid("acct", "Junk", 10)
+        self.assertEqual(row["uidvalidity"], 8)
+
+    def test_sync_preset_rules_in_place(self):
+        preset = database.get_preset("crypto-investment-scams")
+        database.insert_rule("acct", "first", "all", "[]", "[]")
+        database.sync_preset_rules("acct", preset, True)
+        database.insert_rule("acct", "last", "all", "[]", "[]")
+        rule = [r for r in database.get_rules("acct") if r["preset_id"]][0]
+        database.update_rule(rule["id"], rule["name"], rule["match"], rule["conditions"], rule["actions"],
+                             continue_processing=1, enabled=0)
+
+        database.sync_preset_rules("acct", preset, True, json.dumps([{"type": "flag"}]))
+        rows = database.get_rules("acct")
+        self.assertEqual([r["name"] for r in rows], ["first", "[Preset] Crypto & Investment Scams", "last"])
+        synced = rows[1]
+        self.assertEqual((synced["id"], synced["continue_processing"], synced["enabled"]), (rule["id"], 1, 0))
+        self.assertEqual(json.loads(synced["actions"]), [{"type": "flag"}])
+
+        database.sync_preset_rules("acct", preset, False)
+        rows = database.get_rules("acct")
+        self.assertEqual([(r["name"], r["position"]) for r in rows], [("first", 1), ("last", 2)])
+
+    def test_delete_account_clears_folder_state(self):
+        database.record_uidvalidity("acct", "INBOX", 42)
+        database.delete_account("acct")
+        with database._db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM folder_state").fetchone()[0], 0)
+
+    def test_get_config_raises_on_error(self):
+        database.DB_PATH = os.path.join(support.TMP_DIR, "missing-dir", "nope.db")
+        with self.assertRaises(sqlite3.Error):
+            database.get_config("anything", "x")
+
+
+
+class CryptoTests(unittest.TestCase):
+    def setUp(self):
+        from boxwatchr import crypto
+        self.crypto = crypto
+        support.fresh_db()
+        crypto._KEY_PATH = os.path.join(support.TMP_DIR, "key-%s" % uuid.uuid4().hex[:6])
+        crypto._fernet = None
+        crypto._key_missing = False
+
+    def test_key_created_private_and_round_trips(self):
+        token = self.crypto.encrypt_password("hunter2")
+        self.assertEqual(os.stat(self.crypto._KEY_PATH).st_mode & 0o777, 0o600)
+        self.assertEqual(self.crypto.decrypt_password(token), "hunter2")
+        # Legacy plaintext still works until the next save.
+        self.assertEqual(self.crypto.decrypt_password("plain-old"), "plain-old")
+
+    def test_missing_key_with_stored_passwords_is_not_regenerated(self):
+        token = self.crypto.encrypt_password("hunter2")
+        support.add_account("acct", password=token)
+        os.remove(self.crypto._KEY_PATH)
+        self.crypto._fernet = None
+        self.assertEqual(self.crypto.decrypt_password(token), "")
+        self.assertTrue(self.crypto.key_missing())
+        self.assertFalse(os.path.exists(self.crypto._KEY_PATH))
+        with self.assertRaises(RuntimeError):
+            self.crypto.encrypt_password("new")
+
+    def test_token_from_another_key_is_not_used_as_password(self):
+        token = self.crypto.encrypt_password("hunter2")
+        os.remove(self.crypto._KEY_PATH)
+        self.crypto._fernet = None
+        self.crypto.encrypt_password("x")  # no stored passwords, so a new key is fine
+        self.assertEqual(self.crypto.decrypt_password(token), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
