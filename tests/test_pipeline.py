@@ -1,10 +1,11 @@
 import json
+import sqlite3
 import threading
 import unittest
 from datetime import datetime
 
 import support
-from boxwatchr import config, database, health, imap, rules, spam
+from boxwatchr import config, database, health, imap, rules, spam, watchers
 from imapclient.response_types import Address, Envelope
 
 import main
@@ -455,8 +456,8 @@ class ScanTests(PipelineTestCase):
 
     def test_mail_older_than_prune_window_is_not_processed(self):
         config.BASELINE_NEW_ACCOUNTS = True
-        days = config.DB_PRUNE_DAYS
-        config.DB_PRUNE_DAYS = 30
+        days = config.EMAIL_PRUNE_DAYS
+        config.EMAIL_PRUNE_DAYS = 30
         try:
             self.add_rule([{"type": "flag"}])
             messages = {}
@@ -469,12 +470,27 @@ class ScanTests(PipelineTestCase):
             main.startup_scan(client, ACCOUNT)
             rows = {r["uid"]: r for r in self.rows()}
         finally:
-            config.DB_PRUNE_DAYS = days
+            config.EMAIL_PRUNE_DAYS = days
         self.assertEqual(sorted(rows), ["1", "2", "3"])
         self.assertIn("retention window", rows["2"]["processed_notes"])
         self.assertIsNone(rows["2"]["spam_score"])
         self.assertEqual(rows["3"]["spam_score"], 1.5)
         self.assertEqual(self.rspamd_calls, 1)
+
+    def test_log_retention_alone_processes_old_mail(self):
+        saved = (config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS)
+        config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = 30, 0
+        try:
+            database.mark_baseline_done("acct", "INBOX")
+            messages = {}
+            for uid in (1, 2):
+                messages.update(make_message(uid, message_id="<%s@x>" % uid))
+            client = FakeClient(uids=[1, 2], messages=messages, recent={2})
+            main.startup_scan(client, ACCOUNT)
+        finally:
+            config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = saved
+        self.assertEqual([r["spam_score"] for r in self.rows()], [1.5, 1.5])
+        self.assertFalse(any(c[0] == "search" and c[1][0] == "SINCE" for c in client.calls if isinstance(c, tuple)))
 
     def test_reprocess_gives_up_after_max_retries(self):
         self.add_rule([{"type": "move", "destination": "Junk"}])
@@ -511,6 +527,53 @@ class ScanTests(PipelineTestCase):
         self.assertIn("add_flags", client.calls)
         self.assertEqual(self.rspamd_envelope, ("alice@example.com", ["me@example.org"]))
 
+
+
+class LockedDatabaseTests(PipelineTestCase):
+    def test_locked_database_during_scan_keeps_the_connection(self):
+        database.mark_baseline_done("acct", "INBOX")
+        client = FakeClient(uids=[1], messages=make_message(1))
+        connects, lookups = [], []
+        watching = threading.Event()
+        real_known = main.get_known_uids
+
+        def known(*args, **kwargs):
+            lookups.append(1)
+            if len(lookups) <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_known(*args, **kwargs)
+
+        def connect(account=None, tls_mode=None):
+            connects.append(1)
+            return client
+
+        def watch(client, known_uids, callback, account, stop_event, rescan_callback=None):
+            watching.set()
+            stop_event.wait(5)
+
+        saved = (imap.connect, imap.list_folder_names, imap.select_folder, imap.watch,
+                 rules.load_rules, main.get_known_uids, database._LOCK_RETRY_DELAY)
+        imap.connect, imap.list_folder_names, imap.watch = connect, lambda c: ["INBOX"], watch
+        imap.select_folder = lambda c, folder: {b"UIDVALIDITY": 7}
+        rules.load_rules = lambda account_id: []
+        main.get_known_uids = known
+        database._LOCK_RETRY_DELAY = (0, 0)
+        w = watchers.AccountWatcher(ACCOUNT)
+        try:
+            with self.assertLogs("boxwatchr.database", "WARNING") as cm:
+                w.start()
+                self.assertTrue(watching.wait(5))
+        finally:
+            w.stop()
+            w.join(5)
+            (imap.connect, imap.list_folder_names, imap.select_folder, imap.watch,
+             rules.load_rules, main.get_known_uids, database._LOCK_RETRY_DELAY) = saved
+        self.assertEqual(connects, [1])
+        self.assertEqual(len(lookups), 3)
+        self.assertIsNone(w.last_error)
+        self.assertEqual(sum("Database is locked" in m for m in cm.output), 2)
+        [row] = self.rows()
+        self.assertEqual(row["spam_score"], 1.5)
 
 
 class ShutdownTests(unittest.TestCase):

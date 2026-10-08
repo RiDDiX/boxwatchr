@@ -9,7 +9,7 @@ import threading
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from flask import Flask, abort, flash, jsonify, make_response, redirect, request, session, url_for
+from flask import Flask, abort, flash, jsonify, make_response, redirect, render_template, request, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 from boxwatchr import config, imap
 from boxwatchr.crypto import encrypt_password, decrypt_password
@@ -189,6 +189,13 @@ def _matched_rule_names(rule_matched):
         return [str(n) for n in names]
     return [str(data["name"])] if data.get("name") else []
 
+def _days(form, key):
+    """A retention value in days from a form; 0 (keep forever) when blank or invalid."""
+    try:
+        return max(int(form.get(key, "0")), 0)
+    except ValueError:
+        return 0
+
 def _save_app_config(form):
     host = form.get("imap_host", "").strip()
     port = form.get("imap_port", "993").strip()
@@ -227,13 +234,6 @@ def _save_app_config(form):
     if log_level not in _LEVELS:
         log_level = "INFO"
 
-    try:
-        db_prune_days = int(form.get("db_prune_days", "0"))
-        if db_prune_days < 0:
-            db_prune_days = 0
-    except ValueError:
-        db_prune_days = 0
-
     dry_run = form.get("dry_run") == "true"
     check_for_updates = form.get("check_for_updates") != "false"
 
@@ -250,7 +250,8 @@ def _save_app_config(form):
         "log_level": log_level,
         "dry_run": "true" if dry_run else "false",
         "web_password": web_password_stored,
-        "db_prune_days": str(db_prune_days),
+        "db_prune_days": str(_days(form, "db_prune_days")),
+        "email_prune_days": str(_days(form, "email_prune_days")),
         "check_for_updates": "true" if check_for_updates else "false",
     })
 
@@ -293,8 +294,17 @@ def check_form_account(account_id, view):
         abort(response)
 
 def _select_account_first():
-    flash("Select an account first.", "warning")
+    flash("Select an account first: use the account menu in the top bar or the Use button on the Accounts page.", "warning")
     return redirect(url_for("accounts_list"))
+
+def account_chooser(title, icon):
+    """Chooser for a per-account page when none is selected."""
+    return render_template(
+        "account_chooser.html",
+        page_title=title,
+        page_icon=icon,
+        show_logout=bool(config.WEB_PASSWORD),
+    )
 
 def _account_name(account_id):
     row = get_account(account_id) if account_id else None

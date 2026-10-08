@@ -46,7 +46,8 @@ COPY docker/unbound.conf /etc/unbound/unbound.conf
 # Copy the startup script and the supervisord event listener.
 COPY docker/docker-entrypoint.sh /docker-entrypoint.sh
 COPY docker/supervisord-fatal-listener.sh /usr/local/bin/supervisord-fatal-listener.sh
-RUN chmod +x /docker-entrypoint.sh /usr/local/bin/supervisord-fatal-listener.sh
+RUN chmod +x /docker-entrypoint.sh /usr/local/bin/supervisord-fatal-listener.sh \
+    && touch /etc/unbound/forward.conf
 
 # Baked rspamd local.d overrides: disable unused workers and modules.
 # The entrypoint rebuilds /etc/rspamd/local.d from these on every rspamd start

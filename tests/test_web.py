@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import support
-from boxwatchr import blocklists, config, crypto, database, imap, spam, watchers
+from boxwatchr import blocklists, config, crypto, database, imap, netcheck, spam, watchers
 
 crypto._KEY_PATH = os.path.join(support.TMP_DIR, "secret.key")
 support.fresh_db()
@@ -41,6 +41,8 @@ watchers.status = lambda: []
 watchers.restart = lambda account_id: True
 blocklists.refresh_now = lambda source_id=None: None
 spam.get_stat = lambda: None
+DNS_OK = [True]
+netcheck.dns_status = lambda: DNS_OK[0]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -120,15 +122,16 @@ class PageTests(WebTestCase):
                        "/accounts", "/accounts/%s/edit" % A1, "/config", "/rspamd", "/rspamd?new=1", "/blocklists",
                        "/blocklists/status.json", "/blocklists?q=x@example.org", "/api/version/check",
                        "/presets/crypto-investment-scams", "/presets/crypto-investment-scams/edit"]
-        per_account = ["/rules", "/rules/new", "/presets", "/lists", "/presets/crypto-investment-scams/actions"]
-        for path in any_account:
+        choosers = ["/rules", "/presets", "/lists"]
+        per_account = ["/rules/new", "/presets/crypto-investment-scams/actions"]
+        for path in any_account + choosers:
             self.assertEqual(self.c.get(path).status_code, 200, path)
         for path in per_account:
             self.assertEqual(self.c.get(path).status_code, 302, path)
         self.assertEqual(self.c.get("/emails/missing").status_code, 404)
 
         self.select(A1)
-        for path in any_account + per_account:
+        for path in any_account + choosers + per_account:
             self.assertEqual(self.c.get(path).status_code, 200, path)
 
     def test_per_account_forms_carry_the_account(self):
@@ -159,6 +162,68 @@ class PageTests(WebTestCase):
                 text = f.read()
             self.assertIn("/rspamd-ui/", text, name)
             self.assertNotRegex(text, r"(location|Location) /rspamd/", name)
+
+
+class AccountSelectionTests(WebTestCase):
+    def test_navbar_dropdown_has_a_form_per_account(self):
+        r = self.c.get("/dashboard")
+        html = r.get_data(as_text=True)
+        self.assertIn("script-src 'self'", r.headers["Content-Security-Policy"])
+        self.assertIn('data-bs-toggle="dropdown"', html)
+        for target in ("all", A1, A2):
+            self.assertEqual(html.count('action="/accounts/select/%s"' % target), 1, target)
+        self.assertLess(html.index("/static/vendor/bootstrap/bootstrap.bundle.min.js"), html.index("</body>"))
+        js = self.c.get("/static/vendor/bootstrap/bootstrap.bundle.min.js")
+        self.assertEqual(js.status_code, 200)
+        js.close()
+
+    def test_per_account_pages_offer_a_chooser(self):
+        for path in ("/rules", "/presets", "/lists", "/training"):
+            html = self.c.get(path).get_data(as_text=True)
+            self.assertIn("Choose an account", html, path)
+            # Navbar menu plus the chooser.
+            self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 2, path)
+        self.select(A2)
+        for path in ("/rules", "/presets", "/lists", "/training"):
+            self.assertNotIn("Choose an account", self.c.get(path).get_data(as_text=True), path)
+
+    def test_accounts_page_use_button(self):
+        html = self.c.get("/accounts").get_data(as_text=True)
+        self.assertEqual(html.count("Use this account</button>"), 2)
+        self.assertNotIn('text-bg-primary">selected<', html)
+        self.select(A1)
+        html = self.c.get("/accounts").get_data(as_text=True)
+        self.assertEqual(html.count("Use this account</button>"), 1)
+        self.assertEqual(html.count('text-bg-primary">selected<'), 1)
+        self.assertLess(html.index('data-name="One"'), html.index("selected<"))
+        self.assertLess(html.index("selected<"), html.index('data-name="Two"'))
+
+    def test_post_without_account_explains_how_to_pick(self):
+        r = self.post("/lists/add", kind="block_domain", value="a.example")
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/accounts"))
+        self.assertIn("Use button on the Accounts page", self.flashes("/accounts"))
+
+
+class SettingsTests(WebTestCase):
+    def test_config_saves_both_retention_values(self):
+        fields = dict(log_level="ERROR", dry_run="false", check_for_updates="false")
+        self.assertEqual(self.post("/config", db_prune_days="7", email_prune_days="-3", **fields).status_code, 302)
+        self.assertEqual((config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS), (7, 0))
+        self.post("/config", db_prune_days="7", email_prune_days="90", **fields)
+        self.assertEqual((config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS), (7, 90))
+        self.assertEqual(database.get_config("email_prune_days"), "90")
+        html = self.c.get("/config").get_data(as_text=True)
+        self.assertIn('name="email_prune_days" class="form-control" value="90"', html)
+        self.assertIn("0 keeps every email record", html)
+
+    def test_rspamd_page_shows_dns_state(self):
+        self.assertIn('DNS resolver</td><td><span class="badge text-bg-success">ok', self.c.get("/rspamd").get_data(as_text=True))
+        DNS_OK[0] = False
+        try:
+            self.assertIn("failing", self.c.get("/rspamd").get_data(as_text=True))
+        finally:
+            DNS_OK[0] = True
 
 
 class CsrfTests(WebTestCase):

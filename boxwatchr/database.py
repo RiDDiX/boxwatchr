@@ -1,4 +1,5 @@
 import hashlib
+import random
 import sqlite3
 import os
 import uuid
@@ -27,6 +28,11 @@ _flusher_started = False
 _FORCE_FLUSH_INTERVAL = 5.0
 _last_prune_time = 0.0
 _PRUNE_INTERVAL = 3600.0
+# Rows per prune transaction, so writers from the watchers get the lock in between.
+_PRUNE_BATCH = 500
+_PRUNE_PAUSE = 0.1
+_LOCK_RETRIES = 5
+_LOCK_RETRY_DELAY = (1.0, 2.0)
 _processing_count = 0
 _processing_lock = threading.Lock()
 _flush_failures = 0
@@ -45,11 +51,26 @@ def set_processing(active):
             _processing_count -= 1
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     return conn
+
+def retry_locked(fn, *args, **kwargs):
+    """Retry fn while a long write holds the database, so the IMAP connection stays up."""
+    for attempt in range(_LOCK_RETRIES + 1):
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or attempt == _LOCK_RETRIES:
+                raise
+            logger.warning(
+                "Database is locked, retrying %s (%s/%s)",
+                getattr(fn, "__name__", "query"), attempt + 1, _LOCK_RETRIES
+            )
+            time.sleep(random.uniform(*_LOCK_RETRY_DELAY))  # noqa: S311 - jitter, not crypto
 
 @contextmanager
 def _db():
@@ -622,6 +643,7 @@ def _flush_loop():
         force = time.monotonic() - last_flush >= _FORCE_FLUSH_INTERVAL
         if _flush(force=force):
             last_flush = time.monotonic()
+        _maybe_prune()
         if _flush_failures >= _MAX_FLUSH_FAILURES:
             logger.error(
                 "Database flush has failed %s times in a row. Shutting down.",
@@ -631,26 +653,58 @@ def _flush_loop():
             health.fatal_shutdown(1)
             return
 
-def _maybe_prune(conn):
+def _cutoff(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+def _delete_in_batches(conn, statements, params):
+    """One transaction per batch. The last statement's rowcount ends it."""
+    total = 0
+    while True:
+        with _transaction(conn):
+            for sql in statements:
+                deleted = conn.execute(sql, params + (_PRUNE_BATCH,)).rowcount
+        total += deleted
+        if deleted < _PRUNE_BATCH:
+            return total
+        time.sleep(_PRUNE_PAUSE)
+
+def _maybe_prune():
+    # Short transactions, so a delete does not time out the watchers' writes.
     global _last_prune_time
-    if config.DB_PRUNE_DAYS <= 0:
+    log_days, email_days = config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS
+    if log_days <= 0 and email_days <= 0:
         return
     now = time.time()
     if now - _last_prune_time < _PRUNE_INTERVAL:
         return
+    with _processing_lock:
+        if _processing_count > 0:
+            return
     _last_prune_time = now
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=config.DB_PRUNE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
-    logs_deleted = conn.execute("DELETE FROM logs WHERE logged_at < ?", (cutoff,)).rowcount
-    conn.execute(
-        "UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE processed_at < ?)",
-        (cutoff,)
-    )
-    emails_deleted = conn.execute("DELETE FROM emails WHERE processed_at < ?", (cutoff,)).rowcount
-    if logs_deleted > 0 or emails_deleted > 0:
-        logger.info(
-            "Pruned %s log entries and %s email record(s) older than %s days",
-            logs_deleted, emails_deleted, config.DB_PRUNE_DAYS
-        )
+    pruned = []
+    try:
+        with _db() as conn:
+            if log_days > 0:
+                count = _delete_in_batches(conn, [
+                    "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE logged_at < ? LIMIT ?)",
+                ], (_cutoff(log_days),))
+                if count:
+                    pruned.append("%s log entries older than %s days" % (count, log_days))
+            if email_days > 0:
+                # Same rowid-ordered selection in both statements, so the logs
+                # of exactly the emails about to be deleted go first.
+                count = _delete_in_batches(conn, [
+                    "DELETE FROM logs WHERE email_id IN"
+                    " (SELECT id FROM emails WHERE processed_at < ? ORDER BY rowid LIMIT ?)",
+                    "DELETE FROM emails WHERE id IN"
+                    " (SELECT id FROM emails WHERE processed_at < ? ORDER BY rowid LIMIT ?)",
+                ], (_cutoff(email_days),))
+                if count:
+                    pruned.append("%s email record(s) older than %s days" % (count, email_days))
+    except sqlite3.Error as e:
+        logger.error("Failed to prune old records: %s", e)
+    if pruned:
+        logger.info("Pruned %s", " and ".join(pruned))
 
 _INSERT_EMAIL_SQL = """
     INSERT INTO emails (
@@ -827,7 +881,6 @@ def _flush(force=False):
                     except sqlite3.Error as e:
                         logger.error("Failed to insert log without email_id: %s", e)
 
-            _maybe_prune(conn)
             conn.commit()
 
         except sqlite3.Error as e:

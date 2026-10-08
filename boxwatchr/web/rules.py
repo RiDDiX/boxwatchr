@@ -8,7 +8,7 @@ from boxwatchr.database import (
     get_account, get_account_presets, set_account_preset,
 )
 from boxwatchr.web.app import (
-    app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, check_form_account,
+    app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, account_chooser, check_form_account,
     get_account_folders, logger,
 )
 
@@ -77,7 +77,7 @@ def _truthy(value):
 def rules_list():
     account_id = resolve_account_id(require=True)
     if account_id is None:
-        return _select_account_first()
+        return account_chooser("Rules", "bi-funnel-fill")
     account = get_account(account_id)
     rows = get_rules(account_id)
     rules = []

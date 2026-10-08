@@ -9,6 +9,21 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-10-08
+
+### Fixed
+- 2.2.0 deleted email records together with log entries, using the Log Retention value (`db_prune_days`), so an install that kept 7 days of logs lost every email record older than a week. Log Retention deletes log entries only again, as before 2.2.0. Upgrading to 2.2.1 stops the pruning; records that were already deleted can't be restored.
+- `database is locked` right after startup, logged as `IMAP connection dropped`. The hourly prune deleted thousands of rows in one transaction inside the flush while the watchers' first scan waited at most 5 seconds for the database. Pruning now runs on its own connection, at most 500 emails per transaction, only while no email is being processed, and logs one total. The database waits up to 30 seconds for a lock, and the watcher's startup database calls retry up to 5 times on a locked database without dropping the IMAP connection.
+- Errors that are not IMAP or network errors are logged as `watcher error` instead of `IMAP connection dropped`.
+- With several accounts and none selected, Presets, Rules and Lists sent you to the Accounts page with "Select an account first.", and the Accounts page had no way to select one. These pages now show the accounts to pick from right there (Training too), and each account on the Accounts page has a **Use this account** button. The selected account is marked `selected`.
+
+### Changed
+- Email history retention (`email_prune_days`) is its own setting on the Config and Setup pages. Default `0` keeps every email record. When set, email records older than that are deleted with their log entries, and untracked mail older than the window is recorded without action.
+- `DNS_FORWARDERS` environment variable: comma-separated IPv4 resolvers, optional `@port`. When set, the built-in unbound forwards every query to them instead of resolving on its own. For hosts that block or intercept outbound DNS, which shows up as `cannot resolve maps.rspamd.com: query timed out`.
+- boxwatchr checks DNS through unbound at startup and logs a warning when `maps.rspamd.com` doesn't resolve. The rspamd page shows the DNS resolver state.
+- "Select an account first" now says where to select one: the account menu in the top bar or the Use button on the Accounts page.
+- README: the one rspamd restart after the first blocklist feed download logs `rspamd_srv_handler: cannot read from worker's srv pipe`, which is harmless.
+
 ## [2.2.0] - 2026-10-08
 
 ### Added

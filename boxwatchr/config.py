@@ -38,6 +38,7 @@ LOG_LEVEL = "INFO"
 DRYRUN = False
 WEB_PASSWORD = ""
 DB_PRUNE_DAYS = 0
+EMAIL_PRUNE_DAYS = 0
 CHECK_FOR_UPDATES = True
 BASELINE_NEW_ACCOUNTS = True
 
@@ -52,7 +53,7 @@ def load():
     global ACCOUNT_ID, ACCOUNT_NAME
     global IMAP_HOST, IMAP_PORT, IMAP_USERNAME, IMAP_PASSWORD
     global IMAP_FOLDER, IMAP_POLL_INTERVAL, IMAP_TLS_MODE
-    global LOG_LEVEL, DRYRUN, WEB_PASSWORD, DB_PRUNE_DAYS, CHECK_FOR_UPDATES, BASELINE_NEW_ACCOUNTS
+    global LOG_LEVEL, DRYRUN, WEB_PASSWORD, DB_PRUNE_DAYS, EMAIL_PRUNE_DAYS, CHECK_FOR_UPDATES, BASELINE_NEW_ACCOUNTS
 
     try:
         setup_complete = get_config("setup_complete", "false") == "true"
@@ -61,6 +62,7 @@ def load():
         dry_run = get_config("dry_run", "false") == "true"
         web_password = get_config("web_password", "")
         prune_days = int(get_config("db_prune_days", "0"))
+        email_prune_days = int(get_config("email_prune_days", "0"))
         check_updates = get_config("check_for_updates", "true") == "true"
         baseline = get_config("baseline_new_accounts", "true") == "true"
     except (sqlite3.Error, ValueError) as e:
@@ -84,6 +86,7 @@ def load():
     DRYRUN = dry_run
     WEB_PASSWORD = web_password
     DB_PRUNE_DAYS = prune_days
+    EMAIL_PRUNE_DAYS = email_prune_days
     CHECK_FOR_UPDATES = check_updates
     BASELINE_NEW_ACCOUNTS = baseline
 

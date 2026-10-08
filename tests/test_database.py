@@ -254,33 +254,123 @@ class PruneTests(unittest.TestCase):
     def setUp(self):
         support.fresh_db()
         support.add_account("acct")
-        self._days = config.DB_PRUNE_DAYS
+        self._saved = (config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS, database._PRUNE_BATCH, database._PRUNE_PAUSE)
+        database._PRUNE_PAUSE = 0
+        database._last_prune_time = 0.0
+        self.old = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
 
     def tearDown(self):
-        config.DB_PRUNE_DAYS = self._days
+        (config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS,
+         database._PRUNE_BATCH, database._PRUNE_PAUSE) = self._saved
+        database.set_processing(False)
 
-    def test_prune_deletes_old_emails_and_logs(self):
-        old = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
-        old_id = queue_email("acct", 1, processed_at=old)
+    def add_log(self, log_id, logged_at, email_id):
+        with database._db() as conn:
+            conn.execute("INSERT INTO logs VALUES (?, 'INFO', 't', 'msg', ?, ?)", (log_id, logged_at, email_id))
+            conn.commit()
+
+    def state(self):
+        with database._db() as conn:
+            ids = {r["id"] for r in conn.execute("SELECT id FROM emails")}
+            logs = {r["id"]: r["email_id"] for r in conn.execute("SELECT id, email_id FROM logs WHERE id LIKE 'l_'")}
+        return ids, logs
+
+    def test_log_retention_keeps_email_records(self):
+        old_id = queue_email("acct", 1, processed_at=self.old)
         new_id = queue_email("acct", 2)
         database._flush()
-        with database._db() as conn:
-            conn.execute("INSERT INTO logs VALUES ('l1', 'INFO', 't', 'old log', ?, ?)", (old, old_id))
-            conn.execute("INSERT INTO logs VALUES ('l2', 'INFO', 't', 'recent log', ?, ?)", (support.now(), old_id))
-            conn.execute("INSERT INTO logs VALUES ('l3', 'INFO', 't', 'new email log', ?, ?)", (support.now(), new_id))
-            conn.commit()
+        self.add_log("l1", self.old, old_id)
+        self.add_log("l2", support.now(), old_id)
+        self.add_log("l3", support.now(), new_id)
 
-        config.DB_PRUNE_DAYS = 30
-        database._last_prune_time = 0.0
-        with database._db() as conn:
-            database._maybe_prune(conn)
-            conn.commit()
-            ids = {r["id"] for r in conn.execute("SELECT id FROM emails")}
-            logs = {r["id"]: r["email_id"] for r in conn.execute("SELECT id, email_id FROM logs")}
+        config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = 30, 0
+        database._maybe_prune()
+        ids, logs = self.state()
+        self.assertEqual(ids, {old_id, new_id})
+        self.assertEqual(logs, {"l2": old_id, "l3": new_id})
+
+    def test_email_retention_deletes_in_batches(self):
+        old_ids = [queue_email("acct", uid, processed_at=self.old) for uid in range(1, 6)]
+        new_id = queue_email("acct", 9)
+        database._flush()
+        self.add_log("l1", support.now(), old_ids[0])
+        self.add_log("l2", support.now(), old_ids[4])
+        self.add_log("l3", support.now(), new_id)
+
+        config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = 0, 30
+        database._PRUNE_BATCH = 2
+        transactions = []
+        original = database._transaction
+
+        def counting(conn):
+            transactions.append(1)
+            return original(conn)
+
+        database._transaction = counting
+        try:
+            with self.assertLogs("boxwatchr.database", "INFO") as cm:
+                database._maybe_prune()
+        finally:
+            database._transaction = original
+        ids, logs = self.state()
         self.assertEqual(ids, {new_id})
-        self.assertNotIn("l1", logs)
-        self.assertIsNone(logs["l2"])
-        self.assertEqual(logs["l3"], new_id)
+        self.assertEqual(logs, {"l3": new_id})
+        self.assertEqual(len(transactions), 3)
+        pruned = [m for m in cm.output if "Pruned" in m]
+        self.assertEqual(len(pruned), 1)
+        self.assertIn("5 email record(s) older than 30 days", pruned[0])
+
+        # At most once per interval.
+        queue_email("acct", 10, processed_at=self.old)
+        database._flush()
+        database._maybe_prune()
+        self.assertEqual(len(self.state()[0]), 2)
+
+    def test_prune_waits_while_processing(self):
+        queue_email("acct", 1, processed_at=self.old)
+        database._flush()
+        config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = 30, 30
+        database.set_processing(True)
+        database._maybe_prune()
+        self.assertEqual(len(self.state()[0]), 1)
+        self.assertEqual(database._last_prune_time, 0.0)
+        database.set_processing(False)
+        database._maybe_prune()
+        self.assertEqual(self.state()[0], set())
+
+    def test_retry_locked(self):
+        delay = database._LOCK_RETRY_DELAY
+        database._LOCK_RETRY_DELAY = (0, 0)
+        calls = []
+
+        def flaky(fail):
+            calls.append(1)
+            if len(calls) <= fail:
+                raise sqlite3.OperationalError("database is locked")
+            return "ok"
+
+        try:
+            self.assertEqual(database.retry_locked(flaky, 2), "ok")
+            self.assertEqual(len(calls), 3)
+            calls.clear()
+            with self.assertRaises(sqlite3.OperationalError):
+                database.retry_locked(flaky, 99)
+            self.assertEqual(len(calls), database._LOCK_RETRIES + 1)
+
+            def broken():
+                calls.append(1)
+                raise sqlite3.OperationalError("no such table: x")
+
+            calls.clear()
+            with self.assertRaises(sqlite3.OperationalError):
+                database.retry_locked(broken)
+            self.assertEqual(len(calls), 1)
+        finally:
+            database._LOCK_RETRY_DELAY = delay
+
+    def test_connection_waits_for_locks(self):
+        with database._db() as conn:
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
 
 
 class QueryTests(unittest.TestCase):

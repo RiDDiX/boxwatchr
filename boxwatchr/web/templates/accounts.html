@@ -23,6 +23,9 @@
             <div>
                 <div class="d-flex align-items-center gap-2 mb-1">
                     <span class="fw-semibold">{{ account.name }}</span>
+                    {% if accounts|length > 1 and selected_account_id == account.id %}
+                    <span class="badge text-bg-primary">selected</span>
+                    {% endif %}
                     {% if account.enabled %}
                     <span class="badge text-bg-success">enabled</span>
                     {% else %}
@@ -53,7 +56,13 @@
                     {% endif %}
                 </div>
             </div>
-            <div class="d-flex gap-2">
+            <div class="d-flex flex-wrap gap-2">
+                {% if accounts|length > 1 and selected_account_id != account.id %}
+                <form method="post" action="/accounts/select/{{ account.id }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-outline-primary btn-sm">Use this account</button>
+                </form>
+                {% endif %}
                 <form method="post" action="/accounts/{{ account.id }}/toggle">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-outline-secondary btn-sm">
@@ -81,5 +90,8 @@
 
 <div class="small text-secondary mt-4">
     <p class="mb-1">Each account runs its own independent IMAP watcher. Changes here start, stop, or restart the watcher right away.</p>
+    {% if accounts|length > 1 %}
+    <p class="mb-1">Rules, presets and lists work on one account at a time. The Use this account button picks the account they show; the account menu in the top bar does the same.</p>
+    {% endif %}
 </div>
 {% endblock %}

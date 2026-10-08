@@ -13,6 +13,10 @@
     "too few tokens" for very short messages.
 </p>
 
+{% if all_accounts|length > 1 and not selected_account_id %}
+{% include "_account_chooser.html" %}
+{% endif %}
+
 {% if not accounts %}
 <div class="card"><div class="card-body text-center py-5">
     <p class="text-secondary mb-0">No accounts configured yet.</p>

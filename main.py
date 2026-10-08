@@ -3,9 +3,10 @@ import json
 import uuid
 import time
 import signal as _signal
+import threading
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, message_from_string
-from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, __version__
+from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, netcheck, __version__
 from boxwatchr.notes import action_sentence, failed_action_sentence, skipped_learn_sentence, build_notes_opener
 from boxwatchr.database import set_processing, clear_email_id_from_logs, enqueue_email, enqueue_email_update, get_known_uids, get_unprocessed_emails, get_email_by_content_hash, get_emails_by_message_id, get_email_by_uid, update_email_uid, compute_content_hash, compute_dedup_hash
 from boxwatchr.rules import TERMINAL_ACTIONS
@@ -269,9 +270,11 @@ def startup_scan(client, account, uidvalidity=None, stop_event=None):
     # decide what is untracked, or a just-processed message runs twice.
     database.flush()
     current_uids = imap.get_existing_uids(client)
-    known_uids = get_known_uids(folder, account_id=account_id)
+    # A long write elsewhere (the hourly prune) can hold the database for a
+    # while; retry here instead of dropping the IMAP connection.
+    known_uids = database.retry_locked(get_known_uids, folder, account_id=account_id)
     untracked = current_uids - known_uids
-    first_scan = not database.baseline_done(account_id, folder)
+    first_scan = not database.retry_locked(database.baseline_done, account_id, folder)
 
     # The first scan of a folder would otherwise run rspamd and every rule
     # over the whole mailbox. Only the first one: mail arriving later is
@@ -282,31 +285,31 @@ def startup_scan(client, account, uidvalidity=None, stop_event=None):
         )
         if _stopping(stop_event):
             return current_uids
-        database.mark_baseline_done(account_id, folder)
+        database.retry_locked(database.mark_baseline_done, account_id, folder)
         logger.info(
             "[%s] First scan of %s: baselined %s existing email(s) without taking action",
             account["name"], folder, count
         )
         return current_uids
     if first_scan:
-        database.mark_baseline_done(account_id, folder)
+        database.retry_locked(database.mark_baseline_done, account_id, folder)
 
     if not untracked:
         logger.debug("[%s] No untracked emails found in %s", account["name"], folder)
         return current_uids
 
-    # Records older than the prune window are deleted, so their messages
-    # come back as untracked. Don't run rules on them again.
-    if config.DB_PRUNE_DAYS > 0:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=config.DB_PRUNE_DAYS)).date()
+    # Pruned records come back as untracked, so record them and skip rules.
+    email_days = config.EMAIL_PRUNE_DAYS
+    if email_days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=email_days)).date()
         old = untracked - imap.search_since(client, cutoff)
         if old:
             count = _record_baseline(
                 client, account, old, uidvalidity,
-                "Older than the %s day retention window, no action taken." % config.DB_PRUNE_DAYS,
+                "Older than the %s day retention window, no action taken." % email_days,
                 stop_event,
             )
-            logger.info("[%s] Recorded %s untracked email(s) older than %s days without taking action", account["name"], count, config.DB_PRUNE_DAYS)
+            logger.info("[%s] Recorded %s untracked email(s) older than %s days without taking action", account["name"], count, email_days)
             if _stopping(stop_event):
                 return current_uids
             untracked -= old
@@ -338,7 +341,7 @@ def _retry_or_give_up(retry_count, notes):
     return 0, retry_count, "%s Will retry." % notes
 
 def reprocess_pending_emails(client, current_uids, account, stop_event=None):
-    pending = get_unprocessed_emails(account_id=account["id"], folder=account["folder"])
+    pending = database.retry_locked(get_unprocessed_emails, account_id=account["id"], folder=account["folder"])
     if not pending:
         logger.debug("[%s] No pending emails to reprocess", account["name"])
         return
@@ -775,6 +778,17 @@ def _wait_for_shutdown():
     while not health.shutdown_event.is_set():
         time.sleep(0.5)
 
+def _probe_dns():
+    # Warn only: rspamd still scores without its DNS lists and maps.
+    if netcheck.dns_works():
+        logger.info("DNS through unbound works (%s)", netcheck.DNS_PROBE_NAME)
+    else:
+        logger.warning(
+            "DNS through unbound failed (%s): rspamd blocklists and maps will not work. "
+            "Set DNS_FORWARDERS in your .env to a resolver this container can reach.",
+            netcheck.DNS_PROBE_NAME
+        )
+
 def _start():
     _print_banner()
 
@@ -789,6 +803,7 @@ def _start():
     health.start_services_sequentially()
     if health.shutdown_event.is_set():
         return
+    threading.Thread(target=_probe_dns, daemon=True, name="dns-probe").start()
     spam.warn_if_no_password()
     rspamd_admin.restore_managed_files()
     health.start_monitor()

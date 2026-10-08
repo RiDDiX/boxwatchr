@@ -1,11 +1,13 @@
 import json
 import os
+import socket
 import tempfile
+import threading
 import time
 import unittest
 
 import support
-from boxwatchr import config, database, rspamd_admin, spam
+from boxwatchr import config, database, netcheck, rspamd_admin, spam
 
 HEADER = "# Managed by boxwatchr. Edit these values on the rspamd page; changes here are overwritten.\n"
 
@@ -337,6 +339,41 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(spam.bayes_learns(stat), {"spam": 12, "ham": 8})
         self.assertIsNone(spam.bayes_learns(None))
         self.assertIsNone(spam.bayes_learns({"statfiles": []}))
+
+
+class DnsProbeTests(unittest.TestCase):
+    def serve(self, reply=None):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+
+        def run():
+            try:
+                query, addr = sock.recvfrom(512)
+            except OSError:
+                return
+            sock.sendto(reply(query), addr)
+
+        if reply is not None:
+            threading.Thread(target=run, daemon=True).start()
+        return sock.getsockname()
+
+    def test_query_format(self):
+        query = netcheck._dns_query("maps.rspamd.com", 0x1234)
+        self.assertEqual(query[:4], b"\x12\x34\x01\x00")
+        self.assertEqual(query[12:], b"\x04maps\x06rspamd\x03com\x00\x00\x01\x00\x01")
+
+    def test_answer_counts_as_working(self):
+        def answer(query):
+            record = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04"
+            return query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + query[12:] + record
+        self.assertTrue(netcheck.dns_works(server=self.serve(answer), timeout=2, attempts=1))
+
+    def test_servfail_and_silence_fail(self):
+        def servfail(query):
+            return query[:2] + b"\x81\x82\x00\x01\x00\x00\x00\x00\x00\x00" + query[12:]
+        self.assertFalse(netcheck.dns_works(server=self.serve(servfail), timeout=2, attempts=1))
+        self.assertFalse(netcheck.dns_works(server=self.serve(), timeout=0.2, attempts=2))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from boxwatchr.presets import pick_spam_folder
 from boxwatchr.rules import load_rules, validate_rule, refresh_missing_destinations
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, _check_csrf, _account_name, resolve_account_id,
-    _select_account_first, check_form_account, get_account_folders, logger,
+    _select_account_first, account_chooser, check_form_account, get_account_folders, logger,
 )
 
 
@@ -54,7 +54,7 @@ def _spam_folder_override(account_id, preset_row):
 def presets_list():
     account_id = resolve_account_id(require=True)
     if account_id is None:
-        return _select_account_first()
+        return account_chooser("Presets", "bi-shield-fill")
 
     presets = []
     for row in get_account_presets(account_id):

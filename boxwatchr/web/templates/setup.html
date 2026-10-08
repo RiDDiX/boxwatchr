@@ -104,7 +104,12 @@
                 <div class="col-12 col-md-4">
                     <label class="form-label">Log Retention</label>
                     <input type="number" name="db_prune_days" class="form-control" value="0" min="0">
-                    <div class="form-text">Delete log entries and email records older than this many days. 0 keeps everything.</div>
+                    <div class="form-text">Delete log entries older than this many days. 0 keeps every log entry.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label">Email history retention (days)</label>
+                    <input type="number" name="email_prune_days" class="form-control" value="0" min="0">
+                    <div class="form-text">Delete email records older than this many days. 0 keeps every email record.</div>
                 </div>
                 <div class="col-12 col-md-4">
                     <label class="form-label">Dry Run</label>

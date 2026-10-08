@@ -1,6 +1,6 @@
 import re
 from flask import flash, redirect, render_template, request, url_for
-from boxwatchr import config, rspamd_admin
+from boxwatchr import config, netcheck, rspamd_admin
 from boxwatchr.web.app import app, _require_auth, _require_csrf, logger
 
 _NUMBER_FIELDS = ("reject", "add_header", "greylist", "min_learns", "spam_threshold", "ham_threshold")
@@ -12,6 +12,7 @@ def _render(code=200, settings=None, errors=(), result=None, editor=None):
     return render_template(
         "rspamd.html",
         status=rspamd_admin.get_status(),
+        dns_ok=netcheck.dns_status(),
         settings=settings or rspamd_admin.load_settings(),
         rbl_names=rspamd_admin.RBL_NAMES,
         files=rspamd_admin.list_custom_files(),

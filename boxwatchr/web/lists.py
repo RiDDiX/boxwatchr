@@ -15,7 +15,7 @@ from boxwatchr.database import (
 from boxwatchr.presets import pick_spam_folder
 from boxwatchr.rules import load_rules
 from boxwatchr.web.app import (
-    app, _require_auth, _require_csrf, _account_name, resolve_account_id, _select_account_first,
+    app, _require_auth, _require_csrf, _account_name, resolve_account_id, _select_account_first, account_chooser,
     check_form_account, get_account_folders, logger,
 )
 
@@ -60,7 +60,7 @@ def _normalize_entry(kind, value):
 def lists_view():
     account_id = resolve_account_id(require=True)
     if account_id is None:
-        return _select_account_first()
+        return account_chooser("Lists", "bi-shield-check")
 
     grouped = get_account_lists(account_id)
     lists = [

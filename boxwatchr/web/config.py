@@ -1,7 +1,7 @@
 from flask import flash, render_template, request, redirect, session, url_for
 from boxwatchr import config
 from boxwatchr.database import bulk_set_config
-from boxwatchr.web.app import app, _require_auth, _require_csrf, _hash_password, _check_password, _LEVELS, logger
+from boxwatchr.web.app import app, _require_auth, _require_csrf, _hash_password, _check_password, _days, _LEVELS, logger
 from boxwatchr.web.login import _count_attempt, _forget_attempt
 
 @app.route("/config", methods=["GET"])
@@ -13,6 +13,7 @@ def config_page():
         log_level=config.LOG_LEVEL,
         dry_run=config.DRYRUN,
         db_prune_days=config.DB_PRUNE_DAYS,
+        email_prune_days=config.EMAIL_PRUNE_DAYS,
         check_for_updates=config.CHECK_FOR_UPDATES,
         has_password=bool(config.WEB_PASSWORD),
         show_logout=bool(config.WEB_PASSWORD),
@@ -28,12 +29,8 @@ def config_save():
     if log_level not in _LEVELS:
         log_level = "INFO"
 
-    try:
-        db_prune_days = int(request.form.get("db_prune_days", "0"))
-        if db_prune_days < 0:
-            db_prune_days = 0
-    except ValueError:
-        db_prune_days = 0
+    db_prune_days = _days(request.form, "db_prune_days")
+    email_prune_days = _days(request.form, "email_prune_days")
 
     dry_run = request.form.get("dry_run") == "true"
     check_for_updates = request.form.get("check_for_updates") != "false"
@@ -64,6 +61,7 @@ def config_save():
         "dry_run": "true" if dry_run else "false",
         "web_password": web_password_stored,
         "db_prune_days": str(db_prune_days),
+        "email_prune_days": str(email_prune_days),
         "check_for_updates": "true" if check_for_updates else "false",
     })
 

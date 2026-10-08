@@ -5,6 +5,7 @@ The mail pipeline itself (scan, reprocess, process) lives in main.py and
 is handed over with set_pipeline() so this module does not import main.
 """
 
+import imaplib
 import threading
 import time
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ BACKOFF_MAX = 120
 AUTH_RETRY_INTERVAL = 900  # retry auth / config failures every 15 minutes
 STABLE_AFTER = 60  # a watch loop that ran this long resets the backoff
 SYNC_JOIN_TIMEOUT = 60.0  # a replacement never starts while the old thread still runs
+
+# IMAP connection is gone. OSError covers socket, ssl and timeout.
+_CONNECTION_ERRORS = (imaplib.IMAP4.error, OSError)
 
 # Changing any of these needs a new connection.
 _RESTART_KEYS = ("host", "port", "username", "password", "folder", "tls_mode", "poll_interval")
@@ -172,7 +176,7 @@ class AccountWatcher:
                     # Queued rows still carry the old UIDs; write them before
                     # a UIDVALIDITY change retires those.
                     database.flush()
-                    previous = database.record_uidvalidity(self.account_id, folder, uidvalidity)
+                    previous = database.retry_locked(database.record_uidvalidity, self.account_id, folder, uidvalidity)
                     if previous is not None:
                         logger.warning(
                             "[%s] UIDVALIDITY of %s changed from %s to %s. Known UIDs were reset; "
@@ -211,7 +215,8 @@ class AccountWatcher:
                 if watch_started is not None and time.monotonic() - watch_started >= STABLE_AFTER:
                     self._set(backoff=BACKOFF_MIN)
                 self._fail("reconnecting", str(e))
-                logger.warning("[%s] IMAP connection dropped: %s - reconnecting in %ss", self.account_name, e, self.backoff)
+                kind = "IMAP connection dropped" if isinstance(e, _CONNECTION_ERRORS) else "watcher error"
+                logger.warning("[%s] %s: %s - reconnecting in %ss", self.account_name, kind, e, self.backoff)
                 self._stop_event.wait(self.backoff)
                 self._set(backoff=min(self.backoff * 2, BACKOFF_MAX))
             finally:

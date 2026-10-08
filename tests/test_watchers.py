@@ -205,13 +205,35 @@ class RealLoopTests(unittest.TestCase):
         imap.connect = connect
         watchers.set_pipeline(None, None, None)
         w = watchers.AccountWatcher(support.account_dict("a"), backoff=0)
-        w.start()
-        self.assertTrue(done.wait(2))
-        w.stop()
-        w.join(2)
+        with self.assertLogs("boxwatchr.watchers", "WARNING") as cm:
+            w.start()
+            self.assertTrue(done.wait(2))
+            w.stop()
+            w.join(2)
         self.assertFalse(w.is_alive())
         self.assertEqual(w.state, "stopped")
         self.assertIn("network down", w.last_error)
+        self.assertTrue(any("IMAP connection dropped: network down" in m for m in cm.output))
+
+    def test_other_errors_are_not_called_connection_drops(self):
+        attempts = []
+        done = threading.Event()
+
+        def connect(account=None, tls_mode=None):
+            attempts.append(1)
+            if len(attempts) >= 2:
+                done.set()
+            raise ValueError("bad state")
+        imap.connect = connect
+        watchers.set_pipeline(None, None, None)
+        w = watchers.AccountWatcher(support.account_dict("a"), backoff=0)
+        with self.assertLogs("boxwatchr.watchers", "WARNING") as cm:
+            w.start()
+            self.assertTrue(done.wait(2))
+            w.stop()
+            w.join(2)
+        self.assertTrue(any("watcher error: bad state" in m for m in cm.output))
+        self.assertFalse(any("IMAP connection dropped" in m for m in cm.output))
 
 
 class RescanTests(unittest.TestCase):

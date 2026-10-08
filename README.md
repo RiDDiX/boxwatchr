@@ -140,7 +140,7 @@ It's also written to `data/setup-token`, which is deleted once setup is complete
 - **Port mapping.** The dashboard used to listen on port 80 inside the container. It now listens on `WEB_PORT`, which defaults to 8143. If your compose file or `docker run` command maps `8143:80`, change it to `8143:8143`, or set `WEB_PORT=80` to keep the old mapping. If you change `WEB_PORT`, change the port in the healthcheck line of `docker-compose.yml` as well.
 - **rspamd web interface.** Port 11334 is no longer reachable from outside the container unless you set `RSPAMD_UI_EXPOSE=true`. See [rspamd web interface](#rspamd-web-interface).
 - **rspamd password.** If you don't set `RSPAMD_PASSWORD`, the generated password is no longer printed to the log and no longer changes on every start. It's in `data/rspamd-ui-password`.
-- **Log Retention** now also deletes email records older than the retention window, not just log entries.
+- **Email history retention.** 2.2.0 deleted email records together with log entries, using the Log Retention value. 2.2.1 stops that: Log Retention only deletes log entries again, and email records have their own setting, **Email history retention**, which keeps every record by default. Records that 2.2.0 already deleted can't be brought back.
 - **Image.** This fork publishes `ghcr.io/riddix/boxwatchr`. If you're coming from `nulcraft/boxwatchr`, change the image name.
 - **Database.** The schema is migrated automatically on the first start. Back up `data/` before you upgrade.
 
@@ -166,6 +166,8 @@ uid=1000(youruser) gid=1000(youruser) groups=...
 **SECURE_COOKIES** marks the session cookie as Secure. Set it to `true` when the dashboard is only ever reached over HTTPS, usually behind a reverse proxy.
 
 **TRUST_PROXY** makes boxwatchr take the client IP, scheme and host from the `X-Forwarded-*` headers. Set it to `true` when boxwatchr runs behind a reverse proxy. Without it, every request looks like it comes from the proxy, so the login rate limit (5 failed attempts per minute per IP) counts all your users as one. Leave it off when the port is reachable directly, otherwise clients can fake those headers and dodge the rate limit.
+
+**DNS_FORWARDERS** makes the built-in resolver forward every DNS query to the resolvers you list, comma-separated IPv4 addresses with an optional `@port` (`192.168.1.1` or `192.168.1.1@5353,192.168.1.2`). Leave it unset and the resolver asks the root DNS servers itself, which needs outbound port 53. Set it when your network blocks or intercepts that; see "cannot resolve maps.rspamd.com" under [Troubleshooting](#troubleshooting).
 
 **ALLOW_LOCAL_IMAP** affects the **Test Credentials** button and saving an account (in setup and on the Accounts page). By default both refuse IMAP hosts that resolve to a loopback, link-local or unspecified address, so they can't be used to probe the services inside the container or a cloud metadata endpoint. Private LAN addresses (192.168.x.x and friends) are allowed. Set it to `true` if your IMAP server really lives on one of the blocked addresses.
 
@@ -227,7 +229,9 @@ This is the folder boxwatchr monitors for new messages. Usually this is `INBOX`.
 
 **Log Level** controls how much detail shows up in the system logs. `INFO` is the right choice for most people. `DEBUG` is very noisy. Only use it if something is broken and you're trying to figure out why.
 
-**Log Retention** is how many days of history to keep. It applies to log entries and to email records. Set `0` to keep everything forever, or enter a number like `7` to clean up entries older than 1 week. Pruning runs once an hour. Word of warning: the logs table can grow to be HUGE. You've been warned. Prune often if necessary.
+**Log Retention** is how many days of log entries to keep. Set `0` to keep them forever, or enter a number like `7` to clean up entries older than 1 week. Pruning runs once an hour. Word of warning: the logs table can grow to be HUGE. You've been warned. Prune often if necessary.
+
+**Email history retention** is how many days of email records to keep (the rows on the Emails page, with their log entries). `0`, the default, keeps every email record. Most people want that: the records are how boxwatchr knows which mail it has already handled.
 
 **Dry Run:** Leave this alone for now. This is one of the most important features to understand, and it's covered in detail below. The short version is that when dry run is on, boxwatchr runs your rules and tells you what it would do, but doesn't actually move or modify any emails. Use this to make sure your rules are right before letting it loose.
 
@@ -247,7 +251,7 @@ If you'd rather have existing mail scored and run through your rules on the firs
 sqlite3 data/boxwatchr.db "INSERT OR REPLACE INTO config (key, value) VALUES ('baseline_new_accounts', 'false')"
 ```
 
-When Log Retention is set, mail in the folder that is older than the retention window is also recorded without any action, so pruned records don't get processed a second time.
+When Email history retention is set, mail in the folder that is older than the retention window is also recorded without any action, so pruned records don't get processed a second time. With it at `0` nothing is pruned and this never comes up.
 
 ---
 
@@ -263,10 +267,10 @@ Deleting an account deletes its rules, presets, lists and email history. Log ent
 
 ### All Accounts vs. one account
 
-With more than one account, the navbar has an account picker.
+With more than one account, the navbar has an account menu, and each account on the Accounts page has a **Use this account** button. Both do the same thing; the selected account gets a `selected` badge.
 
 - **All Accounts** shows everything on the Dashboard and Emails pages.
-- **Rules, Presets and Lists** always work on one account. Pick it in the navbar first. With only one account it's picked for you. If you switch accounts in another tab, a form still open for the old account is refused instead of changing the newly selected one.
+- **Rules, Presets and Lists** always work on one account. With several accounts and none selected, these pages show the accounts to pick from right there. With only one account it's picked for you. If you switch accounts in another tab, a form still open for the old account is refused instead of changing the newly selected one.
 - **Training** offers every account when All Accounts is selected, or just the selected one.
 - **Logs** has its own account filter. It shows the log lines tied to that account's emails.
 
@@ -486,7 +490,7 @@ Feeds reach your mail in two ways:
   | `BW_BLOCKLIST_FROM_HDR` | Domain in the `From` header | 6.0 |
   | `BW_BLOCKLIST_SENDER` | Envelope sender address | 8.0 |
 
-  rspamd reloads the map files on its own within a minute. `multimap.conf` itself is only read when rspamd starts, so after the first feed download, restart rspamd once with **Apply** on the rspamd page. If you already have your own `multimap.conf` in `config/rspamd/local.d/`, boxwatchr leaves it alone and rspamd won't score the feeds.
+  rspamd reloads the map files on its own within a minute. `multimap.conf` itself is only read when rspamd starts, so boxwatchr restarts rspamd once on its own after the first feed download. During that restart rspamd logs a few `rspamd_srv_handler: cannot read from worker's srv pipe` lines; they're harmless. If `multimap.conf` changes later, restart rspamd with **Apply** on the rspamd page. If you already have your own `multimap.conf` in `config/rspamd/local.d/`, boxwatchr leaves it alone and rspamd won't score the feeds.
 
 ---
 
@@ -543,7 +547,7 @@ You don't need to configure rspamd directly. It's running inside the container a
 
 If rspamd can't be reached, times out or answers with a server error, the email is kept pending and scored on a later rescan, up to 5 times. If rspamd rejects a message outright, the rules run without a score.
 
-DNS blocklists need a recursive resolver: most of them refuse queries that come through big public resolvers. The container runs its own (unbound), so outbound DNS on port 53 has to be allowed from your server.
+DNS blocklists need a recursive resolver: most of them refuse queries that come through big public resolvers. The container runs its own (unbound), so outbound DNS on port 53 has to be allowed from your server. If it isn't, set `DNS_FORWARDERS` (see [Troubleshooting](#troubleshooting)). boxwatchr checks the resolver at startup and logs a warning when it fails; the rspamd page shows the current state.
 
 ### Bayesian training
 
@@ -572,7 +576,7 @@ The **Training** page feeds a whole IMAP folder to rspamd's Bayes filter. Pick a
 
 The **rspamd** page lets you tune rspamd without editing files by hand.
 
-**Status** shows whether rspamd is reachable, its uptime, how many messages it scanned and learned, the Bayes learn counts, and whether it has loaded the blocklist maps. It also shows the installed rspamd version next to the latest release on GitHub (looked up at most every 6 hours, and only while Check for Updates is on in Config). rspamd is part of the image, so updating rspamd means pulling or rebuilding a newer boxwatchr image. The Dockerfile tracks the rspamd 4.x line. There is deliberately no button that updates the rspamd binary inside a running container.
+**Status** shows whether rspamd is reachable, whether the DNS resolver answers (checked again when the page loads, at most once a minute), its uptime, how many messages it scanned and learned, the Bayes learn counts, and whether it has loaded the blocklist maps. It also shows the installed rspamd version next to the latest release on GitHub (looked up at most every 6 hours, and only while Check for Updates is on in Config). rspamd is part of the image, so updating rspamd means pulling or rebuilding a newer boxwatchr image. The Dockerfile tracks the rspamd 4.x line. There is deliberately no button that updates the rspamd binary inside a running container.
 
 **Settings:**
 
@@ -635,7 +639,7 @@ Add, edit, enable, disable, delete and restart account watchers. See [Accounts](
 
 ### Config
 
-Log level, log retention, dry run, the update check and the web password. All changes take effect immediately without restarting the container. IMAP settings live on the Accounts page.
+Log level, log retention, email history retention, dry run, the update check and the web password. All changes take effect immediately without restarting the container. IMAP settings live on the Accounts page.
 
 Changing or removing the web password requires the current password. Changing it signs out every open session, including yours.
 
@@ -687,6 +691,7 @@ These go in `config/.env` and control container-level behavior. Everything else 
 | `SECURE_COOKIES` | `false` | `true` marks the session cookie Secure (HTTPS only) |
 | `TRUST_PROXY` | `false` | `true` trusts `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` from a reverse proxy |
 | `ALLOW_LOCAL_IMAP` | `false` | `true` allows loopback and link-local IMAP hosts in Test Credentials and the account forms |
+| `DNS_FORWARDERS` | *(unset)* | Comma-separated IPv4 resolvers (optional `@port`) the built-in resolver forwards every query to, instead of resolving on its own |
 
 ---
 
@@ -747,6 +752,18 @@ Use the **Run Rule** button on the rule to test it against your existing mail. I
 **The spam score is always 0.0**
 
 This usually means rspamd isn't running or the DNS resolver isn't working. Check `docker compose logs boxwatchr` for health check failures. rspamd needs working DNS to query blocklists, which is why boxwatchr includes its own internal resolver.
+
+**cannot resolve maps.rspamd.com, or spam scores stay low**
+
+Lines like `rspamd_map_dns_callback: cannot resolve maps.rspamd.com: query timed out` (or the same for `sa-update.surbl.org`), or boxwatchr's `DNS through unbound failed` warning at startup, mean the built-in resolver can't reach the root DNS servers. Usually the host or the network blocks or intercepts outbound port 53. rspamd then scores without its DNS blocklists and maps, so scores stay low. The rspamd page shows `DNS resolver: failing`.
+
+Set `DNS_FORWARDERS` in `config/.env` to a resolver this container can reach, such as your router or AdGuard / Pi-hole, and restart the container:
+
+```
+DNS_FORWARDERS=192.168.1.1
+```
+
+Public resolvers like `1.1.1.1` work for rspamd's maps, but Spamhaus and SURBL refuse queries that come through them, so those DNSBL results will be missing. The best setup is a local recursive resolver (unbound on your router, or Pi-hole / AdGuard with unbound behind it) as the forwarder, or allowing outbound DNS so the built-in one can recurse on its own.
 
 **The container is unhealthy or keeps restarting**
 

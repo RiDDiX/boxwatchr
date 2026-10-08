@@ -1,0 +1,14 @@
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Choose an account</h2>
+        <p class="small text-secondary mb-3">Several accounts are set up and none is selected. Pick the one to work on here, or switch any time with the account menu in the top bar.</p>
+        <div class="d-flex flex-wrap gap-2">
+            {% for acct in all_accounts %}
+            <form method="post" action="/accounts/select/{{ acct.id }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">{{ acct.name }}{% if not acct.enabled %} (disabled){% endif %}</button>
+            </form>
+            {% endfor %}
+        </div>
+    </div>
+</div>

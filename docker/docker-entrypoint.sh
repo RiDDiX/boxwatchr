@@ -162,6 +162,30 @@ if [ "$(stat -c %U /app/data/redis)" != "redis" ]; then
     chown -R -h redis:redis /app/data/redis
 fi
 
+# unbound resolves recursively unless DNS_FORWARDERS lists resolvers to
+# forward every query to (comma-separated, IP or IP@port). For hosts that
+# block or intercept outbound DNS.
+forward_conf=/etc/unbound/forward.conf
+: > "$forward_conf"
+if [ -n "$DNS_FORWARDERS" ]; then
+    addrs=""
+    set -f
+    for addr in $(printf '%s' "$DNS_FORWARDERS" | tr ',' ' '); do
+        case "$addr" in
+            *[!0-9.@]*|@*|*@)
+                echo "ERROR: DNS_FORWARDERS entry '$addr' is not an IPv4 address (IP or IP@port)."
+                exit 1 ;;
+        esac
+        addrs="$addrs    forward-addr: $addr
+"
+    done
+    set +f
+    if [ -n "$addrs" ]; then
+        printf 'forward-zone:\n    name: "."\n    forward-first: no\n%s' "$addrs" > "$forward_conf"
+        echo "INFO: unbound forwards all DNS queries to $DNS_FORWARDERS."
+    fi
+fi
+
 RSPAMD_PASSWORD_FILE=/app/data/rspamd-ui-password
 if [ -z "$RSPAMD_PASSWORD" ]; then
     if [ -s "$RSPAMD_PASSWORD_FILE" ]; then
