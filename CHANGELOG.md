@@ -16,7 +16,7 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 - rspamd page: status (uptime, scanned and learned counts, Bayes learns, loaded maps), installed vs. latest rspamd version, action thresholds, Bayes `min_learns` and autolearn settings, DNSBL toggles, and an editor for your own `local.d` files. Every save runs rspamd's config test and puts the previous files back if it fails. "Test configuration" and "Apply (restart rspamd)" restart rspamd through supervisord. Files are written to `config/rspamd/local.d/`.
 - Watchers are started, stopped and restarted as soon as an account is added, changed, enabled, disabled or deleted. A replacement only starts once the old watcher has stopped (it gets up to 60 s, scans stop between messages), so two watchers never work the same folder. The Accounts page shows each watcher's state, last error and processed count, and has a Restart button per account. A watcher that dies is restarted with backoff.
 - Account filter on the Logs page.
-- "Add matching rules" on the Lists page creates "Allowlisted senders" (learn ham) and "Blocklisted senders" (learn spam, move to the spam folder) at the top of the rule list.
+- "Add matching rules" on the Lists page creates "Allowlisted senders" (keep in place, no further rules) and "Blocklisted senders" (learn spam, move to the spam folder) at the top of the rule list. Allowlisting does not train Bayes.
 - `keep` rule action: leaves the message where it is and ends the actions, like a move does. A rule can't have both. With Continue processing, the last matching rule decides between move and keep.
 - One-time setup token for the first-run wizard, printed in the container log and written to `data/setup-token`. Setup and Test Credentials refuse to run without it.
 - Monitoring starts as soon as the setup wizard is saved. The container no longer needs a restart after setup.
@@ -43,7 +43,7 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 - Release notes in the update toast are shown as plain text.
 - Startup waits up to 90 seconds per service.
 - supervisord and the bundled services log to the container output.
-- Reverse proxy examples point at port 8143, forward the real scheme, cap request bodies at 2 MB and only allow `/rspamd/` from private networks.
+- Reverse proxy examples point at port 8143, forward the real scheme, cap request bodies at 2 MB and pass the rspamd web UI through at `/rspamd-ui/` for private networks only.
 - GitHub Actions updated to current major versions (Node.js 24) and pinned by commit.
 - Werkzeug 3.1.9, requests 2.34.2, idna 3.20, urllib3 2.8.0, cryptography 50.0.2.
 
