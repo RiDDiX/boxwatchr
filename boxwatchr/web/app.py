@@ -359,6 +359,31 @@ def get_account_folders(account_id):
         logger.warning("Could not list folders for account %s: %s", account_id, e)
         return []
 
+def refresh_destinations(account_id, folders):
+    """After the account's rules changed: note the move destinations missing
+    from folders and, with the create_missing_folders setting on, create them
+    on the server (one connection) and say so."""
+    from boxwatchr.rules import refresh_missing_destinations
+    missing = refresh_missing_destinations(account_id, folders)
+    if not missing or not config.enabled("create_missing_folders"):
+        return
+    try:
+        client = imap.connect(account=get_account_dict(account_id))
+    except Exception as e:
+        logger.warning("Could not connect to create the folder(s) %s for account %s: %s", ", ".join(missing), account_id, e)
+        return
+    try:
+        before = imap.list_folder_names(client)
+        after = imap.create_missing_destinations(client, account_id, before)
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+    created = [name for name in after if name not in before]
+    if created:
+        flash("Created the folder(s) %s on the server." % ", ".join(created), "info")
+
 def get_selected_account_name():
     acct_id = get_selected_account_id()
     if not acct_id:

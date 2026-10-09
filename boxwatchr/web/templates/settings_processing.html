@@ -5,7 +5,7 @@
     <div class="card mb-4">
         <div class="card-body">
             <h2 class="card-subtitle">Detection</h2>
-            <p class="small text-secondary">All of these are off by default. The ones that send something out say what.</p>
+            <p class="small text-secondary">The lookups are off by default. The ones that send something out say what.</p>
             {% for key, label, hint, on in flags %}
             <div class="form-check mb-2">
                 <input class="form-check-input" type="checkbox" name="{{ key }}" value="1" id="{{ key }}"{% if on %} checked{% endif %}>

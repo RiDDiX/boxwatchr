@@ -98,7 +98,10 @@ def _set_version(conn, version):
 
 @contextmanager
 def _transaction(conn):
-    conn.execute("BEGIN")
+    # IMMEDIATE takes the write lock up front, so the busy timeout applies.
+    # A deferred BEGIN that reads first and writes later gets "database is
+    # locked" at once when another connection is writing meanwhile.
+    conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except BaseException:

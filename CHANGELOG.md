@@ -9,6 +9,20 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-10-09
+
+### Added
+- Missing folders are created. A rule or preset that moves mail to a folder the server does not have (the spam folder of a fresh mailbox, for example) gets the folder created when the watcher connects or the rule is saved, and a manual quarantine or release creates its target folder too. Created folders are subscribed, so mail clients list them, and carry their special-use role (`\Junk`, `\Trash`, `\Archive` by name) on servers that let a client set it (`CREATE-SPECIAL-USE`: Cyrus, Stalwart; not Dovecot, Gmail or Microsoft, where clients go by the name). **Settings > Processing > Create missing folders**, on by default; off keeps the 2.4.0 behaviour of skipping such rules.
+- DNS fallback for hosts that block outbound DNS: when the root DNS servers are unreachable at startup and `DNS_FORWARDERS` is not set, the built-in resolver forwards to the resolvers in the container's `/etc/resolv.conf` (the host's) and logs it. `DNS_FORWARDERS` still chooses the resolver, and a loopback forwarder such as Docker's `127.0.0.11` now works.
+- Unraid Community Applications template in `contrib/unraid/boxwatchr.xml`: ports, paths, `PUID`/`PGID`, `TZ`, `DNS_FORWARDERS` and the advanced variables as template fields.
+
+### Fixed
+- `database is locked` from a dashboard write (enabling presets, saving rules) while a watcher was writing at the same moment. Write transactions now take the lock up front, so the 30 s busy timeout applies instead of failing at once.
+
+### Changed
+- The quarantine's Release button says where the message goes: **Move back to INBOX** (the folder it came from, or the watched folder when that is not known).
+- The DNS hint on the dashboard, the rspamd page and in the README names the `DNS_FORWARDERS` container variable instead of a `.env` file; Unraid, Portainer and `docker run` users never had one.
+
 ## [2.4.0] - 2026-10-08
 
 ### Added

@@ -29,9 +29,21 @@ class FakeClient:
         self.selected = None
         self.moves = []
         self.fetches = []
+        self.created = []
 
     def list_folders(self):
         return [((self.SPECIAL[n],) if n in self.SPECIAL else (), b"/", n) for n in self.folders]
+
+    def folder_exists(self, name):
+        return name in self.folders
+
+    def create_folder(self, name):
+        self.folders[name] = {}
+        self.next_uid[name] = 1
+        self.created.append(name)
+
+    def subscribe_folder(self, name):
+        pass
 
     def has_capability(self, cap):
         return cap == "MOVE"

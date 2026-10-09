@@ -42,6 +42,16 @@ class QuarantineTests(unittest.TestCase):
         database.flush()
         return database.get_emails_by_message_id(message_id, account_id="acct")[-1]
 
+    def test_manual_quarantine_creates_the_spam_folder(self):
+        del self.client.folders["Junk"]
+        del self.client.next_uid["Junk"]
+        self.process(2)
+        row = self.row("<h1@x>")
+        result = quarantine.quarantine(row["id"])
+        self.assertEqual(result["moved_to"], "Junk")
+        self.assertEqual(self.client.created, ["Junk"])
+        self.assertEqual(self.client.moves[-1], ("INBOX", 2, "Junk"))
+
     def test_release_puts_it_back_for_good(self):
         self.process(1)
         [listed] = quarantine.list("acct")

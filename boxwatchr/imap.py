@@ -238,21 +238,71 @@ def special_use_folders(client):
                 result.setdefault(canonical, name)
     return result
 
+# RFC 6154 roles by the folder's own name, for servers that let a client
+# set them (CREATE-SPECIAL-USE). Mail clients map a flagged folder without
+# asking; without the flag they go by these names anyway.
+SPECIAL_USE_BY_NAME = {
+    "junk": b"\\Junk", "spam": b"\\Junk", "junk e-mail": b"\\Junk", "junk email": b"\\Junk",
+    "trash": b"\\Trash", "deleted items": b"\\Trash", "deleted messages": b"\\Trash",
+    "archive": b"\\Archive", "archives": b"\\Archive",
+}
+
+
+def special_use_for(name):
+    """The special-use attribute a folder of this name stands for, or None."""
+    leaf = re.split(r"[./]", name or "")[-1].strip().lower()
+    return SPECIAL_USE_BY_NAME.get(leaf)
+
+
 def ensure_folder(client, name):
-    """Create the folder unless it exists. Returns True when it was created."""
+    """Create the folder unless it exists, flagged with its special use when
+    the server allows that, and subscribe it so clients list it. Returns
+    True when it was created."""
     if client.folder_exists(name):
         return False
+    use = special_use_for(name) if client.has_capability("CREATE-SPECIAL-USE") else None
     try:
-        client.create_folder(name)
+        if use:
+            # imapclient has no CREATE with arguments; the server may still say
+            # NO (another folder has the role), then a plain CREATE will do.
+            typ, _ = client._raw_command(b"CREATE", [client._normalise_folder(name), b"(USE (" + use + b"))"], uid=False)
+            if typ != "OK":
+                use = None
+        if not use:
+            client.create_folder(name)
     except Exception:
         # Created in the meantime by someone else is fine.
         if client.folder_exists(name):
             return False
         raise
+    try:
+        client.subscribe_folder(name)
+    except Exception as e:
+        logger.warning("Created folder %s but could not subscribe it: %s", name, e)
     with _folder_cache_lock:
         _folder_cache.clear()
-    logger.info("Created folder %s", name)
+    logger.info("Created folder %s%s", name, " (%s)" % use.decode() if use else "")
     return True
+
+
+def create_missing_destinations(client, account_id, folder_names):
+    """Create the rule destinations of the account that are not in
+    folder_names, when the create_missing_folders setting is on. Returns
+    folder_names plus what was created; what could not be created stays a
+    missing destination (rules.refresh_missing_destinations)."""
+    from boxwatchr import rules
+    names = list(folder_names)
+    missing = rules.refresh_missing_destinations(account_id, names)
+    if not missing or not config.enabled("create_missing_folders"):
+        return names
+    for name in missing:
+        try:
+            ensure_folder(client, name)
+            names.append(name)
+        except Exception as e:
+            logger.warning("Could not create the folder %s: %s", name, e)
+    rules.refresh_missing_destinations(account_id, names)
+    return names
 
 
 def get_existing_uids(client):

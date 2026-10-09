@@ -190,7 +190,7 @@ uid=1000(youruser) gid=1000(youruser) groups=...
 
 **TRUST_PROXY** makes boxwatchr take the client IP, scheme and host from the `X-Forwarded-*` headers. Set it to `true` when boxwatchr runs behind a reverse proxy. Without it, every request looks like it comes from the proxy, so the login rate limit (5 failed attempts per minute per IP) counts all your users as one. Leave it off when the port is reachable directly, otherwise clients can fake those headers and dodge the rate limit.
 
-**DNS_FORWARDERS** makes the built-in resolver forward every DNS query to the resolvers you list, comma-separated IPv4 addresses with an optional `@port` (`192.168.1.1` or `192.168.1.1@5353,192.168.1.2`). Leave it unset and the resolver asks the root DNS servers itself, which needs outbound port 53. Set it when your network blocks or intercepts that; see "cannot resolve maps.rspamd.com" under [Troubleshooting](#troubleshooting).
+**DNS_FORWARDERS** makes the built-in resolver forward every DNS query to the resolvers you list, comma-separated IPv4 addresses with an optional `@port` (`192.168.1.1` or `192.168.1.1@5353,192.168.1.2`). Leave it unset and the resolver asks the root DNS servers itself, which needs outbound port 53; when those are unreachable at startup it falls back to the resolvers in the container's `/etc/resolv.conf`. Set it to choose the resolver yourself (a local recursive resolver gives the best DNSBL results); see "cannot resolve maps.rspamd.com" under [Troubleshooting](#troubleshooting).
 
 **ALLOW_LOCAL_IMAP** affects the **Test Credentials** button and saving an account (in setup and on the Accounts page). By default both refuse IMAP hosts that resolve to a loopback, link-local or unspecified address, so they can't be used to probe the services inside the container or a cloud metadata endpoint. Private LAN addresses (192.168.x.x and friends) are allowed. Set it to `true` if your IMAP server really lives on one of the blocked addresses.
 
@@ -198,7 +198,7 @@ uid=1000(youruser) gid=1000(youruser) groups=...
 
 ## Running on Unraid, Portainer, Synology, or other Docker GUI platforms
 
-If your platform manages containers through a GUI rather than docker-compose, skip the `.env` file entirely. Configure the container like this:
+If your platform manages containers through a GUI rather than docker-compose, skip the `.env` file entirely. Unraid users can add the template from [`contrib/unraid/boxwatchr.xml`](contrib/unraid/boxwatchr.xml) (Docker tab > Add Container > Template repositories, or paste the raw URL `https://raw.githubusercontent.com/RiDDiX/boxwatchr/main/contrib/unraid/boxwatchr.xml`); it has every field below as a form field. Otherwise configure the container like this:
 
 **Image:** `ghcr.io/riddix/boxwatchr:latest`
 
@@ -368,7 +368,7 @@ You can create, edit, reorder, disable and delete rules from the **Rules** page 
 
 The rule form is a builder: pick a field, an operator and a value per condition row. Detection fields get a short hint and a yes/no or number input. A new rule can **Start from a template**: high spam score to the spam folder, lookalike senders, failed DMARC, brand-new sender domain, dangerous attachments, keep mail from contacts, newsletters to a folder.
 
-A rule that moves mail to a folder that doesn't exist on the server is skipped until the folder exists. boxwatchr logs a warning about it when the watcher connects.
+A rule that moves mail to a folder that doesn't exist on the server gets the folder created when the watcher connects or the rule is saved (**Settings > Processing > Create missing folders**, on by default). The folder is subscribed, so mail clients list it, and gets its special-use role (`\Junk` for Junk or Spam, `\Trash`, `\Archive`) where the server lets a client set one (`CREATE-SPECIAL-USE`); Dovecot, Gmail and Microsoft do not, and clients recognise Junk, Spam and Trash by name there. With that switch off, such rules are skipped until the folder exists, and boxwatchr logs a warning about it when the watcher connects.
 
 ---
 
@@ -1348,7 +1348,9 @@ This usually means rspamd isn't running or the DNS resolver isn't working. Check
 
 Lines like `rspamd_map_dns_callback: cannot resolve maps.rspamd.com: query timed out` (or the same for `sa-update.surbl.org`), or boxwatchr's `DNS through unbound failed` warning at startup, mean the built-in resolver can't reach the root DNS servers. Usually the host or the network blocks or intercepts outbound port 53. rspamd then scores without its DNS blocklists and maps, so scores stay low. The rspamd page shows `DNS resolver: failing`.
 
-Set `DNS_FORWARDERS` in `config/.env` to a resolver this container can reach, such as your router or AdGuard / Pi-hole, and restart the container:
+Since 2.4.1 the container notices this at startup: when the root DNS servers cannot be reached and `DNS_FORWARDERS` is not set, unbound forwards to the resolvers of the container's `/etc/resolv.conf` (the Docker DNS, so the host's resolvers) and logs `INFO: root DNS servers are not reachable, unbound forwards to ...`. That makes rspamd's maps work out of the box, but Spamhaus and SURBL refuse queries that arrive through public resolvers, so pick the resolver yourself when you can.
+
+Set the `DNS_FORWARDERS` environment variable of the container to a resolver it can reach, such as your router or AdGuard / Pi-hole, and restart the container. On Unraid, Portainer or Synology that is a variable in the container's settings; with `docker run` it is `-e DNS_FORWARDERS=192.168.1.1`; with compose it goes into `config/.env`:
 
 ```
 DNS_FORWARDERS=192.168.1.1

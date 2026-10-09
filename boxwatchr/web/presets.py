@@ -7,10 +7,10 @@ from boxwatchr.database import (
     delete_preset as db_delete_preset, sync_preset_rules,
 )
 from boxwatchr.presets import BUILT_IN_PRESETS, RISKS, account_context, override_json, parse_override, preset_rules
-from boxwatchr.rules import load_rules, validate_rule, refresh_missing_destinations
+from boxwatchr.rules import load_rules, validate_rule
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, _check_csrf, _account_name, resolve_account_id,
-    _select_account_first, account_chooser, check_form_account, get_account_folders, logger,
+    _select_account_first, account_chooser, check_form_account, get_account_folders, logger, refresh_destinations,
 )
 from boxwatchr.web.rules import _ACTION_LABELS
 
@@ -120,7 +120,7 @@ def _sync(account_id, row, enabled, override, folders=None, ctx=None):
         flash(message, "warning")
     load_rules(account_id)
     if folders:
-        refresh_missing_destinations(account_id, folders)
+        refresh_destinations(account_id, folders)
 
 
 def validate_preset_rules(rules):
@@ -284,7 +284,7 @@ def preset_destination(preset_id):
     if destination and not any(a.get("type") == "move" for a in actions):
         flash("'%s' does not move mail, so it has no destination." % row["name"], "danger")
         return redirect(url_for("presets_list"))
-    if destination and destination not in folders:
+    if destination and destination not in folders and not config.enabled("create_missing_folders"):
         flash("Folder '%s' does not exist on the server." % destination, "danger")
         return redirect(url_for("presets_list"))
 
@@ -327,7 +327,7 @@ def preset_actions_override(preset_id):
             mode = "flag_only" if request.form.get("flag_only") == "1" else "full"
             if destination and not default_destination:
                 error = "'%s' does not move mail, so it has no destination." % row["name"]
-            elif destination and folders and destination not in folders:
+            elif destination and folders and destination not in folders and not config.enabled("create_missing_folders"):
                 error = "Folder '%s' does not exist on the server." % destination
             current = {"destination": destination, "mode": mode}
             new_override = override_json(destination, mode)

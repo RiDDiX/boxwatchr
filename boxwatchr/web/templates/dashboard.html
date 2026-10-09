@@ -150,7 +150,7 @@
                         </tr>
                         {% endfor %}
                         <tr><td class="detail-label">rspamd</td><td>{% if st.rspamd %}<span class="badge text-bg-success">reachable</span>{% else %}<span class="badge text-bg-danger">not reachable</span>{% endif %}</td></tr>
-                        <tr><td class="detail-label">DNS resolver</td><td>{% if st.dns %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set DNS_FORWARDERS in .env, see the README</span>{% endif %}</td></tr>
+                        <tr><td class="detail-label">DNS resolver</td><td>{% if st.dns %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set the DNS_FORWARDERS container variable, see the README</span>{% endif %}</td></tr>
                         <tr>
                             <td class="detail-label">Bayes</td>
                             <td>

@@ -421,6 +421,7 @@ class RuleImportTests(WebTestCase):
                      "conditions": [{"field": "subject", "operator": "contains", "value": name}]}, **extra)
 
     def test_import(self):
+        database.set_config("create_missing_folders", "false")
         data = [
             self.rule("a", [{"type": "flag"}], continue_processing="false"),
             self.rule("b", [{"type": "mark_read"}], continue_processing="true"),
@@ -445,17 +446,47 @@ class RuleImportTests(WebTestCase):
         self.assertIn("e", {r["name"] for r in database.get_rules(A1)})
         self.assertIn("Could not reach the IMAP server to check folder(s) Nowhere.", self.flashes())
 
+    def test_import_creates_missing_folders(self):
+        created = []
+
+        class Client:
+            def list_folders(self):
+                return [((), b"/", n) for n in FOLDERS + created]
+
+            def folder_exists(self, name):
+                return name in FOLDERS + created
+
+            def create_folder(self, name):
+                created.append(name)
+
+            def has_capability(self, cap):
+                return False
+
+            def subscribe_folder(self, name):
+                pass
+
+            def logout(self):
+                pass
+
+        with mock.patch.object(imap, "connect", return_value=Client()):
+            r = self.post("/rules/import", rules_json=json.dumps([self.rule("c", [{"type": "move", "destination": "Nowhere"}])]))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(created, ["Nowhere"])
+        self.assertIn("c", {r["name"] for r in database.get_rules(A1)})
+        self.assertIn("Created the folder(s) Nowhere on the server.", self.flashes())
+
     def test_import_errors(self):
         for raw in ("[1]", "{}", "[{"):
             self.assertEqual(self.post("/rules/import", rules_json=raw).status_code, 400, raw)
 
     def test_rule_form_checks_folders_and_refreshes(self):
+        database.set_config("create_missing_folders", "false")
         form = {"name": "mv", "match": "all", "condition_field": "subject", "condition_operator": "contains",
                 "condition_value": "y", "action_type": "move", "action_destination": "Nowhere"}
         r = self.post("/rules/new", **form)
         self.assertEqual(r.status_code, 200)
         self.assertIn("does not exist on the server", r.get_data(as_text=True))
-        with mock.patch.object(rule_form_web, "refresh_missing_destinations") as refresh:
+        with mock.patch.object(rule_form_web, "refresh_destinations") as refresh:
             r = self.post("/rules/new", **dict(form, action_destination="Archive"))
         self.assertEqual(r.status_code, 302)
         refresh.assert_called_once_with(A1, FOLDERS)
@@ -745,6 +776,7 @@ class PresetRouteTests(WebTestCase):
         self.assertIn("already enabled", self.flashes("/presets"))
 
     def test_toggle_and_destination(self):
+        database.set_config("create_missing_folders", "false")
         self.assertEqual(self.post("/presets/phishing/toggle", account_id=A1).status_code, 302)
         self.assertIn("phishing", self.enabled())
         r = self.post("/presets/phishing/destination", account_id=A2, destination="Archive")
@@ -769,6 +801,7 @@ class PresetRouteTests(WebTestCase):
         return next(p["actions_override"] for p in database.get_account_presets(A1) if p["id"] == preset_id)
 
     def test_actions_page_destination_and_flag_only(self):
+        database.set_config("create_missing_folders", "false")
         self.post("/presets/phishing/toggle", account_id=A1)
         html = self.c.get("/presets/phishing/actions").get_data(as_text=True)
         self.assertIn('<option value="">spam folder (Junk) (default)</option>', html)

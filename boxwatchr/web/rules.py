@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 from flask import render_template, request, redirect, url_for, abort, flash, jsonify, session
-from boxwatchr import rules as _rules_engine
+from boxwatchr import config, rules as _rules_engine
 from boxwatchr.rules import validate_rule
 from boxwatchr.database import (
     db_connection, get_rules, get_rule, update_rule, delete_rule, move_rule_up, move_rule_down, insert_rule,
@@ -9,7 +9,7 @@ from boxwatchr.database import (
 )
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, account_chooser, check_form_account,
-    get_account_folders, logger,
+    get_account_folders, logger, refresh_destinations,
 )
 
 _FIELD_LABELS = {
@@ -309,7 +309,7 @@ def rules_import():
             skipped += 1
             continue
         destinations = {a["destination"] for a in validated["actions"] if a["type"] == "move"}
-        if folders and destinations - set(folders):
+        if folders and destinations - set(folders) and not config.enabled("create_missing_folders"):
             missing_folders |= destinations - set(folders)
             skipped += 1
             continue
@@ -343,7 +343,7 @@ def rules_import():
     if imported:
         _rules_engine.load_rules(account_id)
         if folders:
-            _rules_engine.refresh_missing_destinations(account_id, folders)
+            refresh_destinations(account_id, folders)
         logger.info("User imported %s rule(s) (%s duplicate(s), %s skipped)", imported, duplicates, skipped)
 
     parts = ["Imported %s rule(s)." % imported]

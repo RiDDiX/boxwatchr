@@ -6,12 +6,12 @@ from boxwatchr import audit, config, imap, presets, reports, rules as rules_engi
 from boxwatchr.database import db_connection, get_account, insert_rule, update_rule, enqueue_email_update
 from boxwatchr.notes import action_sentence
 from boxwatchr.rules import (
-    validate_rule, check_rule, load_rules, parse_headers, build_list_flags, refresh_missing_destinations,
+    validate_rule, check_rule, load_rules, parse_headers, build_list_flags,
     sender_display_name, TERMINAL_ACTIONS,
 )
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, _check_csrf, _account_name, resolve_account_id,
-    _select_account_first, check_form_account, get_account_dict, get_account_folders, logger,
+    _select_account_first, check_form_account, get_account_dict, get_account_folders, logger, refresh_destinations,
 )
 from boxwatchr.web.rules import _ACTION_LABELS, _account_rule, rules_list
 
@@ -249,7 +249,7 @@ def _rule_form(account_id, rule, row, form_action):
         else:
             missing = [a["destination"] for a in validated["actions"]
                        if a["type"] == "move" and a["destination"] not in folders]
-            if missing and folders:
+            if missing and folders and not config.enabled("create_missing_folders"):
                 error = "Folder %s does not exist on the server." % ", ".join(missing)
 
         if error is None:
@@ -268,7 +268,7 @@ def _rule_form(account_id, rule, row, form_action):
                     update_rule(rule_id=row["id"], enabled=row["enabled"], **fields)
                 load_rules(account_id)
                 if folders:
-                    refresh_missing_destinations(account_id, folders)
+                    refresh_destinations(account_id, folders)
             except Exception as e:
                 logger.error("Failed to save rule '%s': %s", validated["name"], e)
                 error = "Failed to save rule. Check the logs."

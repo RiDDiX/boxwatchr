@@ -23,6 +23,9 @@ GROUPS = (
 PROCESSING_FLAGS = (
     ("shadow_mode_global", "Shadow mode for every account",
      "Rules are evaluated and recorded but nothing is moved, flagged or learned."),
+    ("create_missing_folders", "Create missing folders",
+     "A rule or preset that moves mail to a folder the server does not have gets the folder created "
+     "when the watcher connects. Off: such rules are skipped until the folder exists."),
     ("nrd_enabled", "Domain age lookups (RDAP)",
      "Asks rdap.org when a sender domain was registered. Sends the domain name out."),
     ("geo_enabled", "Sending country and network",

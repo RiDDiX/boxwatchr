@@ -24,8 +24,8 @@
             <div class="card-body d-grid gap-2">
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-                <button type="submit" class="btn btn-sm btn-success" formaction="/quarantine/{{ row.id }}/release">Release</button>
-                <button type="submit" class="btn btn-sm btn-outline-success" formaction="/quarantine/{{ row.id }}/release_allow">Release + allow sender</button>
+                <button type="submit" class="btn btn-sm btn-success" formaction="/quarantine/{{ row.id }}/release">Move back to {{ row.origin_folder or row.account_folder or "Inbox" }}</button>
+                <button type="submit" class="btn btn-sm btn-outline-success" formaction="/quarantine/{{ row.id }}/release_allow">Move back + allow sender</button>
                 <button type="submit" class="btn btn-sm btn-outline-warning" formaction="/quarantine/{{ row.id }}/learn_spam">Learn as spam</button>
                 <button type="submit" class="btn btn-sm btn-outline-secondary" formaction="/quarantine/{{ row.id }}/learn_ham">Learn as ham</button>
                 <button type="submit" class="btn btn-sm btn-outline-secondary" formaction="/quarantine/{{ row.id }}/undo">Undo the last move</button>

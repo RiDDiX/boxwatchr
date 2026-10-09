@@ -37,7 +37,7 @@
                 <table class="table table-sm mb-0">
                     <tbody>
                         <tr><td class="detail-label">Controller</td><td>{% if status.ping %}<span class="badge text-bg-success">responding</span>{% else %}<span class="badge text-bg-danger">not responding</span>{% endif %}</td></tr>
-                        <tr><td class="detail-label">DNS resolver</td><td>{% if dns_ok %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set DNS_FORWARDERS in .env, see the README</span>{% endif %}</td></tr>
+                        <tr><td class="detail-label">DNS resolver</td><td>{% if dns_ok %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set the DNS_FORWARDERS container variable, see the README</span>{% endif %}</td></tr>
                         <tr><td class="detail-label">Installed version</td><td>{{ status.version or "unknown" }}</td></tr>
                         <tr><td class="detail-label">Latest release</td><td>
                             {% if not status.check_for_updates %}update check disabled in Config

@@ -237,6 +237,26 @@ fi
 # block or intercept outbound DNS.
 forward_conf=/etc/unbound/forward.conf
 : > "$forward_conf"
+
+write_forward_zone() {
+    # Docker's resolver lives on 127.0.0.11, which unbound refuses to query by default.
+    case "$1" in
+        *"forward-addr: 127."*) printf 'server:\n    do-not-query-localhost: no\n' > "$forward_conf" ;;
+    esac
+    printf 'forward-zone:\n    name: "."\n    forward-first: no\n%s' "$1" >> "$forward_conf"
+}
+
+root_dns_reachable() {
+    # One A query straight at three root servers, 3 s each.
+    python3 - <<'PY'
+import sys
+sys.path.insert(0, "/app")
+from boxwatchr.netcheck import dns_works
+ok = any(dns_works(name="a.root-servers.net", server=(ip, 53), timeout=3, attempts=1)
+         for ip in ("198.41.0.4", "199.9.14.201", "192.33.4.12"))
+sys.exit(0 if ok else 1)
+PY
+}
 if [ -n "$DNS_FORWARDERS" ]; then
     addrs=""
     set -f
@@ -251,8 +271,23 @@ if [ -n "$DNS_FORWARDERS" ]; then
     done
     set +f
     if [ -n "$addrs" ]; then
-        printf 'forward-zone:\n    name: "."\n    forward-first: no\n%s' "$addrs" > "$forward_conf"
+        write_forward_zone "$addrs"
         echo "INFO: unbound forwards all DNS queries to $DNS_FORWARDERS."
+    fi
+elif ! root_dns_reachable; then
+    # Hosts that block or intercept outbound DNS: without a forwarder the
+    # recursive lookups time out and rspamd loses its maps and DNSBLs. Fall
+    # back to the resolvers the container got from Docker (the host's).
+    addrs=""
+    for addr in $(awk '/^nameserver[ \t]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {print $2}' /etc/resolv.conf); do
+        addrs="$addrs    forward-addr: $addr
+"
+    done
+    if [ -n "$addrs" ]; then
+        write_forward_zone "$addrs"
+        echo "INFO: root DNS servers are not reachable, unbound forwards to $(awk '/^nameserver/ {printf "%s ", $2}' /etc/resolv.conf)from /etc/resolv.conf. Set DNS_FORWARDERS to choose the resolver."
+    else
+        echo "WARNING: root DNS servers are not reachable and /etc/resolv.conf has no IPv4 resolver. Set DNS_FORWARDERS."
     fi
 fi
 

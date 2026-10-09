@@ -5,8 +5,8 @@
 
 {% block content %}
 <p class="text-secondary small mb-3">
-    Messages boxwatchr moved out of the inbox, by a rule or a report. Release puts a message back where it came from;
-    release + allow also adds the sender to the allow list. Delete moves it to Trash on the server.
+    Messages boxwatchr moved out of the inbox, by a rule or a report. Move back puts a message back in the folder it came from
+    (the watched folder when that is not known); move back + allow also adds the sender to the allow list. Delete moves it to Trash on the server.
 </p>
 
 <form method="get" class="d-flex flex-wrap gap-2 align-items-end mb-3">
@@ -47,8 +47,8 @@
         <span class="small text-secondary"><span data-selected-count>0</span> selected</span>
         <select name="action" class="form-select form-select-sm w-auto" aria-label="Bulk action">
             <option value="">With selected...</option>
-            <option value="release">Release</option>
-            <option value="release_allow">Release + allow sender</option>
+            <option value="release">Move back to where it came from</option>
+            <option value="release_allow">Move back + allow sender</option>
             <option value="learn_spam">Learn as spam</option>
             <option value="learn_ham">Learn as ham</option>
             <option value="delete">Delete (to Trash)</option>
@@ -83,7 +83,7 @@
                     <td class="small"><code>{{ row.quarantine_folder or '' }}</code></td>
                     <td class="text-nowrap text-end">
                         {% if row.quarantined_at %}
-                        <button type="submit" class="btn btn-sm btn-outline-success" formaction="/quarantine/{{ row.id }}/release">Release</button>
+                        <button type="submit" class="btn btn-sm btn-outline-success" formaction="/quarantine/{{ row.id }}/release">Move back to {{ row.origin_folder or row.account_folder or "Inbox" }}</button>
                         {% endif %}
                     </td>
                 </tr>

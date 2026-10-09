@@ -61,6 +61,7 @@ DEFAULTS = {
     "digest_cadence": "off",  # off, daily or weekly
     "digest_to": "",
     "shadow_mode_global": "false",
+    "create_missing_folders": "true",
     "retro_scan_days": "7",
     "llm_enabled": "false",
     "llm_url": "",

@@ -77,6 +77,8 @@ def _move(account, row, source, target, client=None, fetch=False):
             if client.has_capability("UIDPLUS"):
                 client.expunge([uid])
         else:
+            if config.enabled("create_missing_folders"):
+                imap.ensure_folder(client, target)
             imap.move_message(client, uid, target, email_id=row["id"])
         return raw
     finally:

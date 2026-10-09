@@ -221,7 +221,7 @@ def _query(account_id, filters, page):
     with db_connection() as conn:
         total = conn.execute("SELECT COUNT(*)" + sql, params).fetchone()[0]
         rows = conn.execute(
-            "SELECT e.id, e.account_id, a.name AS account_name, e.sender, e.subject, e.spam_score, e.quarantined_at,"
+            "SELECT e.id, e.account_id, a.name AS account_name, a.folder AS account_folder, e.sender, e.subject, e.spam_score, e.quarantined_at,"
             " e.quarantine_folder, e.origin_folder, e.released_at, e.message_size" + sql +
             " ORDER BY COALESCE(e.quarantined_at, e.released_at) DESC LIMIT ? OFFSET ?",
             params + [_PAGE_SIZE, (page - 1) * _PAGE_SIZE],
@@ -236,7 +236,7 @@ def _query(account_id, filters, page):
 def _row(email_id):
     with db_connection() as conn:
         row = conn.execute(
-            "SELECT e.*, a.name AS account_name FROM emails e LEFT JOIN accounts a ON a.id = e.account_id"
+            "SELECT e.*, a.name AS account_name, a.folder AS account_folder FROM emails e LEFT JOIN accounts a ON a.id = e.account_id"
             " WHERE e.id = ? AND (e.quarantined_at IS NOT NULL OR e.released_at IS NOT NULL)", (email_id,)).fetchone()
     selected = resolve_account_id()
     if row is None or (selected and row["account_id"] != selected):

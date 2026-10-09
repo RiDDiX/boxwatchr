@@ -204,10 +204,30 @@ class OverrideTests(unittest.TestCase):
 
 
 class FolderClient:
-    def __init__(self, names, race=False):
+    def __init__(self, names, race=False, special_use=False, refuse_use=False):
         self.names = list(names)
         self.race = race
+        self.special_use = special_use
+        self.refuse_use = refuse_use
         self.created = []
+        self.raw = []
+        self.subscribed = []
+
+    def has_capability(self, cap):
+        return cap == "CREATE-SPECIAL-USE" and self.special_use
+
+    def _normalise_folder(self, name):
+        return ('"%s"' % name).encode()
+
+    def _raw_command(self, command, args, uid=True):
+        self.raw.append((command, args, uid))
+        if self.refuse_use:
+            return "NO", [b"[USEATTR] Junk already has it"]
+        self.names.append(args[0].decode().strip('"'))
+        return "OK", [b"Completed"]
+
+    def subscribe_folder(self, name):
+        self.subscribed.append(name)
 
     def list_folders(self):
         return [((b"\\HasNoChildren", b"\\Junk") if n == "Spam" else (b"\\HasNoChildren",), b"/", n)
@@ -228,6 +248,23 @@ class FolderTests(unittest.TestCase):
     def setUp(self):
         support.fresh_db()
         support.add_account("acct")
+
+    def test_created_folders_get_their_role_and_a_subscription(self):
+        self.assertEqual(imap.special_use_for("INBOX/Junk"), b"\\Junk")
+        self.assertEqual(imap.special_use_for("INBOX.Deleted Items"), b"\\Trash")
+        self.assertIsNone(imap.special_use_for("Newsletters"))
+        plain = FolderClient(["INBOX"])
+        self.assertTrue(imap.ensure_folder(plain, "Junk"))
+        self.assertEqual((plain.created, plain.raw, plain.subscribed), (["Junk"], [], ["Junk"]))
+        able = FolderClient(["INBOX"], special_use=True)
+        self.assertTrue(imap.ensure_folder(able, "Junk"))
+        self.assertEqual(able.raw, [(b"CREATE", [b'"Junk"', b"(USE (\\Junk))"], False)])
+        self.assertEqual((able.created, able.subscribed), ([], ["Junk"]))
+        self.assertTrue(imap.ensure_folder(able, "Newsletters"))
+        self.assertEqual(able.created, ["Newsletters"])
+        refused = FolderClient(["INBOX"], special_use=True, refuse_use=True)
+        self.assertTrue(imap.ensure_folder(refused, "Spam"))
+        self.assertEqual((len(refused.raw), refused.created), (1, ["Spam"]))
 
     def test_special_use_and_ensure_folder(self):
         client = FolderClient(["INBOX", "Spam"])

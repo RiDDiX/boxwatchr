@@ -121,7 +121,8 @@ class AccountWatcher:
                 self.state = "idle"
                 self.last_ok_at = _now()
 
-    def _refresh_destinations(self, folder_names):
+    def _refresh_destinations(self, client, folder_names):
+        folder_names = imap.create_missing_destinations(client, self.account_id, folder_names)
         missing = rules.refresh_missing_destinations(self.account_id, folder_names)
         if missing and missing != self.missing_destinations:
             logger.warning(
@@ -161,7 +162,7 @@ class AccountWatcher:
         self._set(state="scanning")
         try:
             # Folders created or rules changed since the connect.
-            self._refresh_destinations(self._preset_folders(client, imap.list_folder_names(client)))
+            self._refresh_destinations(client, self._preset_folders(client, imap.list_folder_names(client)))
             current_uids = scan(client, self.account, uidvalidity=uidvalidity, stop_event=self._stop_event)
             # Retry failed actions / rspamd outages between reconnects too.
             # Dry-run rows stay pending on purpose, so skip them there.
@@ -205,7 +206,7 @@ class AccountWatcher:
                     self._fail("stopped", "watched folder %r not found on the server" % folder, config_error=True)
                     return
                 self.missing_destinations = []
-                self._refresh_destinations(folder_names)
+                self._refresh_destinations(client, folder_names)
 
                 info = imap.select_folder(client, folder)
                 uidvalidity = info.get(b"UIDVALIDITY")

@@ -245,15 +245,36 @@ class RealLoopTests(unittest.TestCase):
 
 class RescanTests(unittest.TestCase):
     class Client:
+        def __init__(self):
+            self.folders = ["INBOX", "Junk"]
+            self.created = []
+
         def list_folders(self):
-            return [((), b"/", "INBOX"), ((), b"/", "Junk")]
+            return [((), b"/", n) for n in self.folders]
+
+        def folder_exists(self, name):
+            return name in self.folders
+
+        def create_folder(self, name):
+            self.folders.append(name)
+            self.created.append(name)
+
+        def has_capability(self, cap):
+            return False
+
+        def subscribe_folder(self, name):
+            pass
+
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("a")
 
     def tearDown(self):
         with rules._rules_lock:
             rules._rules.clear()
             rules._missing_destinations.clear()
 
-    def test_rescan_refreshes_destinations_and_passes_stop_event(self):
+    def _rescan(self):
         rule = rules.validate_rule({
             "name": "To Archive", "conditions": [{"field": "subject", "operator": "contains", "value": "x"}],
             "actions": [{"type": "move", "destination": "Archive"}],
@@ -268,10 +289,24 @@ class RescanTests(unittest.TestCase):
         def reprocess(client, current_uids, account, stop_event=None):
             calls.append(("reprocess", stop_event))
 
+        client = self.Client()
         w = watchers.AccountWatcher(support.account_dict("a"))
-        self.assertEqual(w._rescan(scan, reprocess, self.Client(), 5), {1})
-        self.assertEqual(w.missing_destinations, ["Archive"])
+        self.assertEqual(w._rescan(scan, reprocess, client, 5), {1})
         self.assertEqual(calls, [("scan", w._stop_event), ("reprocess", w._stop_event)])
+        return w, client
+
+    def test_rescan_creates_missing_destinations(self):
+        w, client = self._rescan()
+        self.assertEqual(client.created, ["Archive"])
+        self.assertEqual(w.missing_destinations, [])
+        self.assertEqual(len(rules.evaluate({"subject": "x"}, account_id="a")), 1)
+
+    def test_rescan_only_notes_missing_destinations_when_creating_is_off(self):
+        from boxwatchr import database
+        database.set_config("create_missing_folders", "false")
+        w, client = self._rescan()
+        self.assertEqual(client.created, [])
+        self.assertEqual(w.missing_destinations, ["Archive"])
         self.assertEqual(rules.evaluate({"subject": "x"}, account_id="a"), [])
 
 
