@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from urllib.parse import parse_qs, urlparse
 import threading
 import time
 import unittest
@@ -22,9 +23,12 @@ from boxwatchr.web import login as login_web, rule_form as rule_form_web, rules 
 from boxwatchr.web import setup as setup_web, training as training_web  # noqa: E402
 from boxwatchr.web import presets as presets_web, report_api, rspamd_admin as rspamd_web  # noqa: E402
 from boxwatchr import presets, rspamd_admin  # noqa: E402
+from boxwatchr import newsletters, oauth2, oidc, rescan, sessions, totp  # noqa: E402
+from boxwatchr.web import api_stats, email_detail as email_detail_web  # noqa: E402
 
 app.config["TESTING"] = True
 web_app._PBKDF2_ITERATIONS = 1000  # the real 600000 rounds make every login slow
+newsletters.refresh_unread_soon = lambda account_id: False
 
 A1, A2 = "acct-one", "acct-two"
 FOLDERS = []
@@ -120,17 +124,21 @@ class PageTests(WebTestCase):
         self.assertEqual(r.status_code, 200)
         for header in ("Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"):
             self.assertIn(header, r.headers)
-        any_account = ["/dashboard", "/emails", "/training", "/training/jobs.json", "/logs", "/logs?account_id=nope",
-                       "/accounts", "/accounts/%s/edit" % A1, "/config", "/rspamd", "/rspamd?new=1", "/blocklists",
-                       "/blocklists/status.json", "/blocklists?q=x@example.org", "/api/version/check",
+        # /config redirects to /settings/general
+        any_account = ["/dashboard", "/dashboard?range=24h", "/dashboard?range=nope", "/activity", "/emails",
+                       "/emails?filter=spam&q=x", "/training", "/training/jobs.json", "/logs", "/logs?account_id=nope",
+                       "/accounts", "/accounts/new", "/accounts/%s/edit" % A1, "/settings/general", "/rspamd",
+                       "/rspamd?new=1", "/blocklists", "/blocklists/status.json", "/blocklists?q=x@example.org",
+                       "/api/version/check", "/api/stats", "/api/search?q=ab",
                        "/presets/crypto-scams", "/presets/crypto-scams/edit"]
         choosers = ["/rules", "/presets", "/lists"]
-        per_account = ["/rules/new", "/presets/crypto-scams/actions"]
+        per_account = ["/rules/new", "/rules/new?template=lookalike", "/presets/crypto-scams/actions"]
         for path in any_account + choosers:
             self.assertEqual(self.c.get(path).status_code, 200, path)
         for path in per_account:
             self.assertEqual(self.c.get(path).status_code, 302, path)
         self.assertEqual(self.c.get("/emails/missing").status_code, 404)
+        self.assertEqual(self.c.get("/config").status_code, 302)
 
         self.select(A1)
         for path in any_account + choosers + per_account:
@@ -145,7 +153,8 @@ class PageTests(WebTestCase):
         for path in ("/rules", "/rules/new", "/presets", "/presets/crypto-scams/actions", "/lists",
                      "/blocklists", "/training"):
             self.assertIn(field, self.c.get(path).get_data(as_text=True), path)
-        self.assertEqual(self.c.get("/rules").get_data(as_text=True).count(field), 6)
+        # Import, reorder, and per rule: up, down, enable, shadow, run, delete.
+        self.assertEqual(self.c.get("/rules").get_data(as_text=True).count(field), 8)
 
     def test_page_number_is_clamped(self):
         for path in ("/emails", "/logs"):
@@ -173,8 +182,8 @@ class AccountSelectionTests(WebTestCase):
         self.assertIn("script-src 'self'", r.headers["Content-Security-Policy"])
         self.assertIn('data-bs-toggle="dropdown"', html)
         for target in ("all", A1, A2):
-            # The navbar menu and the one next to the page title.
-            self.assertEqual(html.count('action="/accounts/select/%s"' % target), 2, target)
+            # one menu, in the top bar, not next to the title
+            self.assertEqual(html.count('action="/accounts/select/%s"' % target), 1, target)
         self.assertLess(html.index("/static/vendor/bootstrap/bootstrap.bundle.min.js"), html.index("</body>"))
         js = self.c.get("/static/vendor/bootstrap/bootstrap.bundle.min.js")
         self.assertEqual(js.status_code, 200)
@@ -184,8 +193,8 @@ class AccountSelectionTests(WebTestCase):
         for path in ("/rules", "/presets", "/lists", "/training"):
             html = self.c.get(path).get_data(as_text=True)
             self.assertIn("Choose an account", html, path)
-            # Navbar menu plus the chooser; training also keeps its title menu.
-            self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 3 if path == "/training" else 2, path)
+            # Top bar menu plus the chooser.
+            self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 2, path)
         self.select(A2)
         for path in ("/rules", "/presets", "/lists", "/training"):
             self.assertNotIn("Choose an account", self.c.get(path).get_data(as_text=True), path)
@@ -216,7 +225,7 @@ class SettingsTests(WebTestCase):
         self.post("/config", db_prune_days="7", email_prune_days="90", **fields)
         self.assertEqual((config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS), (7, 90))
         self.assertEqual(database.get_config("email_prune_days"), "90")
-        html = self.c.get("/config").get_data(as_text=True)
+        html = self.c.get("/settings/general").get_data(as_text=True)
         self.assertIn('name="email_prune_days" class="form-control" value="90"', html)
         self.assertIn("0 keeps every email record", html)
 
@@ -278,7 +287,7 @@ class LoginLimitTests(WebTestCase):
     def test_password_change_uses_the_login_limiter(self):
         self.set_password("pw")
         self.assertEqual(self.login(self.c, "pw").status_code, 302)
-        self.tok = csrf(self.c, "/config")
+        self.tok = csrf(self.c, "/settings/general")
         stored = config.WEB_PASSWORD
         for _ in range(5):
             r = self.post("/config", web_password="new", current_password="wrong")
@@ -481,20 +490,22 @@ TITLE_RE = re.compile(r'<h1 [^>]*page-title[^>]*>.*?</h1>', re.S)
 class AccountSwitchTests(WebTestCase):
     PAGES = ("/dashboard", "/emails", "/rules", "/presets", "/lists", "/training", "/logs")
 
-    def test_title_menu_sits_next_to_the_title(self):
+    def test_menu_sits_in_the_top_bar(self):
+        # the account menu is in the top bar only, never in the title
         self.select(A1)
         for path in self.PAGES:
             html = self.c.get(path).get_data(as_text=True)
-            self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 2, path)
+            self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 1, path)
+            self.assertLess(html.index('class="app-topbar"'), html.index('action="/accounts/select/%s"' % A2), path)
             self.assertNotIn("badge", TITLE_RE.search(html).group(0), path)
-            # Selected account: both menus use the filled button.
-            self.assertEqual(html.count("btn btn-sm btn-primary dropdown-toggle"), 2, path)
+            # Selected account: the menu uses the filled button.
+            self.assertEqual(html.count("btn btn-sm btn-primary dropdown-toggle"), 1, path)
             self.assertNotIn("btn-outline-secondary dropdown-toggle", html, path)
 
     def test_all_accounts_uses_the_outline_button(self):
         for path in ("/dashboard", "/emails", "/logs"):
             html = self.c.get(path).get_data(as_text=True)
-            self.assertEqual(html.count("btn btn-sm btn-outline-secondary dropdown-toggle"), 2, path)
+            self.assertEqual(html.count("btn btn-sm btn-outline-secondary dropdown-toggle"), 1, path)
             self.assertNotIn("btn-primary dropdown-toggle", html, path)
 
     def test_single_account_gets_a_plain_badge(self):
@@ -502,12 +513,14 @@ class AccountSwitchTests(WebTestCase):
         config.reload()
         for path in self.PAGES + ("/rules/new", "/presets/crypto-scams/actions"):
             html = self.c.get(path).get_data(as_text=True)
-            self.assertNotIn('data-bs-toggle="dropdown"', html, path)
+            # The user menu is a dropdown too, so look for the account forms.
+            self.assertNotIn('action="/accounts/select/', html, path)
             self.assertIn('<span class="badge account-badge"><i class="bi bi-person-fill me-1"></i>One</span>', html, path)
             self.assertNotIn("account-badge", TITLE_RE.search(html).group(0), path)
 
     def test_badge_is_readable(self):
-        with open(os.path.join(ROOT, "boxwatchr", "web", "static", "styles", "main.css")) as f:
+        # the badge lives in components.css
+        with open(os.path.join(ROOT, "boxwatchr", "web", "static", "styles", "components.css")) as f:
             css = f.read()
         block = css[css.index(".account-badge {"):]
         block = block[:block.index("}")]
@@ -997,7 +1010,9 @@ class RspamdAntivirusTests(WebTestCase):
         for secret in ("av_virustotal_apikey", "av_metadefender_apikey", "av_kaspersky_se_auth_string"):
             self.assertIn('type="password" id="%s" name="%s" value=""' % (secret, secret), html)
         self.assertIn("/static/scripts/rspamd.js", html)
-        self.assertEqual(self.c.get("/static/scripts/rspamd.js").status_code, 200)
+        js = self.c.get("/static/scripts/rspamd.js")
+        self.assertEqual(js.status_code, 200)
+        js.close()
 
     def test_validation_errors(self):
         key = "a" * 64
@@ -1057,6 +1072,540 @@ class RspamdAntivirusTests(WebTestCase):
         self.assertEqual(rspamd_admin.load_settings()["antivirus"]["virustotal"]["apikey"], key)
         self.assertEqual(rspamd_web._secret_hint("short"), "saved")
         self.assertEqual(rspamd_web._secret_hint(""), "")
+
+
+def add_email(email_id, account_id=A1, ago="-1 hours", **fields):
+    """An emails row processed `ago` (an SQLite modifier) with the given columns."""
+    row = {"id": email_id, "account_id": account_id, "uid": str(abs(hash(email_id)) % 100000), "folder": "INBOX",
+           "sender": "%s@example.org" % email_id, "subject": "subject %s" % email_id, "processed": 1}
+    row.update(fields)
+    names = ", ".join(row)
+    marks = ", ".join("?" * len(row))
+    with database._db() as conn:
+        conn.execute("INSERT INTO emails (%s, processed_at) VALUES (%s, datetime('now', ?))" % (names, marks),  # noqa: S608 - test column names
+                     tuple(row.values()) + (ago,))
+        conn.commit()
+
+
+class ShellTests(WebTestCase):
+    def test_sidebar_entries_and_active_item(self):
+        html = self.c.get("/dashboard").get_data(as_text=True)
+        for href in ("/dashboard", "/activity", "/emails", "/quarantine", "/newsletters", "/senders", "/training",
+                     "/rescan", "/rules", "/presets", "/lists", "/blocklists", "/rspamd", "/campaigns", "/accounts",
+                     "/settings/general", "/logs", "/settings/about"):
+            self.assertIn('href="%s" class="side-link' % href, html, href)
+        self.assertIn('<a href="/dashboard" class="side-link active" aria-current="page">', html)
+        for path, href in (("/settings/about", "/settings/about"), ("/settings/security", "/settings/general"),
+                           ("/config", "/settings/general"), ("/emails/x", "/emails"), ("/", "/dashboard"),
+                           ("/blocklists/status.json", "/blocklists"), ("/nowhere", None)):
+            item = web_app.nav_item_for(path)
+            self.assertEqual(item["href"] if item else None, href, path)
+
+    def test_top_bar_pills_toasts_and_theme(self):
+        html = self.c.get("/dashboard").get_data(as_text=True)
+        self.assertNotIn("pill-danger", html)
+        self.assertNotIn("pill-violet", html)
+        self.assertLess(html.index("/static/scripts/theme.js"), html.index("</head>"))
+        database.set_config("dry_run", "true")
+        database.set_config("shadow_mode_global", "true")
+        config.reload()
+        html = self.c.get("/dashboard").get_data(as_text=True)
+        self.assertIn('class="pill pill-danger"', html)
+        self.assertIn('class="pill pill-violet"', html)
+        # Flash messages arrive as toasts.
+        self.post("/lists/add", kind="block_domain", value="a.example")
+        html = self.c.get("/accounts").get_data(as_text=True)
+        self.assertIn('class="toast bw-toast bw-toast-warning show"', html)
+        self.assertIn("Use button on the Accounts page", html)
+
+    def test_account_dots(self):
+        watchers.status = lambda: [{"account_id": A1, "alive": True, "state": "idle", "last_error": None}]
+        try:
+            database.update_account_enabled(A2, 0)
+            html = self.c.get("/dashboard").get_data(as_text=True)
+        finally:
+            watchers.status = lambda: []
+        self.assertIn('<li title="idle"><span class="status-dot ok"></span><span>One</span></li>', html)
+        self.assertIn('<li title="disabled"><span class="status-dot off"></span><span>Two</span></li>', html)
+
+    def test_scripts_are_files(self):
+        # CSP script-src 'self': every <script> loads a file.
+        folder = os.path.join(ROOT, "boxwatchr", "web", "templates")
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name)) as f:
+                for tag in re.findall(r"<script\b[^>]*>", f.read()):
+                    self.assertIn(" src=", tag, name)
+
+    def test_embed_mode_has_no_shell(self):
+        add_email("e1")
+        html = self.c.get("/emails/e1?embed=1").get_data(as_text=True)
+        self.assertNotIn('class="app-sidebar', html)
+        self.assertIn('class="embed-body"', html)
+        self.assertIn('class="app-sidebar', self.c.get("/emails/e1").get_data(as_text=True))
+
+
+class StatsApiTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        api_stats.clear_cache()
+        add_email("spam1", spam_score=12.0, rspamd_action="add header", rule_matched=json.dumps(
+            {"name": "r", "matched": ["r"]}), rspamd_symbols=json.dumps(["BAYES_SPAM"]),
+            actions=json.dumps([{"type": "move", "destination": "Junk"}]), quarantined_at=support.now())
+        add_email("ham1", spam_score=0.5, rspamd_action="no action")
+        add_email("ham2", spam_score=-1.0, rspamd_action="no action", ago="-3 days")
+        add_email("old", spam_score=6.0, rspamd_action="add header", ago="-10 days")
+        add_email("pend", processed=0)
+        add_email("rel", spam_score=7.0, rspamd_action="add header", released_at=support.now())
+        add_email("other", account_id=A2, spam_score=20.0, rspamd_action="reject")
+
+    def stats(self, query="range=7d&account=%s" % A1, client=None, headers=None):
+        r = (client or self.c).get("/api/stats?" + query, headers=headers or {})
+        return r
+
+    def test_kpis_series_and_breakdowns(self):
+        data = self.stats().get_json()
+        kpis = {k["key"]: k for k in data["kpis"]}
+        self.assertEqual(kpis["processed"]["value"], 5)  # the pending row counts as recorded
+        self.assertEqual(kpis["processed"]["prev"], 1)
+        self.assertEqual(kpis["spam"]["value"], 2)
+        self.assertEqual(kpis["ham"]["value"], 2)
+        self.assertEqual(kpis["pending"]["value"], 1)
+        self.assertEqual(kpis["false_positives"]["value"], 1)
+        self.assertIsNone(kpis["bayes"]["value"])  # rspamd is not reachable in the tests
+        self.assertEqual(len(data["labels"]), 7)
+        self.assertEqual(sum(kpis["processed"]["series"]), 5)
+        self.assertEqual(sum(data["volume"]["spam"]), 2)
+        self.assertEqual({a["key"]: a["count"] for a in data["actions"]}, {"move": 1, "none": 3})
+        self.assertEqual([s["count"] for s in data["scores"]], [1, 1, 0, 1, 1, 0])
+        self.assertEqual(data["top_rules"], [{"name": "r", "count": 1}])
+        self.assertEqual(data["top_symbols"], [{"name": "BAYES_SPAM", "count": 1}])
+        self.assertEqual(data["top_domains"], [{"name": "example.org", "count": 2}])
+        self.assertTrue(data["status"]["dns"])
+        hourly = self.stats("range=24h&account=%s" % A1).get_json()
+        self.assertEqual(len(hourly["labels"]), 24)
+        self.assertEqual({k["key"]: k["value"] for k in hourly["kpis"]}["processed"], 4)
+
+    def test_scope_cache_and_errors(self):
+        everything = {k["key"]: k["value"] for k in self.stats("range=7d&account=all").get_json()["kpis"]}
+        self.assertEqual(everything["processed"], 6)
+        self.select(A2)
+        mine = {k["key"]: k["value"] for k in self.stats("range=7d").get_json()["kpis"]}
+        self.assertEqual(mine["processed"], 1)
+        self.assertEqual({k["key"]: k["value"] for k in self.stats().get_json()["kpis"]}["processed"], 5)
+        add_email("later")
+        self.assertEqual({k["key"]: k["value"] for k in self.stats().get_json()["kpis"]}["processed"], 5)
+        api_stats.clear_cache()
+        self.assertEqual({k["key"]: k["value"] for k in self.stats().get_json()["kpis"]}["processed"], 6)
+        self.assertEqual(self.stats("range=1y").status_code, 400)
+        self.assertEqual(self.stats("account=nope").status_code, 404)
+
+    def test_needs_login_or_a_read_token(self):
+        self.set_password("pw")
+        anon = app.test_client()
+        self.assertEqual(self.stats(client=anon).status_code, 401)
+        _id, read = sessions.create_token("dash", "read")
+        _id, report = sessions.create_token("addon", "report", A1)
+        _id, bound = sessions.create_token("one", "read", A1)
+        self.assertEqual(self.stats(client=anon, headers={"Authorization": "Bearer " + read}).status_code, 200)
+        self.assertEqual(self.stats(client=anon, headers={"Authorization": "Bearer " + report}).status_code, 401)
+        self.assertEqual(self.stats(client=anon, headers={"Authorization": "Bearer nope"}).status_code, 401)
+        r = self.stats("range=7d", client=anon, headers={"Authorization": "Bearer " + bound})
+        self.assertEqual(r.get_json()["account"], A1)
+        self.assertEqual(self.stats("account=%s" % A2, client=anon,
+                                    headers={"Authorization": "Bearer " + bound}).status_code, 403)
+        self.assertEqual(anon.get("/api/search?q=sp", headers={"Authorization": "Bearer " + read}).status_code, 200)
+
+    def test_sorting_moves_are_not_spam(self):
+        add_email("sorted", rspamd_action="no action", quarantined_at=support.now(), quarantine_folder="Newsletters",
+                  is_spam=0)
+        add_email("trashed", rspamd_action="no action", quarantined_at=support.now(), quarantine_folder="Trash",
+                  is_spam=1)
+        api_stats.clear_cache()
+        kpis = {k["key"]: k["value"] for k in self.stats().get_json()["kpis"]}
+        self.assertEqual((kpis["spam"], kpis["ham"]), (3, 3))
+        html = self.c.get("/emails?account=%s&filter=spam" % A1).get_data(as_text=True)
+        self.assertIn("subject trashed", html)
+        self.assertNotIn("subject sorted", html)
+
+    def test_dashboard_page(self):
+        html = self.c.get("/dashboard?range=24h").get_data(as_text=True)
+        self.assertIn('data-stats-url="/api/stats?range=24h&amp;account=all"', html)
+        self.assertIn('DNS resolver</td><td><span class="badge text-bg-success">ok', html)
+        self.assertIn("/static/vendor/chartjs/chart.umd.min.js", html)
+        self.assertIn('<a href="?range=24h" class="active" aria-current="true">24h</a>', html)
+        self.assertIn('data-kpi="spam"', html)
+        database.insert_audit(A1, "spam1", "rule", "move", "rule r", {"destination": "Junk"})
+        api_stats.clear_cache()
+        html = self.c.get("/activity").get_data(as_text=True)
+        self.assertIn('<a href="/emails/spam1" data-drawer', html)
+
+
+class SearchTests(WebTestCase):
+    def test_groups_and_scope(self):
+        add_email("needle1", subject="invoice overdue")
+        add_email("needle2", account_id=A2, subject="invoice two")
+        database.insert_rule(account_id=A1, name="Invoices", match="all", conditions_json="[]", actions_json="[]")
+        data = self.c.get("/api/search?q=invoice").get_json()
+        groups = {g["label"]: g["items"] for g in data["groups"]}
+        self.assertEqual(len(groups["Mail"]), 2)
+        self.assertEqual(groups["Rules"][0]["url"].split("/")[-1], "open")
+        self.assertEqual(self.c.get("/api/search?q=i").get_json()["groups"], [])
+        self.assertEqual({g["label"] for g in self.c.get("/api/search?q=quarant").get_json()["groups"]}, {"Pages"})
+        self.select(A2)
+        groups = {g["label"]: g["items"] for g in self.c.get("/api/search?q=invoice").get_json()["groups"]}
+        self.assertEqual([i["url"] for i in groups["Mail"]], ["/emails/needle2"])
+        self.assertNotIn("Rules", groups)
+        # LIKE wildcards in the query are literal.
+        self.assertEqual(self.c.get("/api/search?q=%25%25").get_json()["groups"], [])
+
+    def test_rule_result_selects_its_account(self):
+        rule_id = database.insert_rule(account_id=A2, name="x", match="all", conditions_json="[]", actions_json="[]")
+        r = self.c.get("/rules/%s/open" % rule_id)
+        self.assertTrue(r.headers["Location"].endswith("/rules/%s/edit" % rule_id))
+        self.assertEqual(self.c.get("/rules/%s/edit" % rule_id).status_code, 200)
+
+
+class EmailListTests(WebTestCase):
+    def test_keyset_pages_and_filters(self):
+        for i in range(55):
+            add_email("m%02d" % i, ago="-%d minutes" % (i + 1), spam_score=9.0 if i % 5 == 0 else 1.0,
+                      rspamd_action="add header" if i % 5 == 0 else "no action")
+        html = self.c.get("/emails").get_data(as_text=True)
+        self.assertEqual(html.count("data-row-check"), 50)
+        self.assertIn('href="/emails/m00"', html)
+        self.assertNotIn(">Newer</a>", html)
+        older = re.search(r'&amp;before=([^"]+)"', html).group(1)
+        html = self.c.get("/emails?filter=all&before=" + older.replace("&amp;", "&")).get_data(as_text=True)
+        self.assertEqual(html.count("data-row-check"), 5)
+        self.assertIn('href="/emails/m54"', html)
+        self.assertNotIn("Older<i", html)
+        newer = re.search(r'&amp;after=([^"]+)"', html).group(1)
+        html = self.c.get("/emails?filter=all&after=" + newer.replace("&amp;", "&")).get_data(as_text=True)
+        self.assertEqual(html.count("data-row-check"), 50)
+        self.assertIn('href="/emails/m00"', html)
+        spam = self.c.get("/emails?filter=spam").get_data(as_text=True)
+        self.assertEqual(spam.count("data-row-check"), 11)
+        self.assertIn('class="chip active" href="?filter=spam" aria-current="true">Spam <span class="count">11</span>', spam)
+        self.assertEqual(self.c.get("/emails?q=m07@").get_data(as_text=True).count("data-row-check"), 1)
+        self.assertEqual(self.c.get("/emails?before=garbage").status_code, 200)
+
+    def test_detail_trace_explain_and_neighbours(self):
+        database.insert_rule(account_id=A1, name="dmarc", match="all", conditions_json=json.dumps(
+            [{"field": "auth_dmarc", "operator": "equals", "value": "fail"},
+             {"field": "subject", "operator": "contains", "value": "nomatch"}]), actions_json=json.dumps([{"type": "flag"}]))
+        add_email("a", ago="-3 minutes")
+        add_email("b", ago="-2 minutes", spam_score=4.2, rspamd_action="no action", rspamd_symbols=json.dumps(["X_SYM"]),
+                  enrich=json.dumps({"auth_dmarc": "fail", "sender_is_new": True, "domain_age_days": -1}))
+        add_email("c", ago="-1 minutes")
+        database.insert_audit(A1, "b", "user", "release", "released", {"destination": "INBOX"})
+        html = self.c.get("/emails/b").get_data(as_text=True)
+        self.assertIn('href="/emails/c"', html)
+        self.assertIn('href="/emails/a"', html)
+        self.assertIn("after rspamd scored 4.2", html)
+        self.assertIn('<li class="trace-ok"><i class="bi bi-check me-1"></i><code>auth_dmarc</code>', html)
+        self.assertIn('<li class="trace-no"><i class="bi bi-x me-1"></i><code>subject</code>', html)
+        self.assertIn("DMARC result", html)
+        self.assertIn("release", html)
+        self.assertIn("X_SYM", html)
+        embed = self.c.get("/emails/b?embed=1").get_data(as_text=True)
+        self.assertIn('href="/emails/c?embed=1"', embed)
+        self.assertEqual(email_detail_web.symbol_rows(json.dumps({"A": 1.5, "B": -3})), [("B", -3.0), ("A", 1.5)])
+        self.assertEqual(email_detail_web.symbol_rows(json.dumps([{"name": "A", "score": 2}])), [("A", 2.0)])
+        self.assertEqual(email_detail_web.symbol_rows("not json"), [])
+
+
+class BulkTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        add_email("x1")
+        add_email("x2")
+        add_email("y1", account_id=A2)
+
+    def test_queues_one_job_per_account(self):
+        with mock.patch.object(rescan, "enqueue_bulk", side_effect=["job-a", "job-b"]) as enqueue:
+            r = self.c.post("/emails/bulk", data={"_csrf_token": self.tok, "account_id": "", "action": "junk",
+                                                  "ids": ["x1", "y1", "x2", "missing"]},
+                            headers={"Accept": "application/json"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["count"], 3)
+        calls = {c.args[0]: c.args[2] for c in enqueue.call_args_list}
+        self.assertEqual(calls, {A1: ["x1", "x2"], A2: ["y1"]})
+        self.assertEqual({c.args[1] for c in enqueue.call_args_list}, {"junk"})
+        self.assertEqual({c.kwargs["actor"] for c in enqueue.call_args_list}, {"user"})
+
+    def test_selected_account_only_and_refusals(self):
+        self.select(A1)
+        with mock.patch.object(rescan, "enqueue_bulk", return_value="job") as enqueue:
+            r = self.post("/emails/bulk", account_id=A1, action="learn_spam", ids=["x1", "y1"], next="/emails?filter=spam")
+            self.assertEqual(r.status_code, 302)
+            self.assertTrue(r.headers["Location"].endswith("/emails?filter=spam"))
+            enqueue.assert_called_once_with(A1, "learn_spam", ["x1"], actor="user")
+            self.assertEqual(self.post("/emails/bulk", account_id=A2, action="junk", ids=["x1"]).status_code, 409)
+            self.assertEqual(self.post("/emails/bulk", account_id=A1, action="junk", ids=["y1"]).status_code, 404)
+            r = self.c.post("/emails/bulk", data={"_csrf_token": self.tok, "account_id": A1, "action": "nuke",
+                                                  "ids": ["x1"]}, headers={"Accept": "application/json"})
+            self.assertEqual(r.status_code, 400)
+            for target in ("https://evil.example/", "//evil.example/", "/\\evil.example/"):
+                r = self.post("/emails/bulk", account_id=A1, action="junk", ids=["x1"], next=target)
+                self.assertTrue(r.headers["Location"].endswith("/emails"), target)
+        self.assertEqual(enqueue.call_count, 4)
+        self.assertEqual(self.c.post("/emails/bulk", data={"action": "junk", "ids": ["x1"]}).status_code, 403)
+
+    def test_job_status(self):
+        job_id = rescan.enqueue_bulk(A1, "block", ["x1"])
+        data = self.c.get("/emails/bulk/%s" % job_id).get_json()
+        self.assertEqual((data["status"], data["kind"], data["account_id"]), ("queued", "bulk", A1))
+        other = rescan.submit("rescan", A1, {"mode": "dry_run"})
+        self.assertEqual(self.c.get("/emails/bulk/%s" % other).status_code, 404)
+        self.select(A2)
+        self.assertEqual(self.c.get("/emails/bulk/%s" % job_id).status_code, 404)
+
+
+class RuleBuilderTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        self.select(A1)
+
+    def test_detect_fields_templates_and_shadow(self):
+        html = self.c.get("/rules/new").get_data(as_text=True)
+        self.assertIn('<optgroup label="Detection">', html)
+        self.assertIn('<option value="domain_age_days" data-kind="number"', html)
+        self.assertIn('<option value="sender_is_new" data-kind="bool"', html)
+        self.assertIn('href="/rules/new?template=lookalike"', html)
+        html = self.c.get("/rules/new?template=high-score").get_data(as_text=True)
+        self.assertIn('value="High spam score"', html)
+        self.assertIn('<option value="Junk" selected>Junk</option>', html)
+        form = {"name": "new", "match": "all", "condition_field": "sender_is_new", "condition_operator": "equals",
+                "condition_value": "true", "action_type": "flag", "shadow": "1"}
+        self.assertEqual(self.post("/rules/new", **form).status_code, 302)
+        row = database.get_rules(A1)[0]
+        self.assertEqual(row["shadow"], 1)
+        self.assertIn('name="shadow" value="1" id="shadow" checked', self.c.get("/rules/%s/edit" % row["id"]).get_data(as_text=True))
+        self.assertEqual(self.post("/rules/%s/toggle-shadow" % row["id"], account_id=A1).status_code, 302)
+        self.assertEqual(database.get_rule(row["id"])["shadow"], 0)
+
+    def test_dry_run_against_stored_mail(self):
+        add_email("hit", enrich=json.dumps({"auth_dmarc": "fail"}))
+        add_email("miss", enrich=json.dumps({"auth_dmarc": "pass"}))
+        add_email("other", account_id=A2, enrich=json.dumps({"auth_dmarc": "fail"}))
+        form = {"name": "", "match": "all", "condition_field": "auth_dmarc", "condition_operator": "equals",
+                "condition_value": "fail", "n": "200", "account_id": A1}
+        data = self.post("/rules/test", **form).get_json()
+        self.assertEqual((data["checked"], data["matched"]), (2, 1))
+        self.assertEqual(data["matches"][0]["id"], "hit")
+        self.assertEqual(database.get_rules(A1), [])
+        r = self.post("/rules/test", **dict(form, condition_value="", condition_field="subject"))
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.post("/rules/test", **dict(form, account_id=A2)).status_code, 409)
+        self.assertEqual(self.post("/rules/test", **dict(form, n="1")).get_json()["checked"], 1)
+
+    def test_reorder_and_week_stats(self):
+        ids = [database.insert_rule(account_id=A1, name=n, match="all", conditions_json="[]", actions_json="[]")
+               for n in ("a", "b", "c")]
+        add_email("m1", rule_matched=json.dumps({"name": "b", "matched": ["a", "b"]}))
+        add_email("m2", rule_matched=json.dumps({"name": "b"}), shadow=1)
+        html = self.c.get("/rules").get_data(as_text=True)
+        self.assertIn("2 in 7 days (1 in shadow)", html)
+        self.assertIn("1 in 7 days", html)
+        r = self.c.post("/rules/reorder", data={"_csrf_token": self.tok, "account_id": A1,
+                                                "rule_id": [ids[2], ids[0], ids[1]]},
+                        headers={"Accept": "application/json"})
+        self.assertEqual(r.get_json(), {"ok": True})
+        self.assertEqual([row["name"] for row in database.get_rules(A1)], ["c", "a", "b"])
+        r = self.c.post("/rules/reorder", data={"_csrf_token": self.tok, "account_id": A1, "rule_id": [ids[0]]},
+                        headers={"Accept": "application/json"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.post("/rules/reorder", account_id=A2, rule_id=ids).status_code, 409)
+
+
+class TotpLoginTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        self.set_password("pw")
+        self.secret = totp.new_secret()
+        key = totp._key(self.secret)
+        self.codes = totp.enable(self.secret, totp.hotp(key, totp.counter_at()))
+        self.next_code = totp.hotp(key, totp.counter_at() + 1)
+
+    def test_password_then_code(self):
+        client = app.test_client()
+        r = self.login(client, "pw")
+        self.assertTrue(r.headers["Location"].endswith("/login/totp"))
+        self.assertEqual(client.get("/dashboard").status_code, 302)
+        page = client.get("/login/totp").get_data(as_text=True)
+        self.assertIn('name="code"', page)
+        token = csrf(client, "/login/totp")
+        r = client.post("/login/totp", data={"_csrf_token": token, "code": "000000"})
+        self.assertIn("That code is not valid", r.get_data(as_text=True))
+        r = client.post("/login/totp", data={"_csrf_token": token, "code": self.next_code})
+        self.assertTrue(r.headers["Location"].endswith("/dashboard"))
+        self.assertEqual(client.get("/dashboard").status_code, 200)
+
+    def test_recovery_code_works_once(self):
+        for expected in (302, 200):
+            client = app.test_client()
+            self.login(client, "pw")
+            token = csrf(client, "/login/totp")
+            r = client.post("/login/totp", data={"_csrf_token": token, "code": self.codes[0]})
+            self.assertEqual(r.status_code, expected)
+        self.assertEqual(totp.recovery_codes_left(), 9)
+
+    def test_code_step_needs_the_password_step(self):
+        client = app.test_client()
+        self.assertTrue(client.get("/login/totp").headers["Location"].endswith("/login"))
+        token = csrf(client, "/login")
+        r = client.post("/login/totp", data={"_csrf_token": token, "code": self.next_code})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(client.get("/dashboard").status_code, 302)
+
+
+class SessionTests(WebTestCase):
+    def test_server_side_session(self):
+        self.set_password("pw")
+        client = app.test_client()
+        self.login(client, "pw")
+        self.assertEqual(client.get("/dashboard").status_code, 200)
+        [row] = sessions.list()
+        with client.session_transaction() as cookie:
+            self.assertEqual(row["id"], sessions.key(cookie["sid"]))
+            self.assertNotEqual(row["id"], cookie["sid"])
+        sessions.revoke_id(row["id"])
+        r = client.get("/dashboard")
+        self.assertTrue(r.headers["Location"].endswith("/login"))
+        self.login(client, "pw")
+        [row] = sessions.list()
+        token = csrf(client, "/dashboard")
+        client.post("/logout", data={"_csrf_token": token})
+        self.assertEqual(sessions.list(), [])
+        self.assertEqual(client.get("/dashboard").status_code, 302)
+
+    def test_oidc_start_is_rate_limited(self):
+        self.set_password("pw")
+        client = app.test_client()
+        with mock.patch.object(oidc, "enabled", return_value=True), \
+                mock.patch.object(oidc, "login_url", return_value="https://idp.example/auth?x=1"):
+            codes = [client.get("/login/oidc").status_code for _ in range(login_web._LOGIN_MAX_FAILURES + 1)]
+        self.assertEqual(codes, [302] * login_web._LOGIN_MAX_FAILURES + [429])
+
+    def test_oidc_button_and_callback(self):
+        self.set_password("pw")
+        client = app.test_client()
+        self.assertNotIn("/login/oidc", client.get("/login").get_data(as_text=True))
+        self.assertEqual(client.get("/login/oidc/callback").status_code, 404)
+        with mock.patch.object(oidc, "enabled", return_value=True), \
+                mock.patch.object(oidc, "callback", return_value="me@example.com") as callback:
+            self.assertIn('href="/login/oidc"', client.get("/login").get_data(as_text=True))
+            r = client.get("/login/oidc/callback?code=c&state=s")
+            callback.assert_called_once_with("c", "s")
+            self.assertIn('content="0;url=/dashboard"', r.get_data(as_text=True))
+            self.assertEqual(client.get("/dashboard").status_code, 200)
+            with mock.patch.object(oidc, "callback", side_effect=oidc.OIDCError("nope")):
+                r = app.test_client().get("/login/oidc/callback?code=c&state=s")
+                self.assertEqual(r.status_code, 403)
+                self.assertIn("Single sign-on failed: nope", r.get_data(as_text=True))
+
+
+class OAuthAccountTests(WebTestCase):
+    def form(self, **overrides):
+        data = {"account_name": "One", "imap_host": "192.0.2.10", "imap_port": "993",
+                "imap_username": "u@example.com", "imap_folder": "INBOX", "tls_mode": "ssl",
+                "poll_interval": "60", "imap_password": "", "account_options": "1", "auth_type": "password",
+                "keyword_reports": "1", "max_moves_per_run": "200", "sent_folder": "", "trash_folder": ""}
+        data.update(overrides)
+        return data
+
+    def test_options_are_saved_and_restart_the_watcher(self):
+        with mock.patch.object(watchers, "restart") as restart:
+            r = self.post("/accounts/%s/edit" % A1, **self.form(
+                own_domains="Example.com, @example.org", authserv_id="mx.example.com", shadow="1",
+                max_moves_per_run="50", trash_folder="Archive", trash_first="1"))
+        self.assertEqual(r.status_code, 302)
+        restart.assert_called_once_with(A1)
+        row = database.get_account(A1)
+        self.assertEqual(json.loads(row["own_domains"]), ["example.com", "example.org"])
+        self.assertEqual((row["shadow"], row["max_moves_per_run"], row["trash_folder"], row["trash_first"],
+                          row["keyword_reports"], row["authserv_id"]), (1, 50, "Archive", 1, 1, "mx.example.com"))
+        html = self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True)
+        self.assertIn('value="example.com, example.org"', html)
+        self.assertIn('id="shadow" checked', html)
+        for bad in ({"max_moves_per_run": "0"}, {"own_domains": "not a domain"}, {"sent_folder": "Nope"}):
+            r = self.post("/accounts/%s/edit" % A1, **self.form(**bad))
+            self.assertEqual(r.status_code, 200, bad)
+        with mock.patch.object(watchers, "restart") as restart:
+            self.post("/accounts/%s/edit" % A1, **self.form(
+                own_domains="example.com, example.org", authserv_id="mx.example.com", shadow="1",
+                max_moves_per_run="50", trash_folder="Archive", trash_first="1"))
+        restart.assert_not_called()
+
+    def test_oauth_start_and_callback(self):
+        r = self.post("/accounts/%s/edit" % A1, **self.form(auth_type="oauth2", oauth_provider="microsoft",
+                                                         oauth_client_id="client-1", oauth_client_secret="s3cret"))
+        self.assertEqual(r.status_code, 302)
+        row = database.get_account(A1)
+        self.assertEqual((row["auth_type"], row["oauth_provider"]), ("oauth2", "microsoft"))
+        self.assertIn("Connect with microsoft", self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True))
+        self.assertEqual(self.post("/oauth2/google/start", account_id=A1).status_code, 302)  # wrong provider
+        self.assertEqual(self.post("/oauth2/nope/start", account_id=A1).status_code, 404)
+        r = self.post("/oauth2/microsoft/start", account_id=A1)
+        location = r.headers["Location"]
+        self.assertTrue(location.startswith(oauth2.endpoint("microsoft", "authorize_url") + "?"))
+        query = parse_qs(urlparse(location).query)
+        self.assertEqual(query["client_id"], ["client-1"])
+        self.assertEqual(query["redirect_uri"], ["http://localhost/oauth2/callback"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        state = query["state"][0]
+
+        anon = app.test_client()  # the provider's redirect carries no Strict cookie
+        self.assertEqual(anon.get("/oauth2/callback?state=bogus&code=x").status_code, 400)
+        with mock.patch.object(oauth2, "exchange") as exchange, mock.patch.object(watchers, "restart") as restart:
+            r = anon.get("/oauth2/callback?state=%s&code=the-code" % state)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Set-Cookie", r.headers)
+        self.assertIn('url=/accounts/%s/edit#sign-in' % A1, r.get_data(as_text=True))
+        self.assertEqual(exchange.call_args.args[1:3], ("the-code", "http://localhost/oauth2/callback"))
+        restart.assert_called_once_with(A1)
+        # The state works once.
+        self.assertEqual(anon.get("/oauth2/callback?state=%s&code=x" % state).status_code, 400)
+
+    def test_global_apps_and_tenant(self):
+        r = self.post("/settings/security/oauth", microsoft_client_id="ms-app", microsoft_client_secret="ms-s3cret",
+                      microsoft_tenant="contoso.onmicrosoft.com", google_client_id="g-app", google_client_secret="")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual((config.get("oauth_microsoft_client_id"), config.get("oauth_microsoft_client_secret"),
+                          config.get("oauth_google_client_id"), config.get("oauth_google_client_secret")),
+                         ("ms-app", "ms-s3cret", "g-app", ""))
+        self.assertNotEqual(database.get_config("oauth_microsoft_client_secret"), "ms-s3cret")
+        html = self.c.get("/settings/security").get_data(as_text=True)
+        self.assertNotIn("ms-s3cret", html)
+        self.assertIn('value="contoso.onmicrosoft.com"', html)
+        self.assertEqual(oauth2.endpoint("microsoft", "token_url"),
+                         "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token")
+        # A blank secret keeps the saved one; the checkbox removes it.
+        self.post("/settings/security/oauth", microsoft_client_id="ms-app", microsoft_tenant="")
+        self.assertEqual(config.get("oauth_microsoft_client_secret"), "ms-s3cret")
+        self.assertEqual(config.get("oauth_microsoft_tenant"), "common")
+        self.post("/settings/security/oauth", microsoft_client_id="ms-app", microsoft_clear_secret="1")
+        self.assertEqual(config.get("oauth_microsoft_client_secret"), "")
+        self.assertEqual(self.post("/settings/security/oauth", microsoft_tenant="../evil").status_code, 400)
+
+    def test_account_form_folders_and_labels(self):
+        FOLDERS[:] = ["INBOX", "Junk", "Archive", "Sent", "Deleted"]
+        database.set_config(database.ACCOUNT_TRASH_FOLDER_KEY % A1, "Deleted")
+        html = self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True)
+        self.assertIn('name="sent_folder"', html)
+        self.assertIn('name="trash_folder"', html)
+        self.assertIn("Detect from the server (Sent)", html)
+        self.assertIn("Detect from the server (Deleted)", html)
+        self.assertIn("Send rule moves to the Trash folder instead of the spam folder", html)
+        self.assertIn('name="sent_folder"', self.c.get("/accounts/new").get_data(as_text=True))
+
+    def test_new_oauth_account_needs_no_password(self):
+        r = self.post("/accounts/new", **self.form(account_name="Three", imap_host="192.0.2.30",
+                                                   auth_type="oauth2", oauth_provider="google"))
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("#sign-in", r.headers["Location"])
+        r = self.post("/accounts/new", **self.form(account_name="Four", imap_host="192.0.2.40"))
+        self.assertIn("Password is required", r.get_data(as_text=True))
 
 
 if __name__ == "__main__":

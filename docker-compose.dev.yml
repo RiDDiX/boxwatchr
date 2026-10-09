@@ -1,8 +1,12 @@
 # Local development: builds the image from source and mounts the code read-only.
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# WITH_OCR=true in the shell or in .env next to this file adds tesseract.
 services:
   boxwatchr:
-    build: .
+    build:
+      context: .
+      args:
+        WITH_OCR: ${WITH_OCR:-false}
     image: boxwatchr:dev
     volumes:
       - ./boxwatchr:/app/boxwatchr:ro

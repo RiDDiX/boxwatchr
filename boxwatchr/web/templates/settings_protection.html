@@ -1,0 +1,22 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+<div class="row g-3">
+    {% for href, icon, label, text in [
+        ("/presets", "bi-shield-fill", "Presets", "Ready-made rule sets per account: scams, phishing, newsletters."),
+        ("/lists", "bi-shield-check", "Allow and block lists", "Sender addresses and domains per account."),
+        ("/blocklists", "bi-slash-circle", "Feeds", "Downloaded blocklists for sender domains, addresses, IPs and link hosts."),
+        ("/rspamd", "bi-cpu-fill", "rspamd", "Thresholds, Bayes, DNS lists, antivirus scanners and custom files."),
+        ("/rules", "bi-funnel-fill", "Rules", "What happens to a message, in order."),
+        ("/campaigns", "bi-bullseye", "Campaigns", "Find one wave of mail across every account and quarantine it."),
+    ] %}
+    <div class="col-12 col-md-6 col-xl-4">
+        <a href="{{ href }}" class="card h-100 text-decoration-none">
+            <div class="card-body">
+                <h2 class="h6 fw-semibold mb-1"><i class="bi {{ icon }} me-2"></i>{{ label }}</h2>
+                <p class="small text-secondary mb-0">{{ text }}</p>
+            </div>
+        </a>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}

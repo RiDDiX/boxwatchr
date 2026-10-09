@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libzbar0
+
       - name: Install dependencies
         run: pip install -r requirements.txt ruff==0.16.10 pip-audit==2.10.1
 
@@ -71,6 +74,7 @@ jobs:
           echo "/setup returned $code"
           [ "$code" = "200" ]
           docker exec bw rspamadm configtest
+          docker exec bw python3 -c "import pyzbar.pyzbar"
 
       - name: Container logs
         if: always()

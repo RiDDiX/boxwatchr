@@ -1,0 +1,118 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+{% if restored %}
+<div class="alert alert-success small">
+    <div class="fw-semibold mb-1">Restored {{ restored.restored|join(', ') }} from the backup of {{ restored.manifest.created_at }} (boxwatchr {{ restored.manifest.version }}).</div>
+    {% for note in restored.notes %}<div class="mb-1">{{ note }}</div>{% endfor %}
+    <div class="mb-2">Restart the container to load it: the running process still uses the old data, and the Bayes data is swapped in at the next container start.</div>
+    {% if can_restart %}
+    <form method="post" action="/settings/maintenance/restart">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-sm btn-warning">Restart boxwatchr now (database and settings only)</button>
+    </form>
+    {% endif %}
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Backup</h2>
+                <p class="small text-secondary">Database, rspamd config and a manifest in one .tar.gz. The encryption key is left out unless you tick it; without it the stored IMAP passwords cannot be read after a restore on another machine.</p>
+                <form method="post" action="/settings/maintenance/backup">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="include_bayes" value="1" id="include_bayes" checked>
+                        <label class="form-check-label small" for="include_bayes">Include the Bayes data (Redis)</label>
+                    </div>
+                    <div class="form-check mb-3">
+                        <input class="form-check-input" type="checkbox" name="include_key" value="1" id="include_key">
+                        <label class="form-check-label small" for="include_key">Include the encryption key (keep the file somewhere safe)</label>
+                    </div>
+                    <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-download me-1"></i>Download backup</button>
+                </form>
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Restore</h2>
+                <p class="small text-secondary">Replaces the database and config with the backup. The current database is kept next to it as a .pre-restore copy.</p>
+                <form method="post" action="/settings/maintenance/restore" enctype="multipart/form-data">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="file" name="backup" accept=".tar.gz,.tgz,application/gzip" class="form-control form-control-sm mb-2" aria-label="Backup file" required>
+                    <label class="form-label small" for="restore_confirm">Type <code>{{ restore_word }}</code> to confirm</label>
+                    <div class="d-flex gap-2">
+                        <input type="text" id="restore_confirm" name="confirm" class="form-control form-control-sm" autocomplete="off" required>
+                        <button type="submit" class="btn btn-sm btn-outline-danger text-nowrap">Restore</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Database</h2>
+                <p class="small mb-2">Size: {{ '%.1f' % (db_size / 1048576) }} MB</p>
+                <form method="post" action="/settings/maintenance/vacuum" class="d-inline">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Compact (VACUUM)</button>
+                </form>
+                {% if can_restart %}
+                <form method="post" action="/settings/maintenance/restart" class="d-inline">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-outline-warning">Restart boxwatchr</button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Updates</h2>
+                {% if not update.enabled %}
+                <p class="small text-secondary mb-0">Update checks are off (<a href="/settings/general">General</a>).</p>
+                {% else %}
+                <p class="small mb-2">Running {{ update.current }}.
+                    {% if update.latest %}Latest release: {{ update.latest }}.
+                    {% if update.available %}<span class="badge text-bg-warning">update available</span>{% else %}<span class="badge text-bg-success">up to date</span>{% endif %}
+                    {% else %}Not checked yet.{% endif %}</p>
+                <form method="post" action="/settings/maintenance/update-check">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Check now</button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Log level per module</h2>
+        <p class="small text-secondary">Overrides the global level ({{ global_level }}) for single modules, for example DEBUG for <code>boxwatchr.imap</code> while chasing a problem.</p>
+        <form method="post" action="/settings/maintenance/log-levels">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <div class="row g-2 mb-3">
+                {% for name, level in modules %}
+                <div class="col-12 col-md-6 col-xl-4 d-flex align-items-center gap-2">
+                    <label class="small flex-grow-1 text-break" for="lvl-{{ loop.index }}"><code>{{ name }}</code></label>
+                    <select id="lvl-{{ loop.index }}" name="level:{{ name }}" class="form-select form-select-sm w-auto">
+                        <option value="">global</option>
+                        {% for lvl in levels %}<option value="{{ lvl }}"{% if lvl == level %} selected{% endif %}>{{ lvl }}</option>{% endfor %}
+                    </select>
+                </div>
+                {% endfor %}
+            </div>
+            <button type="submit" class="btn btn-sm btn-primary">Save levels</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

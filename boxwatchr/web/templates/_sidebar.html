@@ -1,0 +1,21 @@
+<aside class="app-sidebar offcanvas-md offcanvas-start" id="sidebar" tabindex="-1" aria-label="Main navigation">
+    <div class="offcanvas-body">
+        <a class="sidebar-brand" href="/dashboard">{% include "_logo.html" %}boxwatchr<span class="sidebar-version">{{ app_version }}</span></a>
+        <nav>
+            {% for group, items in nav %}
+            {% if group %}<div class="nav-group-label">{{ group }}</div>{% else %}<div class="pt-3"></div>{% endif %}
+            {% for item in items %}
+            <a href="{{ item.href }}" class="side-link{% if item.href == nav_active %} active{% endif %}"{% if item.href == nav_active %} aria-current="page"{% endif %}><i class="bi {{ item.icon }}"></i>{{ item.label }}</a>
+            {% if item.href == "/accounts" and account_dots %}
+            <ul class="side-accounts">
+                {% for dot in account_dots %}
+                <li title="{{ dot.title }}"><span class="status-dot {{ dot.state }}"></span><span>{{ dot.name }}</span></li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+            {% endfor %}
+            {% endfor %}
+        </nav>
+        <div class="sidebar-foot">Press <kbd>?</kbd> for shortcuts</div>
+    </div>
+</aside>

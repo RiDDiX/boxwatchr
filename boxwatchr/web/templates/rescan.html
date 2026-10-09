@@ -1,0 +1,130 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Rescan{% endblock %}
+{% block page_header %}Rescan{% endblock %}
+{% block page_actions %}
+{% if account_id %}
+<form method="post" action="/rescan/retro" class="d-inline">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+    <button type="submit" class="btn btn-sm btn-outline-secondary"{% if not retro_days %} disabled title="Set a retro-scan window under Settings, Processing"{% endif %}><i class="bi bi-clock-history me-1"></i>Retro-scan {{ retro_days }} day(s)</button>
+</form>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<p class="text-secondary small mb-3">
+    Runs the current rules, lists and feeds over mail that is already in your folders. A dry run only lists what would
+    happen; apply does it, within the account's move limit. Retro-scan re-checks the mail boxwatchr processed in the
+    last days, for example after a feed update.
+</p>
+
+{% if account_id %}
+<div class="card mb-3">
+    <div class="card-body">
+        <h2 class="card-subtitle">New rescan</h2>
+        <form method="post" action="/rescan/start" class="row g-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+            <div class="col-12 col-lg-6">
+                <div class="form-label">Folders</div>
+                {% if folders %}
+                <div class="rescan-folders border rounded p-2 overflow-auto">
+                    {% for f in folders %}
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="folders" value="{{ f }}" id="rf-{{ loop.index }}">
+                        <label class="form-check-label small" for="rf-{{ loop.index }}"><code>{{ f }}</code></label>
+                    </div>
+                    {% endfor %}
+                </div>
+                <div class="form-text">None ticked: every folder except Trash, Sent and Drafts.</div>
+                {% else %}
+                <p class="small text-warning mb-0">The folder list could not be read from the server. Without a selection every folder except Trash, Sent and Drafts is scanned.</p>
+                {% endif %}
+            </div>
+            <div class="col-12 col-lg-6">
+                <div class="form-label">Mode</div>
+                <div class="form-check">
+                    <input class="form-check-input" type="radio" name="mode" value="dry_run" id="mode-dry" checked>
+                    <label class="form-check-label" for="mode-dry">Dry run: list what would happen</label>
+                </div>
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="mode" value="apply" id="mode-apply"{% if dry_run %} disabled{% endif %}>
+                    <label class="form-check-label" for="mode-apply">Apply: move, flag and learn{% if dry_run %} (off while dry run is on){% endif %}</label>
+                </div>
+                <label class="form-label" for="since">Only mail since (optional)</label>
+                <input type="date" id="since" name="since" class="form-control form-control-sm w-auto mb-3">
+                <button type="submit" class="btn btn-primary btn-sm">Start</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
+
+{% if job %}
+<div class="card mb-3" data-job-poll="{{ job.id }}" data-job-active="{{ '1' if job.active else '0' }}">
+    <div class="card-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-subtitle mb-0">{{ job.kind|replace('_', ' ') }} <span class="text-secondary small fw-normal">{{ job.created_at | localtime }}</span></h2>
+            <div class="d-flex align-items-center gap-2">
+                <span class="badge text-bg-secondary" data-job-status>{{ job.status }}</span>
+                {% if job.active %}
+                <form method="post" action="/rescan/jobs/{{ job.id }}/cancel">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-outline-danger">Cancel</button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+        <div class="progress mb-2" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ job.percent }}">
+            <div class="progress-bar" data-job-bar style="width: {{ job.percent }}%"></div>
+        </div>
+        <div class="small text-secondary mb-2" data-job-count>{{ job.progress }} / {{ job.total }}</div>
+        {% if job.error %}<div class="alert alert-danger py-2 px-3 small">{{ job.error }}</div>{% endif %}
+        {% if job.summary %}
+        <dl class="row small mb-2">
+            {% for key, value in job.summary.items() %}<dt class="col-6 col-md-3 fw-normal text-secondary">{{ key|replace('_', ' ') }}</dt><dd class="col-6 col-md-3 mb-1">{{ value }}</dd>{% endfor %}
+        </dl>
+        {% endif %}
+        {% for name, columns, rows in job.tables %}
+        <h3 class="h6 mt-3">{{ {'would': 'Would do', 'applied': 'Done', 'skipped': 'Skipped', 'errors': 'Errors', 'matches': 'Matches', 'quarantined': 'Quarantined'}.get(name, name|replace('_', ' ')) }} <span class="text-secondary small fw-normal">{{ rows|length }}{% if job.summary.get(name, 0) > rows|length %} of {{ job.summary[name] }}{% endif %}</span></h3>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead class="text-secondary small"><tr>{% for c in columns %}<th>{{ c|replace('_', ' ') }}</th>{% endfor %}</tr></thead>
+                <tbody>
+                    {% for r in rows %}<tr>{% for c in columns %}{% set v = r.get(c) %}<td class="small text-break">{% if c == 'email_id' and v %}<a href="/emails/{{ v }}">{{ v }}</a>{% elif v is iterable and v is not string %}{{ v|join(', ') }}{% elif v is not none %}{{ v }}{% endif %}</td>{% endfor %}</tr>{% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        {% if not job.active %}<p class="small text-secondary mb-0">No messages listed.</p>{% endif %}
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
+{% if jobs %}
+<div class="card">
+    <div class="card-body">
+        <h2 class="card-subtitle">History</h2>
+        <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="text-secondary small"><tr><th>Started</th><th>Kind</th><th>Mode</th><th>Status</th><th class="text-end">Progress</th><th>Finished</th></tr></thead>
+                <tbody>
+                    {% for j in jobs %}
+                    <tr{% if job and j.id == job.id %} class="table-active"{% endif %}>
+                        <td class="small text-nowrap"><a href="/rescan?job={{ j.id }}">{{ j.created_at | localtime }}</a></td>
+                        <td class="small">{{ j.kind|replace('_', ' ') }}</td>
+                        <td class="small">{{ j.params.get('mode', '') if j.params is mapping else '' }}</td>
+                        <td><span class="badge text-bg-{{ {'done': 'success', 'failed': 'danger', 'running': 'info', 'cancelled': 'secondary'}.get(j.status, 'secondary') }}">{{ j.status }}</span></td>
+                        <td class="text-end small">{{ j.progress }} / {{ j.total }}</td>
+                        <td class="small text-nowrap">{{ (j.finished_at | localtime) if j.finished_at else '' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/jobs.js') }}"></script>{% endblock %}

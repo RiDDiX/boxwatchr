@@ -25,6 +25,23 @@ def is_local_target(host, port):
     return False
 
 
+def is_public_target(host, port):
+    """True when host resolves and every address it resolves to is a
+    global (public) one. For URLs that come from mail, which may not
+    reach the LAN either."""
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            return False
+    return bool(infos)
+
+
 DNS_PROBE_NAME = "maps.rspamd.com"
 UNBOUND = ("127.0.0.1", 5335)
 _DNS_CACHE_SECONDS = 60

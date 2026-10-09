@@ -1,0 +1,145 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Senders{% endblock %}
+{% block page_header %}Senders{% endblock %}
+
+{% block content %}
+{% if lookalikes %}
+<div class="card mb-3 border-danger">
+    <div class="card-body">
+        <h2 class="card-subtitle text-danger"><i class="bi bi-exclamation-triangle me-1"></i>Lookalike warnings</h2>
+        <p class="small text-secondary">Mail from addresses or display names that imitate one of your trusted contacts.</p>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead class="text-secondary small"><tr><th>When</th><th>From</th><th>Imitates</th><th>Subject</th></tr></thead>
+                <tbody>
+                    {% for w in lookalikes %}
+                    <tr>
+                        <td class="small text-nowrap">{{ w.processed_at | localtime }}</td>
+                        <td class="small text-break">{{ w.sender }}</td>
+                        <td class="small text-break">{{ w.address_of or w.name_of }}{% if w.name_of and not w.address_of %} <span class="text-secondary">(display name)</span>{% endif %}</td>
+                        <td class="small text-break"><a href="/emails/{{ w.id }}">{{ w.subject or '(no subject)' }}</a></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+<div class="row g-3 mb-3">
+    <div class="col-12 col-xl-7">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Trusted contacts
+                    <span class="small text-secondary fw-normal">{% for s, n in trusted_counts.items() %}{{ s }} {{ n }}{% if not loop.last %} &middot; {% endif %}{% endfor %}</span></h2>
+                <p class="small text-secondary">Mail from these addresses counts as known; addresses and names that look like them are flagged.</p>
+                <form method="post" action="/senders/trusted" class="row g-2 align-items-end mb-3">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                    <div class="col-12 col-md-5"><label class="form-label small" for="tr_address">Address</label>
+                        <input type="email" id="tr_address" name="address" class="form-control form-control-sm" required></div>
+                    <div class="col-12 col-md-5"><label class="form-label small" for="tr_name">Name (optional)</label>
+                        <input type="text" id="tr_name" name="display_name" class="form-control form-control-sm"></div>
+                    <div class="col-12 col-md-2"><button type="submit" class="btn btn-sm btn-outline-primary w-100">Add</button></div>
+                </form>
+                {% if trusted %}
+                <div class="table-responsive trusted-list">
+                    <table class="table table-sm align-middle mb-0">
+                        <tbody>
+                            {% for t in trusted %}
+                            <tr>
+                                <td class="small text-break">{{ t.address }}</td>
+                                <td class="small">{{ t.display_name or '' }}</td>
+                                <td><span class="badge text-bg-secondary">{{ t.source }}</span></td>
+                                <td class="text-end">
+                                    <form method="post" action="/senders/trusted">
+                                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                        <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                                        <input type="hidden" name="address" value="{{ t.address }}">
+                                        <button type="submit" name="remove" value="1" class="btn btn-sm btn-link text-danger p-0" aria-label="Remove {{ t.address }}"><i class="bi bi-x-lg"></i></button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <p class="small text-secondary mb-0">No trusted contacts yet. Scan the Sent folder or import an address book.</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-xl-5">
+        <div class="card mb-3">
+            <div class="card-body">
+                <h2 class="card-subtitle">Sent folder</h2>
+                <p class="small text-secondary">Everyone you wrote to becomes a trusted contact. Only headers are read.</p>
+                <form method="post" action="/senders/sent-scan">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                    <button type="submit" class="btn btn-sm btn-outline-primary">Scan Sent folder</button>
+                </form>
+                {% if jobs %}
+                <ul class="list-unstyled small mt-3 mb-0">
+                    {% for j in jobs %}<li>{{ j.kind }} <span class="badge text-bg-secondary">{{ j.status }}</span> {{ j.progress or 0 }}/{{ j.total or 0 }} &middot; {{ j.created_at | localtime }}{% if j.error %} <span class="text-danger">{{ j.error }}</span>{% endif %}</li>{% endfor %}
+                </ul>
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="card-body">
+                <h2 class="card-subtitle">Import from CardDAV</h2>
+                <p class="small text-secondary">An address book URL (Nextcloud, Radicale, Baïkal, iCloud...). The password is used once and not stored.</p>
+                <form method="post" action="/senders/carddav" class="row g-2">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                    <div class="col-12"><label class="form-label small" for="dav_url">URL</label>
+                        <input type="url" id="dav_url" name="url" class="form-control form-control-sm" placeholder="https://cloud.example.com/remote.php/dav/addressbooks/users/me/contacts/" required></div>
+                    <div class="col-6"><label class="form-label small" for="dav_user">User</label>
+                        <input type="text" id="dav_user" name="user" class="form-control form-control-sm" autocomplete="off"></div>
+                    <div class="col-6"><label class="form-label small" for="dav_password">Password</label>
+                        <input type="password" id="dav_password" name="password" class="form-control form-control-sm" autocomplete="off"></div>
+                    <div class="col-12"><button type="submit" class="btn btn-sm btn-outline-primary">Import</button></div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-2">
+            <h2 class="card-subtitle mb-0">Sender history</h2>
+            <form method="get" class="d-flex gap-2">
+                <input type="search" name="q" value="{{ q }}" class="form-control form-control-sm" placeholder="address or name" aria-label="Search senders">
+                <button type="submit" class="btn btn-sm btn-outline-secondary">Search</button>
+            </form>
+        </div>
+        {% if history %}
+        <div class="table-responsive">
+            <table class="table table-sm table-hover mb-0">
+                <thead class="text-secondary small"><tr><th>Address</th><th>Names</th><th class="text-end">Mails</th><th class="text-end">Spam</th><th>First seen</th><th>Last seen</th><th>Last IP</th></tr></thead>
+                <tbody>
+                    {% for s in history %}
+                    <tr>
+                        <td class="small text-break">{{ s.address }}</td>
+                        <td class="small text-break">{{ s.display_names|join(', ') }}</td>
+                        <td class="text-end">{{ s.count }}</td>
+                        <td class="text-end">{{ s.spam_count or 0 }}</td>
+                        <td class="small text-nowrap">{{ s.first_seen | localtime }}</td>
+                        <td class="small text-nowrap">{{ s.last_seen | localtime }}</td>
+                        <td class="small"><code>{{ s.last_ip or '' }}</code></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if history|length == limit %}<p class="small text-secondary mt-2 mb-0">Showing the {{ limit }} most recent; search to narrow it down.</p>{% endif %}
+        {% else %}
+        <p class="small text-secondary mb-0">No senders recorded{% if q %} for "{{ q }}"{% endif %}.</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

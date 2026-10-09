@@ -214,6 +214,24 @@ if [ "$(stat -c %U /app/data/redis)" != "redis" ]; then
     chown -R -h redis:redis /app/data/redis
 fi
 
+# A backup restore cannot write /app/data/redis, so it leaves the redis dump
+# in /app/data/restore. Swap it in before redis starts. The staging directory
+# is written by PUID, so links are refused rather than followed as root.
+restore_rdb=/app/data/restore/dump.rdb
+if [ -e "$restore_rdb" ] || [ -L "$restore_rdb" ]; then
+    if [ -L /app/data/restore ] || [ -L "$restore_rdb" ] || [ ! -f "$restore_rdb" ]; then
+        echo "WARNING: $restore_rdb is not a regular file, the redis data was not restored."
+    else
+        if [ -e /app/data/redis/dump.rdb ]; then
+            mv -f /app/data/redis/dump.rdb /app/data/redis/dump.rdb.pre-restore
+        fi
+        mv -f "$restore_rdb" /app/data/redis/dump.rdb
+        chown -h redis:redis /app/data/redis/dump.rdb
+        rm -rf /app/data/restore
+        echo "INFO: restored the redis data from a backup, the previous dump (if any) is /app/data/redis/dump.rdb.pre-restore."
+    fi
+fi
+
 # unbound resolves recursively unless DNS_FORWARDERS lists resolvers to
 # forward every query to (comma-separated, IP or IP@port). For hosts that
 # block or intercept outbound DNS.

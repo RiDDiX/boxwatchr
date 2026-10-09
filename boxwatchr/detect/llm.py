@@ -1,0 +1,72 @@
+"""A second opinion from a local model through Ollama (opt-in: config
+llm_enabled, llm_url, llm_model). The answer must be the JSON object
+{"verdict": "spam"|"ham"|"unsure", "reason": "..."}; anything else counts
+as no answer. Never raises."""
+
+import json
+
+import requests
+
+from boxwatchr.detect.common import decode_words, enabled, setting, source_down, source_failed, source_ok, time_left, warn_once
+
+DEFAULT_URL = "http://ollama:11434"
+TIMEOUT = 20
+TEXT_CHARS = 2000
+VERDICTS = ("spam", "ham", "unsure")
+_HEADERS = ("From", "Reply-To", "To", "Subject", "Date")
+_PROMPT = (
+    "You classify e-mail for a spam filter. Answer with one JSON object and nothing else: "
+    '{"verdict": "spam" or "ham" or "unsure", "reason": "one short sentence"}.\n\n'
+    "%s\n\n%s"
+)
+
+
+def parse_answer(text):
+    """(verdict, reason) from the model's answer, ("", "") when it is not
+    exactly the expected JSON object."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    verdict = str(data.get("verdict") or "").strip().lower()
+    if verdict not in VERDICTS:
+        return "", ""
+    return verdict, " ".join(str(data.get("reason") or "").split())[:500]
+
+
+def ask(headers, text):
+    # The URL is the admin's own setting (usually the compose service), so
+    # private and container addresses are expected here.
+    url = setting("llm_url", DEFAULT_URL).rstrip("/") + "/api/generate"
+    model = setting("llm_model", "")
+    if not model:
+        warn_once("llm", "LLM check is on but no model is set")
+        return "", ""
+    prompt = _PROMPT % (headers, text[:TEXT_CHARS])
+    try:
+        response = requests.post(url, json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
+                                 timeout=TIMEOUT)
+        response.raise_for_status()
+        answer = response.json().get("response", "")
+    except (requests.RequestException, ValueError, AttributeError) as e:
+        warn_once("llm", "LLM check failed: %s", e)
+        source_failed("llm")
+        return "", ""
+    source_ok("llm")
+    return parse_answer(answer)
+
+
+def enrich(ctx, mail):
+    # The admin's own (often slow) service: skipped once the message's deadline has passed, never cut short.
+    if not enabled("llm_enabled") or source_down("llm") or time_left(TIMEOUT) <= 0:
+        return {}
+    try:
+        headers = "\n".join("%s: %s" % (name, decode_words(mail.header(name)))
+                            for name in _HEADERS if mail.header(name))
+        verdict, reason = ask(headers, mail.text)
+    except Exception as e:
+        warn_once("llm", "LLM check failed: %s", e)
+        return {}
+    return {"llm_verdict": verdict, "llm_reason": reason}

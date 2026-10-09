@@ -1,0 +1,45 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Versions</h2>
+        <table class="table table-sm mb-0">
+            <tbody>
+                {% for name, version in versions %}<tr><td class="w-50">{{ name }}</td><td><code>{{ version }}</code></td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">License</h2>
+        <p class="small mb-0">boxwatchr is free software under the GNU General Public License v3.0 (see <code>LICENSE</code>).
+            Source: <a href="https://github.com/RiDDiX/boxwatchr" rel="noopener noreferrer">github.com/RiDDiX/boxwatchr</a>,
+            a fork of <a href="https://github.com/nulcraft/boxwatchr" rel="noopener noreferrer">nulcraft/boxwatchr</a>.</p>
+    </div>
+</div>
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Bundled with the dashboard</h2>
+        <table class="table table-sm mb-0">
+            <thead class="text-secondary small"><tr><th>Component</th><th>Version</th><th>License</th><th>Location</th></tr></thead>
+            <tbody>
+                {% for name, version, license, path in vendored %}<tr><td>{{ name }}</td><td>{{ version }}</td><td>{{ license }}</td><td><code>{{ path }}</code></td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Python packages</h2>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead class="text-secondary small"><tr><th>Package</th><th>Version</th><th>License</th></tr></thead>
+                <tbody>
+                    {% for p in packages %}<tr><td>{{ p.name }}</td><td>{{ p.version }}</td><td class="small">{{ p.license }}</td></tr>{% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

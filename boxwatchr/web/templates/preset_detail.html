@@ -2,8 +2,10 @@
 {% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Preset: {{ preset.name }}{% endblock %}
 
+{% block page_header %}{{ preset.name }}{% endblock %}
+{% block page_actions %}<a href="/presets" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>Presets</a>{% endblock %}
+
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }}</h1>
 
 <p class="text-secondary small mb-2">{{ preset.description }}</p>
 <p class="small mb-4">

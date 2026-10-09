@@ -41,6 +41,80 @@ DB_PRUNE_DAYS = 0
 EMAIL_PRUNE_DAYS = 0
 CHECK_FOR_UPDATES = True
 BASELINE_NEW_ACCOUNTS = True
+SHADOW_MODE_GLOBAL = False
+RETRO_SCAN_DAYS = 7
+OCR_ENABLED = False
+GEO_ENABLED = False
+NRD_ENABLED = False
+HASH_LOOKUP_ENABLED = False
+LLM_ENABLED = False
+
+# Settings read on demand through get(). Values are strings, as stored in
+# the config table; the keys in SECRET_KEYS are stored Fernet-encrypted.
+DEFAULTS = {
+    "smtp_host": "",
+    "smtp_port": "587",
+    "smtp_tls": "starttls",  # starttls, ssl or none
+    "smtp_user": "",
+    "smtp_password": "",
+    "smtp_from": "",
+    "digest_cadence": "off",  # off, daily or weekly
+    "digest_to": "",
+    "shadow_mode_global": "false",
+    "retro_scan_days": "7",
+    "llm_enabled": "false",
+    "llm_url": "",
+    "llm_model": "",
+    "ocr_enabled": "false",
+    "geo_enabled": "false",
+    "nrd_enabled": "false",
+    "hash_lookup_enabled": "false",
+    "hash_vt_key": "",
+    "hash_mb_key": "",
+    "totp_enabled": "false",
+    "totp_secret": "",
+    "oidc_issuer": "",
+    "oidc_client_id": "",
+    "oidc_client_secret": "",
+    "oidc_allowed_emails": "",
+    "oauth_microsoft_client_id": "",
+    "oauth_microsoft_client_secret": "",
+    "oauth_microsoft_tenant": "common",
+    "oauth_google_client_id": "",
+    "oauth_google_client_secret": "",
+}
+SECRET_KEYS = {
+    "smtp_password", "hash_vt_key", "hash_mb_key", "totp_secret", "oidc_client_secret",
+    "oauth_microsoft_client_secret", "oauth_google_client_secret",
+}
+
+def get(key):
+    """A setting from DEFAULTS as stored, or its default. Secrets come back decrypted."""
+    from boxwatchr.database import get_config
+    value = get_config(key, DEFAULTS[key])
+    if key in SECRET_KEYS:
+        from boxwatchr.crypto import decrypt_password
+        return decrypt_password(value)
+    return value
+
+def enabled(key):
+    return get(key) == "true"
+
+def save(items):
+    """Write settings, encrypting the secret ones. A blank secret keeps the stored value."""
+    from boxwatchr.database import bulk_set_config
+    from boxwatchr.crypto import encrypt_password
+    values = {}
+    for key, value in items.items():
+        if key not in DEFAULTS:
+            raise KeyError(key)
+        value = "" if value is None else str(value)
+        if key in SECRET_KEYS:
+            if not value:
+                continue
+            value = encrypt_password(value)
+        values[key] = value
+    bulk_set_config(values)
 
 def load():
     """Load app settings from the database. Call after database.initialize().
@@ -54,6 +128,7 @@ def load():
     global IMAP_HOST, IMAP_PORT, IMAP_USERNAME, IMAP_PASSWORD
     global IMAP_FOLDER, IMAP_POLL_INTERVAL, IMAP_TLS_MODE
     global LOG_LEVEL, DRYRUN, WEB_PASSWORD, DB_PRUNE_DAYS, EMAIL_PRUNE_DAYS, CHECK_FOR_UPDATES, BASELINE_NEW_ACCOUNTS
+    global SHADOW_MODE_GLOBAL, RETRO_SCAN_DAYS, OCR_ENABLED, GEO_ENABLED, NRD_ENABLED, HASH_LOOKUP_ENABLED, LLM_ENABLED
 
     try:
         setup_complete = get_config("setup_complete", "false") == "true"
@@ -65,6 +140,9 @@ def load():
         email_prune_days = int(get_config("email_prune_days", "0"))
         check_updates = get_config("check_for_updates", "true") == "true"
         baseline = get_config("baseline_new_accounts", "true") == "true"
+        flags = {key: get_config(key, DEFAULTS[key]) == "true" for key in (
+            "shadow_mode_global", "ocr_enabled", "geo_enabled", "nrd_enabled", "hash_lookup_enabled", "llm_enabled")}
+        retro_scan_days = int(get_config("retro_scan_days", DEFAULTS["retro_scan_days"]))
     except (sqlite3.Error, ValueError) as e:
         from boxwatchr.logger import get_logger
         get_logger("boxwatchr.config").error("Could not load settings, keeping previous values: %s", e)
@@ -89,6 +167,13 @@ def load():
     EMAIL_PRUNE_DAYS = email_prune_days
     CHECK_FOR_UPDATES = check_updates
     BASELINE_NEW_ACCOUNTS = baseline
+    SHADOW_MODE_GLOBAL = flags["shadow_mode_global"]
+    RETRO_SCAN_DAYS = retro_scan_days
+    OCR_ENABLED = flags["ocr_enabled"]
+    GEO_ENABLED = flags["geo_enabled"]
+    NRD_ENABLED = flags["nrd_enabled"]
+    HASH_LOOKUP_ENABLED = flags["hash_lookup_enabled"]
+    LLM_ENABLED = flags["llm_enabled"]
 
     _update_log_level()
 

@@ -1,12 +1,10 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / Logs{% endblock %}
 
+{% block page_header %}Logs{% endblock %}
+{% block page_actions %}<span class="text-secondary small">{{ total }} entries</span>{% endblock %}
+
 {% block content %}
-<div class="d-flex align-items-center gap-3 mb-4 flex-wrap">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-file-text-fill page-title-icon"></i>Logs</h1>
-    {% include "_account_switch.html" %}
-    <span class="text-secondary small">{{ total }} entries</span>
-</div>
 
 <div class="card mb-4">
     <div class="card-body">

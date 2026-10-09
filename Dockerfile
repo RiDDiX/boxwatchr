@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     gpg \
+    libzbar0t64 \
     python3 \
     python3-pip \
     redis-server \
@@ -36,6 +37,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && dpkg-query -W -f='${Version}' rspamd > /app/RSPAMD_VERSION \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# OCR for image-only mails adds about 40 MB, so it is opt-in:
+#   docker build --build-arg WITH_OCR=true .
+ARG WITH_OCR=false
+RUN if [ "$WITH_OCR" = "true" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu \
+        && apt-get clean \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # Copy the supervisord config into the location supervisord expects.
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf

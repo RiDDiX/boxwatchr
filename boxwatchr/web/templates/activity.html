@@ -1,0 +1,14 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Activity{% endblock %}
+{% block page_header %}Activity{% endblock %}
+{% block page_actions %}<span class="text-secondary small">moves, releases, reports and jobs, plus warnings from the log</span>{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div class="card-body pt-1">
+        {% include "_activity.html" %}
+    </div>
+</div>
+{% include "_drawer.html" %}
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/drawer.js') }}"></script>{% endblock %}

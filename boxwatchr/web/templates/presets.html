@@ -2,21 +2,17 @@
 {% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Presets{% endblock %}
 
+{% block page_header %}Presets{% endblock %}
+{% block page_actions %}
+<form method="post" action="/presets/recommended" data-confirm="Enable every low-risk preset plus the executable attachments and DMARC presets for {{ account_name }}?">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+    <button type="submit" class="btn btn-primary btn-sm">Enable recommended set</button>
+</form>
+<a href="/presets/new" class="btn btn-outline-secondary btn-sm">New preset</a>
+{% endblock %}
+
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
-    <div class="d-flex align-items-center gap-3 flex-wrap">
-        <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>Presets</h1>
-        {% include "_account_switch.html" %}
-    </div>
-    <div class="d-flex gap-2 flex-wrap">
-        <form method="post" action="/presets/recommended" data-confirm="Enable every low-risk preset plus the executable attachments and DMARC presets for {{ account_name }}?">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-            <button type="submit" class="btn btn-primary btn-sm">Enable recommended set</button>
-        </form>
-        <a href="/presets/new" class="btn btn-outline-secondary btn-sm">New preset</a>
-    </div>
-</div>
 
 <p class="small text-secondary mb-2">
     Presets are ready-made rule sets. Enabling one adds its rules to this account as

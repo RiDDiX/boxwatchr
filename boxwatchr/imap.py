@@ -76,6 +76,28 @@ def is_auth_failure(error):
     text = str(error).lower()
     return any(marker in text for marker in _AUTH_FAILURE_MARKERS)
 
+def _auth_type(account):
+    """password or oauth2. Account dicts that predate oauth2 are looked up."""
+    if "auth_type" in account:
+        return account["auth_type"] or "password"
+    if not account.get("id"):
+        return "password"
+    from boxwatchr import database
+    return database.account_options(account["id"])["auth_type"] or "password"
+
+def _oauth2_token(account):
+    try:
+        from boxwatchr import oauth2
+    except ImportError as e:
+        raise FatalImapError("OAuth2 sign-in is not available: %s" % e) from e
+    try:
+        return oauth2.access_token(account)
+    except oauth2.OAuth2Error as e:
+        # Signed out or a revoked grant needs the user; a token endpoint that is down does not.
+        if "invalid_grant" in str(e) or not oauth2.signed_in(account["id"]):
+            raise FatalImapError("OAuth2 sign-in needed: %s" % e) from e
+        raise
+
 def connect(tls_mode=None, account=None):
     if account:
         host = account["host"]
@@ -97,7 +119,10 @@ def connect(tls_mode=None, account=None):
         if mode == "starttls":
             client.starttls()
         logger.debug("TCP connection established to %s:%s", host, port)
-        client.login(username, password)
+        if account and _auth_type(account) == "oauth2":
+            client.oauth2_login(username, _oauth2_token(account))
+        else:
+            client.login(username, password)
         logger.debug("Logged in as %s", username)
         capabilities = client.capabilities()
         logger.debug(
@@ -110,6 +135,8 @@ def connect(tls_mode=None, account=None):
             logger.error("Authentication failed for %s: %s", username, e)
             raise FatalImapError("Authentication failed: %s" % e) from e
         logger.warning("Login for %s was refused, will retry: %s", username, e)
+        raise
+    except FatalImapError:
         raise
     except Exception as e:
         logger.error("Failed to connect to IMAP server: %s", e)
@@ -129,9 +156,9 @@ def select_folder(client, folder=None, readonly=False):
 def fetch_message(client, uid):
     """Fetch one message. Returns the fetch response, or None when the
     server didn't return that UID (expunged in the meantime)."""
-    logger.debug("Fetching message UID %s (BODY.PEEK[] + SIZE + ENVELOPE)", uid)
+    logger.debug("Fetching message UID %s (BODY.PEEK[] + SIZE + ENVELOPE + FLAGS)", uid)
     try:
-        response = client.fetch([uid], ["BODY.PEEK[]", "RFC822.SIZE", "ENVELOPE"])
+        response = client.fetch([uid], ["BODY.PEEK[]", "RFC822.SIZE", "ENVELOPE", "FLAGS"])
     except Exception as e:
         logger.error("Failed to fetch message UID %s: %s", uid, e)
         raise
@@ -238,18 +265,20 @@ def get_existing_uids(client):
         logger.error("Failed to fetch existing UIDs: %s", e)
         raise
 
-def watch(client, known_uids, callback, account, stop_event, rescan_callback=None):
+def watch(client, known_uids, callback, account, stop_event, rescan_callback=None, flags_callback=None):
     """Watch the selected folder on client until stop_event is set.
 
     known_uids is the set of UIDs already handled. rescan_callback, if
     given, runs every RESCAN_INTERVAL and returns the folder's current UID
-    set. Exceptions from the connection propagate so the caller reconnects.
+    set. flags_callback, if given, gets (client, uids) for messages whose
+    flags changed while idling (IDLE only). Exceptions from the connection
+    propagate so the caller reconnects.
     """
     folder = account["folder"]
     logger.info("Watching %s for new mail (%s existing messages)", folder, len(known_uids))
     if client.has_capability("IDLE"):
         logger.info("IMAP IDLE is supported, using push notifications")
-        _watch_idle(client, known_uids, callback, stop_event, rescan_callback)
+        _watch_idle(client, known_uids, callback, stop_event, rescan_callback, flags_callback)
     else:
         poll_interval = account["poll_interval"]
         logger.warning("IMAP IDLE is not supported, falling back to polling every %s seconds", poll_interval)
@@ -289,7 +318,32 @@ def _rescan(client, known_uids, rescan_callback):
     result = rescan_callback(client)
     return result if isinstance(result, set) else known_uids
 
-def _watch_idle(client, known_uids, callback, stop_event, rescan_callback=None):
+def flag_change_uids(client, responses):
+    """UIDs of the messages an IDLE FETCH FLAGS response is about. Servers
+    send sequence numbers, so those are turned into UIDs with one FETCH."""
+    uids, seqs = set(), set()
+    for response in responses:
+        if len(response) < 3 or response[1] != b"FETCH" or not isinstance(response[2], tuple):
+            continue
+        items = response[2]
+        data = dict(zip(items[::2], items[1::2], strict=False))
+        if b"FLAGS" not in data:
+            continue
+        if isinstance(data.get(b"UID"), int):
+            uids.add(data[b"UID"])
+        elif isinstance(response[0], int):
+            seqs.add(response[0])
+    if seqs:
+        use_uid = client.use_uid
+        client.use_uid = False
+        try:
+            fetched = client.fetch(sorted(seqs), ["UID"])
+        finally:
+            client.use_uid = use_uid
+        uids.update(d[b"UID"] for d in fetched.values() if isinstance(d.get(b"UID"), int))
+    return uids
+
+def _watch_idle(client, known_uids, callback, stop_event, rescan_callback=None, flags_callback=None):
     last_rescan = time.monotonic()
     while not stop_event.is_set():
         idle_started = False
@@ -327,7 +381,14 @@ def _watch_idle(client, known_uids, callback, stop_event, rescan_callback=None):
                 continue
 
             if responses:
+                # Sequence numbers before processing moves anything away.
+                changed = flag_change_uids(client, responses) if flags_callback is not None else set()
+                before = known_uids
                 known_uids = _dispatch_new(client, known_uids, callback, stop_event)
+                # Flags of mail that just arrived are not a change.
+                changed &= before & known_uids
+                if changed:
+                    flags_callback(client, changed)
 
         except Exception as e:
             if idle_started:

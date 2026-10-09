@@ -7,7 +7,7 @@ from datetime import datetime
 from unittest import mock
 
 import support
-from boxwatchr import config, database, imap, reports, rules, spam
+from boxwatchr import audit, config, database, imap, reports, rules, spam
 from imapclient.response_types import Address, Envelope
 
 import main
@@ -34,6 +34,10 @@ class FakeClient:
         self.next_uid = {name: max(msgs, default=0) + 1 for name, msgs in folders.items()}
         self.selected = None
         self.moves = []
+        self.flags = {}  # {(folder, uid): {keyword}}
+
+    def set_flags(self, folder, uid, *flags):
+        self.flags[(folder, uid)] = set(flags)
 
     def add(self, folder, message):
         uid = self.next_uid[folder]
@@ -42,7 +46,7 @@ class FakeClient:
         return uid
 
     def list_folders(self):
-        return [((b"\\HasNoChildren",) + ((b"\\Junk",) if name == "Junk" else ()), b"/", name)
+        return [((b"\\HasNoChildren",) + ((b"\\Junk",) if name in ("Junk", "[Gmail]/Spam") else ()), b"/", name)
                 for name in self.folders]
 
     def has_capability(self, cap):
@@ -50,7 +54,8 @@ class FakeClient:
 
     def select_folder(self, folder, readonly=False):
         self.selected = folder
-        return {b"UIDVALIDITY": self.uidvalidity[folder], b"EXISTS": len(self.folders[folder])}
+        return {b"UIDVALIDITY": self.uidvalidity[folder], b"EXISTS": len(self.folders[folder]),
+                b"UIDNEXT": self.next_uid[folder]}
 
     def search(self, criteria):
         msgs = self.folders[self.selected]
@@ -63,6 +68,8 @@ class FakeClient:
             return sorted(u for u in msgs if u >= int(low)) or sorted(msgs)[-1:]
         if criteria[0] == "HEADER":
             return [u for u, (raw, _env) in msgs.items() if ("Message-ID: %s" % criteria[2]).encode() in raw]
+        if criteria[0] == "KEYWORD":
+            return sorted(u for u in msgs if criteria[1] in self.flags.get((self.selected, u), ()))
         raise AssertionError(criteria)
 
     def fetch(self, uids, items):
@@ -70,7 +77,9 @@ class FakeClient:
         for uid in uids:
             if uid in self.folders[self.selected]:
                 raw, envelope = self.folders[self.selected][uid]
-                if any("HEADER.FIELDS" in item for item in items):
+                if items == ["FLAGS"]:
+                    out[uid] = {b"FLAGS": tuple(f.encode() for f in self.flags.get((self.selected, uid), ()))}
+                elif any("HEADER.FIELDS" in item for item in items):
                     line = next((l for l in raw.split(b"\r\n") if l.lower().startswith(b"message-id:")), b"")
                     out[uid] = {b"BODY[HEADER.FIELDS (MESSAGE-ID)]": line + b"\r\n\r\n"}
                 else:
@@ -81,14 +90,16 @@ class FakeClient:
         for uid in uids:
             message = self.folders[self.selected].pop(uid)
             self.moves.append((self.selected, uid, destination))
-            self.add(destination, message)
+            flags = self.flags.pop((self.selected, uid), set())
+            self.flags[(destination, self.add(destination, message))] = flags
 
     def logout(self):
         pass
 
 
 def account(**overrides):
-    acct = dict(support.account_dict("acct"), report_spam_folder="", report_ham_folder="", report_blocklist=True)
+    acct = dict(support.account_dict("acct"), report_spam_folder="", report_ham_folder="", report_blocklist=True,
+                keyword_reports=False)
     acct.update(overrides)
     return acct
 
@@ -442,6 +453,235 @@ class ApiTests(ReportTestCase):
         result = reports.report_raw("acct", raw, "spam")
         self.assertEqual(result["learned"], "learned")
         self.assertIn("could not be moved", result["error"])
+
+
+class KeywordTests(ReportTestCase):
+    def acct(self, **overrides):
+        return account(keyword_reports=True, **overrides)
+
+    def check(self, client, folder, acct=None):
+        info = client.select_folder(folder)
+        return reports.check_keywords(client, acct or self.acct(), folder, "Junk", info[b"UIDVALIDITY"],
+                                      uidnext=info[b"UIDNEXT"])
+
+    def row(self, message_id):
+        self.rows()
+        return database.get_emails_by_message_id(message_id, account_id="acct")[-1]
+
+    def test_junk_keyword_in_the_inbox_is_a_spam_report(self):
+        client = FakeClient({"INBOX": {1: make_raw(), 2: make_raw(message_id="<old@x>")}, "Junk": {}})
+        self.seen(client, 1)
+        self.seen(client, 2)
+        client.set_flags("INBOX", 2, "$Junk")
+        # Set before the first check: not a report.
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        client.set_flags("INBOX", 1, "\\Seen", "$Junk")
+        self.assertEqual(self.check(client, "INBOX"), 1)
+        self.assertEqual([kind for kind, _raw in self.learned], ["spam"])
+        self.assertEqual(client.moves, [("INBOX", 1, "Junk")])
+        # Keyword reports never touch the lists.
+        self.assertEqual(database.get_account_lists("acct")["block_sender"], [])
+        row = self.row("<r1@bad.example>")
+        self.assertEqual((row["quarantine_folder"], row["origin_folder"]), ("Junk", "INBOX"))
+        self.assertTrue(row["quarantined_at"] and row["reported_at"])
+        self.assertIn("Reported as spam by user (keyword).", row["processed_notes"])
+        [entry] = [e for e in audit.entries(email_id=row["id"]) if e["action"] == "report_spam"]
+        self.assertEqual((entry["actor"], entry["reason"]), ("user", "keyword"))
+
+        # It shows up in Junk with the keyword: already reported, nothing more.
+        self.assertEqual(self.check(client, "Junk"), 0)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        self.assertEqual(self.check(client, "Junk"), 0)
+        self.assertEqual(len(self.learned), 1)
+
+    def test_not_junk_in_the_spam_folder_goes_back(self):
+        database.insert_rule("acct", "To Junk", "all",
+                             json.dumps([{"field": "subject", "operator": "contains", "value": "cheap"}]),
+                             json.dumps([{"type": "move", "destination": "Junk"}]))
+        rules.load_rules("acct")
+        self.addCleanup(rules._rules.pop, "acct", None)
+        saved = spam.check_message
+        spam.check_message = lambda raw, **kw: {"score": 8.0, "action": "add header", "symbols": []}
+        self.addCleanup(setattr, spam, "check_message", saved)
+        client = FakeClient({"INBOX": {5: make_raw()}, "Junk": {}})
+        client.select_folder("INBOX")
+        main.process_email(client, 5, client.fetch([5], ["BODY.PEEK[]"]), account=account())
+        self.assertEqual(self.row("<r1@bad.example>")["quarantine_folder"], "Junk")
+        self.assertEqual(self.check(client, "Junk"), 0)
+        client.set_flags("Junk", 1, "NonJunk")
+        self.assertEqual(self.check(client, "Junk"), 1)
+        self.assertEqual([kind for kind, _raw in self.learned], ["ham"])
+        self.assertEqual(client.moves[-1], ("Junk", 1, "INBOX"))
+        self.assertEqual(database.get_account_lists("acct")["allow_sender"], [])
+        row = self.row("<r1@bad.example>")
+        self.assertIsNone(row["quarantined_at"])
+        self.assertTrue(row["released_at"])
+        # A spam keyword on mail boxwatchr or the provider put in Junk is not the user's.
+        client.add("Junk", make_raw(message_id="<provider@x>"))
+        client.set_flags("Junk", 2, "$Junk")
+        self.assertEqual(self.check(client, "Junk"), 0)
+        self.assertEqual(len(self.learned), 1)
+
+    def test_idle_changes_and_new_arrivals(self):
+        client = FakeClient({"INBOX": {1: make_raw()}, "Junk": {}})
+        self.seen(client, 1)
+        client.select_folder("INBOX")
+        self.assertEqual(reports.keyword_changes(client, self.acct(), {1}, 1), 0)  # first look: baseline
+        client.set_flags("INBOX", 1, "$phishing")
+        self.assertEqual(reports.keyword_changes(client, self.acct(), {1}, 1), 1)
+        self.assertEqual(client.moves, [("INBOX", 1, "Junk")])
+        self.assertEqual(reports.keyword_changes(client, account(), {1}, 1), 0)  # turned off
+
+        # Delivered with a spam keyword (a server filter): not a report, before
+        # the watcher processed it or after (it remembers the keyword).
+        # Delivered with a not-spam keyword: nothing to go back from.
+        client.add("INBOX", make_raw(message_id="<filtered@x>"))
+        client.set_flags("INBOX", 2, "$Junk")
+        client.add("INBOX", make_raw(message_id="<back@x>"))
+        client.set_flags("INBOX", 3, "$NotJunk")
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        client.add("INBOX", make_raw(message_id="<filtered2@x>"))
+        client.set_flags("INBOX", 4, "$Junk")
+        self.seen_with_flags(client, 4)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        self.assertEqual([kind for kind, _raw in self.learned], ["spam"])
+        self.assertEqual(len(client.moves), 1)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        self.assertEqual(database.get_keyword_state("acct", "INBOX"),
+                         {0: "1 4", 2: "$Junk", 3: "$NotJunk", 4: "$Junk"})
+
+    def seen_with_flags(self, client, uid, folder="INBOX"):
+        """Process a message the way the watcher fetches it, flags included."""
+        saved, rules_saved = spam.check_message, rules._rules.get("acct")
+        spam.check_message = lambda raw, **kw: {"score": 1.0, "action": "no action", "symbols": []}
+        rules._rules["acct"] = []
+        try:
+            client.select_folder(folder)
+            message = client.fetch([uid], ["BODY.PEEK[]"])
+            message[uid][b"FLAGS"] = tuple(f.encode() for f in client.flags.get((folder, uid), ()))
+            main.process_email(client, uid, message, account=account())
+        finally:
+            spam.check_message = saved
+            rules._rules.pop("acct", None) if rules_saved is None else rules._rules.update(acct=rules_saved)
+
+    def test_thunderbird_non_junk_on_untouched_mail_is_no_report(self):
+        client = FakeClient({"INBOX": {1: make_raw(sender="spammer@evil.example")}, "Junk": {}})
+        self.seen(client, 1)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        # Thunderbird's own junk filter classifies it as good mail.
+        client.set_flags("INBOX", 1, "NonJunk")
+        client.select_folder("INBOX")
+        self.assertEqual(reports.keyword_changes(client, self.acct(), {1}, 1), 0)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        self.assertEqual(self.learned, [])
+        self.assertEqual(database.get_account_lists("acct")["allow_sender"], [])
+
+    def test_junk_after_arrival_is_reported(self):
+        client = FakeClient({"INBOX": {1: make_raw(message_id="<a@x>")}, "Junk": {}})
+        self.seen(client, 1)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        # New mail after the first check, processed, then marked as junk by the user.
+        uid = client.add("INBOX", make_raw(message_id="<new@x>", sender="spam@evil.example"))
+        self.seen_with_flags(client, uid)
+        client.set_flags("INBOX", uid, "$Junk")
+        self.assertEqual(self.check(client, "INBOX"), 1)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        self.assertEqual([kind for kind, _raw in self.learned], ["spam"])
+        self.assertEqual(client.moves, [("INBOX", uid, "Junk")])
+
+    def test_not_junk_after_a_quarantine_is_ham(self):
+        database.insert_rule("acct", "To Junk", "all",
+                             json.dumps([{"field": "subject", "operator": "contains", "value": "cheap"}]),
+                             json.dumps([{"type": "move", "destination": "Junk"}]))
+        rules.load_rules("acct")
+        self.addCleanup(rules._rules.pop, "acct", None)
+        saved = spam.check_message
+        spam.check_message = lambda raw, **kw: {"score": 8.0, "action": "add header", "symbols": []}
+        self.addCleanup(setattr, spam, "check_message", saved)
+        client = FakeClient({"INBOX": {5: make_raw()}, "Junk": {}})
+        client.select_folder("INBOX")
+        main.process_email(client, 5, client.fetch([5], ["BODY.PEEK[]"]), account=account())
+        self.assertEqual(self.row("<r1@bad.example>")["is_spam"], 1)
+        self.assertEqual(self.check(client, "INBOX"), 0)
+        # The user's client marks it not junk and moves it back with the keyword.
+        client.select_folder("Junk")
+        client.move([1], "INBOX")
+        client.flags[("INBOX", 6)] = {"$NotJunk"}
+        self.assertEqual(self.check(client, "INBOX"), 1)
+        self.assertEqual([kind for kind, _raw in self.learned], ["ham"])
+        row = self.row("<r1@bad.example>")
+        self.assertEqual((row["quarantined_at"], row["is_spam"]), (None, 0))
+        self.assertEqual(database.get_account_lists("acct")["allow_sender"], [])
+        # The watcher seeing it back in the INBOX does not report it again.
+        client.select_folder("INBOX")
+        main.process_email(client, 6, client.fetch([6], ["BODY.PEEK[]"]), account=self.acct())
+        self.assertEqual(len(self.learned), 1)
+
+    def test_trash_and_disabled_are_ignored(self):
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET trash_folder = 'Trash'")
+            conn.commit()
+        client = FakeClient({"INBOX": {}, "Junk": {}, "Trash": {1: make_raw()}})
+        client.set_flags("Trash", 1, "$NotJunk")
+        for _ in range(2):
+            self.assertEqual(self.check(client, "Trash"), 0)
+        self.assertEqual(database.get_keyword_state("acct", "Trash"), {})
+        self.assertEqual(self.learned, [])
+        self.assertTrue(reports.keyword_reports_on({"id": "acct"}))
+        database.update_account_enabled("acct", 1)
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET keyword_reports = 0")
+            conn.commit()
+        self.assertFalse(reports.keyword_reports_on({"id": "acct"}))
+
+    def test_leaving_junk_is_not_spam(self):
+        database.insert_rule("acct", "To Junk", "all",
+                             json.dumps([{"field": "subject", "operator": "contains", "value": "cheap"}]),
+                             json.dumps([{"type": "move", "destination": "Junk"}]))
+        rules.load_rules("acct")
+        self.addCleanup(rules._rules.pop, "acct", None)
+        saved = spam.check_message
+        calls = []
+        spam.check_message = lambda raw, **kw: calls.append(1) or {"score": 8.0, "action": "add header", "symbols": []}
+        self.addCleanup(setattr, spam, "check_message", saved)
+        client = FakeClient({"INBOX": {5: make_raw()}, "Junk": {}, "Trash": {}})
+        client.select_folder("INBOX")
+        main.process_email(client, 5, client.fetch([5], ["BODY.PEEK[]"]), account=self.acct())
+        self.rows()
+        client.select_folder("Junk")
+        client.move([1], "INBOX")
+        client.select_folder("INBOX")
+        main.process_email(client, 6, client.fetch([6], ["BODY.PEEK[]"]), account=self.acct())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([kind for kind, _raw in self.learned], ["ham"])
+        row = self.row("<r1@bad.example>")
+        self.assertEqual((row["uid"], row["quarantined_at"]), ("6", None))
+        self.assertEqual([h["action"] for h in json.loads(row["history"])], ["move", "report_ham"])
+
+        # Out of Junk into the Trash and back is not a report.
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET trash_folder = 'Junk'")
+            conn.commit()
+        self.assertFalse(reports.moved_back(self.acct(), row, b""))
+
+    def test_gmail_uses_the_spam_folder(self):
+        acct = self.acct(host="imap.gmail.com")
+        client = FakeClient({"INBOX": {1: make_raw(), 2: make_raw(message_id="<other@x>")}, "[Gmail]/Spam": {}})
+        self.seen(client, 1)
+        client.set_flags("INBOX", 2, "$Junk")
+        client.select_folder("INBOX")
+        self.assertEqual(reports.keyword_changes(client, acct, {2}, 1), 0)
+        watcher = reports.ReportWatcher(acct)
+        watcher._poll(client)  # first look at the spam folder
+        client.select_folder("INBOX")
+        client.move([1], "[Gmail]/Spam")
+        client.add("[Gmail]/Spam", make_raw(message_id="<filtered@x>"))
+        watcher._poll(client)
+        watcher._poll(client)
+        self.assertEqual(watcher.reported_count, 1)
+        self.assertEqual([kind for kind, _raw in self.learned], ["spam"])
+        self.assertEqual(client.moves, [("INBOX", 1, "[Gmail]/Spam")])
+        self.assertEqual(database.get_keyword_state("acct", "INBOX"), {})
 
 
 class ThreadTests(unittest.TestCase):

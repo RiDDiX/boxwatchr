@@ -1,0 +1,93 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Campaigns{% endblock %}
+{% block page_header %}Campaigns{% endblock %}
+
+{% block content %}
+<p class="text-secondary small mb-3">
+    Find one wave of mail in every account at once: the same sender, sending domain, link host, attachment or subject.
+    Quarantine all moves every match that is still in place to its account's spam folder.
+</p>
+
+<form method="get" class="d-flex flex-wrap gap-2 align-items-end mb-3">
+    <div>
+        <label class="form-label small" for="c-field">Search by</label>
+        <select id="c-field" name="field" class="form-select form-select-sm">
+            {% for key, (_kw, label) in fields.items() %}<option value="{{ key }}"{% if key == field %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+    </div>
+    <div class="flex-grow-1">
+        <label class="form-label small" for="c-q">Value</label>
+        <input type="search" id="c-q" name="q" value="{{ q }}" class="form-control form-control-sm" placeholder="invoice@bad.example, bad.example, a1b2...">
+    </div>
+    <button type="submit" class="btn btn-sm btn-primary">Search</button>
+</form>
+
+{% if q %}
+<div class="card mb-3">
+    <div class="card-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-2">
+            <h2 class="card-subtitle mb-0">{{ rows|length }}{% if rows|length == limit %}+{% endif %} match(es), {{ held }} already in quarantine</h2>
+            {% if rows %}
+            <form method="post" action="/campaigns/quarantine" class="d-flex flex-wrap gap-2 align-items-end">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="field" value="{{ field }}">
+                <input type="hidden" name="q" value="{{ q }}">
+                <div>
+                    <label class="form-label small mb-0" for="c-confirm">Type <code>{{ confirm_word }}</code></label>
+                    <input type="text" id="c-confirm" name="confirm" class="form-control form-control-sm" autocomplete="off" required>
+                </div>
+                <button type="submit" class="btn btn-sm btn-danger">Quarantine all</button>
+            </form>
+            {% endif %}
+        </div>
+        {% if rows %}
+        <div class="table-responsive">
+            <table class="table table-sm table-hover mb-0">
+                <thead class="text-secondary small"><tr><th>Received</th><th>Account</th><th>Sender</th><th>Subject</th><th>Folder</th><th class="text-end">Score</th><th></th></tr></thead>
+                <tbody>
+                    {% for r in rows %}
+                    <tr>
+                        <td class="small text-nowrap">{{ r.processed_at | localtime }}</td>
+                        <td class="small">{{ r.account_name }}</td>
+                        <td class="small text-break">{{ r.sender }}</td>
+                        <td class="text-break"><a href="/emails/{{ r.id }}">{{ r.subject or '(no subject)' }}</a></td>
+                        <td class="small"><code>{{ r.quarantine_folder if r.quarantined_at and not r.released_at else r.folder }}</code></td>
+                        <td class="text-end small">{{ '%.1f' % r.spam_score if r.spam_score is not none else '' }}</td>
+                        <td>{% if r.quarantined_at and not r.released_at %}<span class="badge text-bg-warning">quarantined</span>{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="small text-secondary mb-0">Nothing matches.</p>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+{% if jobs %}
+<div class="card">
+    <div class="card-body">
+        <h2 class="card-subtitle">Recent campaign jobs</h2>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="text-secondary small"><tr><th>Started</th><th>Search</th><th>Status</th><th class="text-end">Progress</th><th>Result</th></tr></thead>
+                <tbody>
+                    {% for j in jobs %}
+                    <tr{% if j.active %} data-job-poll="{{ j.id }}" data-job-active="1"{% endif %}>
+                        <td class="small text-nowrap"><a href="/rescan?job={{ j.id }}">{{ j.created_at | localtime }}</a></td>
+                        <td class="small text-break">{% for k, v in j.params.items() if k != 'apply' %}{{ k }} = {{ v }}{% endfor %}</td>
+                        <td><span class="badge text-bg-secondary" data-job-status>{{ j.status }}</span></td>
+                        <td class="text-end small" data-job-count>{{ j.progress }} / {{ j.total }}</td>
+                        <td class="small">{% for k, v in j.summary.items() %}{{ k|replace('_', ' ') }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}{% if j.error %} <span class="text-danger">{{ j.error }}</span>{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/jobs.js') }}"></script>{% endblock %}

@@ -15,7 +15,9 @@ def warn_if_no_password():
     return bool(config.RSPAMD_PASSWORD)
 
 def _error(kind, detail, email_id):
-    logger.error("rspamd check failed (%s): %s", kind, detail, extra={"email_id": email_id})
+    # Transient failures are retried by the caller; only permanent ones are errors.
+    log = logger.error if kind == "permanent" else logger.warning
+    log("rspamd check failed (%s): %s", kind, detail, extra={"email_id": email_id})
     return {"error": kind, "detail": detail}
 
 def _envelope_value(value):

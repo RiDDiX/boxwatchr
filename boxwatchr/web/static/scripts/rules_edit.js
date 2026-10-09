@@ -1,43 +1,57 @@
-var TEXT_OPERATORS_HTML = '<option value="equals">equals</option><option value="not_equals">does not equal</option><option value="contains">contains</option><option value="not_contains">does not contain</option><option value="contains_any">contains any of</option><option value="not_contains_any">contains none of</option><option value="is_empty">is empty</option>';
-var NUMERIC_OPERATORS_HTML = '<option value="greater_than">greater than</option><option value="less_than">less than</option><option value="greater_than_or_equal">greater than or equal</option><option value="less_than_or_equal">less than or equal</option>';
-var EQUALS_ONLY_HTML = '<option value="equals">equals</option>';
-var BOOL_FIELDS = {
-    sender_in_allowlist: true,
-    sender_in_blocklist: true,
-    sender_domain_in_allowlist: true,
-    sender_domain_in_blocklist: true
+// Rule builder: operators and value inputs follow the kind of the chosen
+// field (data-kind on its option: text, bool or number).
+var OPERATORS = {
+    text: [
+        ["equals", "equals"], ["not_equals", "does not equal"], ["contains", "contains"],
+        ["not_contains", "does not contain"], ["contains_any", "contains any of"],
+        ["not_contains_any", "contains none of"], ["is_empty", "is empty"]
+    ],
+    number: [
+        ["greater_than", "greater than"], ["less_than", "less than"],
+        ["greater_than_or_equal", "greater than or equal"], ["less_than_or_equal", "less than or equal"]
+    ],
+    bool: [["equals", "equals"]]
 };
+var LIST_PLACEHOLDER = "a|b|c (separate with |)";
+
+function setOptions(select, pairs) {
+    select.replaceChildren();
+    pairs.forEach(function(pair) {
+        var option = document.createElement("option");
+        option.value = pair[0];
+        option.textContent = pair[1];
+        select.appendChild(option);
+    });
+}
+
+function fieldKind(select) {
+    var option = select.selectedOptions[0];
+    return (option && option.dataset.kind) || "text";
+}
 
 function onFieldChange(select) {
     var row = select.closest(".condition-row");
     var operatorSelect = row.querySelector(".cond-operator");
     var textInput = row.querySelector(".value-text");
     var boolSelect = row.querySelector(".value-bool");
-    var isNumeric = select.value === "rspamd_score";
-    var isBool = BOOL_FIELDS[select.value] === true;
+    var hint = row.querySelector(".field-hint");
+    var kind = fieldKind(select);
+    var option = select.selectedOptions[0];
 
-    if (isBool) {
-        operatorSelect.innerHTML = EQUALS_ONLY_HTML;
+    if (hint) hint.textContent = (option && option.dataset.hint) || "";
+    setOptions(operatorSelect, OPERATORS[kind] || OPERATORS.text);
+    textInput.inputMode = kind === "number" ? "decimal" : "text";
+
+    if (kind === "bool") {
+        setOptions(boolSelect, [["true", "yes"], ["false", "no"]]);
         textInput.disabled = true;
         textInput.classList.add("d-none");
-        boolSelect.innerHTML = '<option value="true">yes</option><option value="false">no</option>';
         boolSelect.disabled = false;
         boolSelect.classList.remove("d-none");
         return;
     }
-
-    boolSelect.innerHTML = '<option value="true">is empty</option><option value="false">is not empty</option>';
-
-    operatorSelect.innerHTML = isNumeric ? NUMERIC_OPERATORS_HTML : TEXT_OPERATORS_HTML;
-
-    if (isNumeric) {
-        textInput.disabled = false;
-        textInput.classList.remove("d-none");
-        boolSelect.disabled = true;
-        boolSelect.classList.add("d-none");
-    } else {
-        onOperatorChange(operatorSelect);
-    }
+    setOptions(boolSelect, [["true", "is empty"], ["false", "is not empty"]]);
+    onOperatorChange(operatorSelect);
 }
 
 function onOperatorChange(select) {
@@ -45,7 +59,7 @@ function onOperatorChange(select) {
     var textInput = row.querySelector(".value-text");
     var boolSelect = row.querySelector(".value-bool");
     var isEmpty = select.value === "is_empty";
-    textInput.placeholder = /_any$/.test(select.value) ? "a|b|c (separate with |)" : "Value";
+    textInput.placeholder = /_any$/.test(select.value) ? LIST_PLACEHOLDER : "Value";
     textInput.disabled = isEmpty;
     textInput.classList.toggle("d-none", isEmpty);
     boolSelect.disabled = !isEmpty;
@@ -60,16 +74,6 @@ function onActionTypeChange(select) {
     destInput.disabled = !isMove;
 }
 
-function removeCondition(btn) {
-    btn.closest(".condition-row").remove();
-    updateEmptyNotice("conditions-container", "conditions-empty");
-}
-
-function removeAction(btn) {
-    btn.closest(".action-row").remove();
-    updateEmptyNotice("actions-container", "actions-empty");
-}
-
 function updateEmptyNotice(containerId, noticeId) {
     var container = document.getElementById(containerId);
     var notice = document.getElementById(noticeId);
@@ -77,22 +81,67 @@ function updateEmptyNotice(containerId, noticeId) {
     notice.classList.toggle("d-none", container.children.length > 0);
 }
 
-function addCondition() {
-    var template = document.getElementById("condition-template");
-    var clone = template.content.cloneNode(true);
-    document.getElementById("conditions-container").appendChild(clone);
-    var notice = document.getElementById("conditions-empty");
-    if (notice) notice.classList.add("d-none");
+function addFromTemplate(templateId, containerId, noticeId) {
+    var clone = document.getElementById(templateId).content.cloneNode(true);
+    var typeSelect = clone.querySelector("[name='action_type']");
+    if (typeSelect) onActionTypeChange(typeSelect);
+    document.getElementById(containerId).appendChild(clone);
+    updateEmptyNotice(containerId, noticeId);
 }
 
-function addAction() {
-    var template = document.getElementById("action-template");
-    var clone = template.content.cloneNode(true);
-    var typeSelect = clone.querySelector("[name='action_type']");
-    onActionTypeChange(typeSelect);
-    document.getElementById("actions-container").appendChild(clone);
-    var notice = document.getElementById("actions-empty");
-    if (notice) notice.classList.add("d-none");
+function testRule(button) {
+    var form = document.getElementById("rule-form");
+    var summary = document.querySelector("[data-test-summary]");
+    var results = document.querySelector("[data-test-results]");
+    var body = results.querySelector("tbody");
+    summary.className = "small text-secondary";
+    summary.textContent = "Testing...";
+    button.disabled = true;
+    fetch(button.dataset.url, {
+        method: "POST",
+        body: new FormData(form),
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+    }).then(function(r) {
+        return r.json().catch(function() { return { error: "Refused (HTTP " + r.status + ")." }; });
+    }).then(function(data) {
+        body.replaceChildren();
+        if (data.error) {
+            summary.className = "small text-danger";
+            summary.textContent = data.error;
+            results.hidden = true;
+            return;
+        }
+        summary.className = "small";
+        summary.textContent = data.matched + " of " + data.checked + " recent messages match.";
+        data.matches.forEach(function(m) {
+            var tr = document.createElement("tr");
+            var score = document.createElement("td");
+            score.textContent = m.score === null ? "-" : Number(m.score).toFixed(1);
+            var who = document.createElement("td");
+            var link = document.createElement("a");
+            link.href = "/emails/" + encodeURIComponent(m.id);
+            link.textContent = m.sender || "Unknown sender";
+            var subject = document.createElement("div");
+            subject.className = "small text-secondary";
+            subject.textContent = m.subject || "(no subject)";
+            who.appendChild(link);
+            who.appendChild(subject);
+            var at = document.createElement("td");
+            at.className = "text-end small text-secondary text-nowrap";
+            at.textContent = m.at;
+            tr.appendChild(score);
+            tr.appendChild(who);
+            tr.appendChild(at);
+            body.appendChild(tr);
+        });
+        results.hidden = data.matches.length === 0;
+    }).catch(function() {
+        summary.className = "small text-danger";
+        summary.textContent = "Could not reach boxwatchr.";
+    }).finally(function() {
+        button.disabled = false;
+    });
 }
 
 document.addEventListener("DOMContentLoaded", function() {
@@ -107,26 +156,34 @@ document.addEventListener("DOMContentLoaded", function() {
         });
         condContainer.addEventListener("click", function(e) {
             var btn = e.target.closest("[data-action='remove-condition']");
-            if (btn) removeCondition(btn);
+            if (!btn) return;
+            btn.closest(".condition-row").remove();
+            updateEmptyNotice("conditions-container", "conditions-empty");
         });
     }
 
     var actionsContainer = document.getElementById("actions-container");
     if (actionsContainer) {
         actionsContainer.addEventListener("change", function(e) {
-            if (e.target.classList.contains("action-type")) {
-                onActionTypeChange(e.target);
-            }
+            if (e.target.classList.contains("action-type")) onActionTypeChange(e.target);
         });
         actionsContainer.addEventListener("click", function(e) {
             var btn = e.target.closest("[data-action='remove-action']");
-            if (btn) removeAction(btn);
+            if (!btn) return;
+            btn.closest(".action-row").remove();
+            updateEmptyNotice("actions-container", "actions-empty");
         });
     }
 
-    var addCondBtn = document.querySelector("[data-action='add-condition']");
-    if (addCondBtn) addCondBtn.addEventListener("click", addCondition);
-
-    var addActBtn = document.querySelector("[data-action='add-action']");
-    if (addActBtn) addActBtn.addEventListener("click", addAction);
+    document.addEventListener("click", function(e) {
+        var btn = e.target.closest("[data-action]");
+        if (!btn) return;
+        if (btn.dataset.action === "add-condition") {
+            addFromTemplate("condition-template", "conditions-container", "conditions-empty");
+        } else if (btn.dataset.action === "add-action") {
+            addFromTemplate("action-template", "actions-container", "actions-empty");
+        } else if (btn.dataset.action === "test-rule") {
+            testRule(btn);
+        }
+    });
 });

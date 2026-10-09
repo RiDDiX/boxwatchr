@@ -1,8 +1,10 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / {% if preset.id %}Edit Preset: {{ preset.name }}{% else %}New Preset{% endif %}{% endblock %}
 
+{% block page_header %}{% if preset.id %}Edit preset{% else %}New preset{% endif %}{% endblock %}
+{% block page_actions %}<a href="/presets" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>Presets</a>{% endblock %}
+
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{% if preset.id %}Edit Preset{% else %}New Preset{% endif %}</h1>
 
 {% if error %}
 <div class="alert alert-danger py-2 px-3 small mb-4">{{ error }}</div>

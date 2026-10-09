@@ -2,14 +2,10 @@
 {% from "_preset_rules.html" import rule_list %}
 {% block title %}boxwatchr / Preset actions / {{ preset.name }}{% endblock %}
 
+{% block page_header %}{{ preset.name }} actions{% endblock %}
+{% block page_actions %}<a href="/presets" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>Presets</a>{% endblock %}
+
 {% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4 gap-2 flex-wrap">
-    <div class="d-flex align-items-center gap-3 flex-wrap">
-        <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-shield-fill page-title-icon"></i>{{ preset.name }} actions</h1>
-        <span class="badge account-badge"><i class="bi bi-person-fill me-1"></i>{{ account_name }}</span>
-    </div>
-    <a href="/presets" class="btn btn-link btn-sm">back to presets</a>
-</div>
 
 <p class="text-secondary small mb-3">{{ preset.description }}</p>
 

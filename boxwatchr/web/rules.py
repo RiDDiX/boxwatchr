@@ -1,11 +1,11 @@
 import json
-from flask import render_template, request, redirect, url_for, abort, flash
-from boxwatchr import config
+from datetime import datetime, timedelta, timezone
+from flask import render_template, request, redirect, url_for, abort, flash, jsonify, session
 from boxwatchr import rules as _rules_engine
 from boxwatchr.rules import validate_rule
 from boxwatchr.database import (
-    get_rules, get_rule, update_rule, delete_rule, move_rule_up, move_rule_down, insert_rule,
-    get_account, get_account_presets, set_account_preset,
+    db_connection, get_rules, get_rule, update_rule, delete_rule, move_rule_up, move_rule_down, insert_rule,
+    get_account, get_account_presets, get_presets, set_account_preset,
 )
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, account_chooser, check_form_account,
@@ -73,6 +73,21 @@ def _truthy(value):
     return value in (True, 1, "1", "true")
 
 
+def _week_stats(account_id):
+    """{rule name: matches in the last 7 days} from emails.rule_matched."""
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    with db_connection() as conn:
+        rows = conn.execute(
+            "SELECT j.value, COUNT(*), SUM(e.shadow = 1) FROM emails e,"
+            " json_each(COALESCE(json_extract(e.rule_matched, '$.matched'),"
+            " json_array(json_extract(e.rule_matched, '$.name')))) j"
+            " WHERE e.account_id = ? AND e.processed_at >= ? AND e.rule_matched IS NOT NULL"
+            " AND json_valid(e.rule_matched) GROUP BY j.value",
+            (account_id, since),
+        ).fetchall()
+    return {row[0]: {"matches": row[1], "shadow": row[2] or 0} for row in rows if row[0]}
+
+
 @app.route("/rules")
 @_require_auth
 def rules_list():
@@ -81,6 +96,8 @@ def rules_list():
         return account_chooser("Rules", "bi-funnel-fill")
     account = get_account(account_id)
     rows = get_rules(account_id)
+    stats = _week_stats(account_id)
+    preset_names = {p["id"]: p["name"] for p in get_presets()}
     rules = []
     export = []
     for row in rows:
@@ -94,7 +111,10 @@ def rules_list():
             "actions": actions,
             "enabled": row["enabled"],
             "preset_id": row["preset_id"],
+            "preset_name": preset_names.get(row["preset_id"]),
             "continue_processing": row["continue_processing"],
+            "shadow": row["shadow"],
+            "week": stats.get(row["name"], {"matches": 0, "shadow": 0}),
         })
         if not row["preset_id"]:
             export.append({
@@ -104,6 +124,7 @@ def rules_list():
                 "actions": actions,
                 "continue_processing": bool(row["continue_processing"]),
                 "enabled": bool(row["enabled"]),
+                "shadow": bool(row["shadow"]),
             })
     return render_template(
         "rules.html",
@@ -112,8 +133,8 @@ def rules_list():
         field_labels=_FIELD_LABELS,
         action_labels=_ACTION_LABELS,
         account_name=account["name"],
+        account_shadow=bool(account["shadow"]),
         run_folder=account["folder"],
-        show_logout=bool(config.WEB_PASSWORD),
     )
 
 @app.route("/rules/<rule_id>/delete", methods=["POST"])
@@ -182,6 +203,60 @@ def rule_toggle_enabled(rule_id):
     label = "enabled" if new_enabled else "disabled"
     logger.info("User %s rule '%s'", label, row["name"])
     return redirect(url_for("rules_list"))
+
+@app.route("/rules/<rule_id>/open")
+@_require_auth
+def rule_open(rule_id):
+    """Edit page of any rule; selects its account first (search results)."""
+    row = get_rule(rule_id)
+    if row is None:
+        abort(404)
+    session["selected_account_id"] = row["account_id"]
+    return redirect(url_for("rule_edit", rule_id=rule_id))
+
+
+@app.route("/rules/<rule_id>/toggle-shadow", methods=["POST"])
+@_require_auth
+@_require_csrf
+def rule_toggle_shadow(rule_id):
+    account_id, row = _account_rule(rule_id)
+    shadow = 0 if row["shadow"] else 1
+    update_rule(rule_id=rule_id, name=row["name"], match=row["match"], conditions_json=row["conditions"],
+                actions_json=row["actions"], continue_processing=row["continue_processing"],
+                enabled=row["enabled"], shadow=shadow)
+    _rules_engine.load_rules(account_id)
+    logger.info("User turned shadow mode %s for rule '%s'", "on" if shadow else "off", row["name"])
+    flash("Rule '%s' %s." % (row["name"], "now only records what it would do" if shadow else "acts again"), "success")
+    return redirect(url_for("rules_list"))
+
+
+@app.route("/rules/reorder", methods=["POST"])
+@_require_auth
+@_require_csrf
+def rules_reorder():
+    """New order from the drag handles: every rule id of the account, top first."""
+    account_id = resolve_account_id(require=True)
+    if account_id is None:
+        return _select_account_first()
+    check_form_account(account_id, rules_list)
+    order = request.form.getlist("rule_id")
+    current = [row["id"] for row in get_rules(account_id)]
+    if sorted(order) != sorted(current):
+        if request.accept_mimetypes.best == "application/json":
+            return jsonify({"error": "The rule list changed meanwhile. Reload the page."}), 409
+        flash("The rule list changed meanwhile. Nothing was moved.", "warning")
+        return redirect(url_for("rules_list"))
+    with db_connection() as conn:
+        conn.executemany("UPDATE rules SET position = ? WHERE id = ? AND account_id = ?",
+                         [(i, rule_id, account_id) for i, rule_id in enumerate(order)])
+        conn.commit()
+    _rules_engine.load_rules(account_id)
+    logger.info("User reordered the rules of account %s", account_id)
+    if request.accept_mimetypes.best == "application/json":
+        return jsonify({"ok": True})
+    flash("Rule order saved.", "success")
+    return redirect(url_for("rules_list"))
+
 
 def _import_error(message):
     flash(message, "danger")
@@ -257,6 +332,7 @@ def rules_import():
                 actions_json=json.dumps(validated["actions"]),
                 continue_processing=1 if validated.get("continue_processing") else 0,
                 enabled=0 if item.get("enabled") in (False, 0, "0", "false") else 1,
+                shadow=1 if _truthy(item.get("shadow")) else 0,
             )
             existing_set.add(key)
             imported += 1

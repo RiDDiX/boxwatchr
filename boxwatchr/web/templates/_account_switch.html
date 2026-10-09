@@ -1,6 +1,6 @@
 {% if all_accounts|length > 1 %}
 <div class="dropdown account-switch">
-    <button class="btn btn-sm {{ 'btn-primary' if selected_account_id else 'btn-outline-secondary' }} dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+    <button class="btn btn-sm {{ 'btn-primary' if selected_account_id else 'btn-outline-secondary' }} dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="Account shown on the pages">
         <i class="bi bi-person-fill me-1"></i>{{ selected_account_name }}
     </button>
     <ul class="dropdown-menu{% if menu_end %} dropdown-menu-end{% endif %}">

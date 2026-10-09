@@ -1,195 +1,216 @@
 {% extends "app.html" %}
-{% block title %}boxwatchr / Email Detail ({{ email.id[:8] }}){% endblock %}
+{% block title %}boxwatchr / Email {{ email.id[:8] }}{% endblock %}
+{% block page_header %}{% if not embed %}Email{% endif %}{% endblock %}
 
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi bi-envelope-open-fill page-title-icon"></i>Email Detail ({{ email.id[:8] }})</h1>
-
-<div class="card mb-4">
-    <div class="card-body">
-        <h2 class="card-subtitle">Summary</h2>
-        <div class="table-responsive">
-        <table class="table table-sm mb-0">
-            <tbody>
-                <tr>
-                    <td class="detail-label">ID</td>
-                    <td><code>{{ email.id }}</code></td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Sender</td>
-                    <td>{{ email.sender or "-" }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Recipients</td>
-                    <td>{{ email.recipients or "-" }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Subject</td>
-                    <td>{{ email.subject or "-" }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Date Received</td>
-                    <td>{{ email.date_received or "-" }}</td>
-                </tr>
-                {% if email.account_name %}
-                <tr>
-                    <td class="detail-label">Account</td>
-                    <td>{{ email.account_name }}</td>
-                </tr>
-                {% endif %}
-                <tr>
-                    <td class="detail-label">Folder</td>
-                    <td>{{ email.folder }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">IMAP UID</td>
-                    <td>{% if email.uid is stale_uid %}stale <span class="text-secondary small">(the folder's UIDVALIDITY changed; this record no longer points at a message on the server)</span>{% else %}{{ email.uid }}{% endif %}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Message Size</td>
-                    <td>{% if email.message_size %}{{ "{:,}".format(email.message_size) }} bytes{% else %}-{% endif %}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Spam Score</td>
-                    <td>
-                        {% if email.spam_score is not none %}
-                        <span class="{{ email.score_class }}">{{ "%.2f"|format(email.spam_score) }}</span>
-                        {% else %}
-                        -
-                        {% endif %}
-                    </td>
-                </tr>
-                <tr>
-                    <td class="detail-label">rspamd Action</td>
-                    <td>{{ email.rspamd_action or "-" }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">rspamd Symbols</td>
-                    <td>
-                        {% for sym in email.rspamd_symbols %}<span class="badge text-bg-secondary me-1 mb-1">{{ sym }}</span>{% else %}-{% endfor %}
-                    </td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Status</td>
-                    <td>
-                        {% if email.processed %}
-                        <span class="badge text-bg-primary">Processed</span>
-                        {% else %}
-                        <span class="badge text-bg-warning">Pending</span>
-                        {% endif %}
-                    </td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Processed At</td>
-                    <td>{{ email.processed_at | localtime or "-" }}</td>
-                </tr>
-                <tr>
-                    <td class="detail-label">Notes</td>
-                    <td>{{ email.processed_notes or "-" }}</td>
-                </tr>
-                {% if email.rule_names %}
-                <tr>
-                    <td class="detail-label">{{ "Rules Matched" if email.rule_names|length > 1 else "Rule Matched" }}</td>
-                    <td>{% for name in email.rule_names %}<span class="badge text-bg-primary me-1">{{ name }}</span>{% endfor %}</td>
-                </tr>
-                {% endif %}
-            </tbody>
-        </table>
+{% set tone = "score-high" if (email.spam_score or 0) >= 10 else ("score-med" if (email.spam_score or 0) >= 5 else "score-low") %}
+<div class="detail-head">
+    <div class="min-w-0">
+        <h2 class="detail-subject">{{ email.subject or "(no subject)" }}</h2>
+        <div class="small text-secondary mt-1">
+            <span class="text-body">{{ email.sender or "Unknown sender" }}</span>
+            {% if email.recipients %}<i class="bi bi-arrow-right mx-1"></i>{{ email.recipients }}{% endif %}
+        </div>
+        <div class="small text-secondary">
+            {{ email.date_received or "-" }}
+            {% if email.account_name %} &middot; {{ email.account_name }}{% endif %}
+            &middot; {{ email.folder }}
+        </div>
+        <div class="d-flex flex-wrap gap-1 mt-2">
+            {% if email.spam_score is not none %}<span class="score {{ tone }}" title="rspamd score">{{ "%.2f"|format(email.spam_score) }}</span>{% endif %}
+            {% if email.rspamd_action %}<span class="badge text-bg-secondary">{{ email.rspamd_action }}</span>{% endif %}
+            {% if email.processed %}<span class="badge text-bg-primary">processed</span>{% else %}<span class="badge text-bg-warning">pending</span>{% endif %}
+            {% if email.quarantined_at and not email.released_at %}<span class="badge text-bg-danger">quarantined in {{ email.quarantine_folder or "?" }}</span>{% endif %}
+            {% if email.released_at %}<span class="badge text-bg-success">released</span>{% endif %}
+            {% if email.reported_at %}<span class="badge text-bg-info">reported</span>{% endif %}
+            {% if email.shadow %}<span class="badge text-bg-violet">shadow</span>{% endif %}
+            {% if email.is_newsletter %}<span class="badge text-bg-secondary">newsletter</span>{% endif %}
+            {% if email.uid is stale_uid %}<span class="badge text-bg-secondary" title="The folder's UIDVALIDITY changed; this record no longer points at a message on the server.">stale</span>{% endif %}
         </div>
     </div>
-</div>
-
-{% if email.history %}
-<div class="card mb-4">
-    <div class="card-body">
-        <h2 class="card-subtitle">History</h2>
-        <div class="table-responsive">
-        <table class="table table-sm mb-0">
-            <thead>
-                <tr>
-                    <th>Time</th>
-                    <th>By</th>
-                    <th>Action</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for entry in email.history %}
-                <tr>
-                    <td class="text-nowrap small">{{ entry.at | localtime }}</td>
-                    <td>{{ "User" if entry.by == "user" else "boxwatchr" }}</td>
-                    <td>
-                        {% if entry.action == "move" %}Moved to {{ entry.destination or "?" }}
-                        {% elif entry.action == "mark_read" %}Marked as read
-                        {% elif entry.action == "mark_unread" %}Marked as unread
-                        {% elif entry.action == "flag" %}Flagged
-                        {% elif entry.action == "unflag" %}Removed flag
-                        {% else %}{{ entry.action }}{% endif %}
-                    </td>
-                </tr>
+    <div class="d-flex gap-1 flex-shrink-0">
+        <a class="btn btn-sm btn-outline-secondary{% if not newer %} disabled{% endif %}" href="{{ '/emails/' ~ newer ~ suffix if newer else '#' }}" title="Newer message" aria-label="Newer message"><i class="bi bi-chevron-up"></i></a>
+        <a class="btn btn-sm btn-outline-secondary{% if not older %} disabled{% endif %}" href="{{ '/emails/' ~ older ~ suffix if older else '#' }}" title="Older message" aria-label="Older message"><i class="bi bi-chevron-down"></i></a>
+        <div class="dropdown">
+            <button class="btn btn-sm btn-primary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Actions</button>
+            <form method="post" action="/emails/bulk" class="dropdown-menu dropdown-menu-end">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="account_id" value="{{ selected_account_id }}">
+                <input type="hidden" name="ids" value="{{ email.id }}">
+                <input type="hidden" name="next" value="{{ request.full_path }}">
+                {% for key, (label, confirm) in bulk_actions.items() %}
+                <button type="submit" name="action" value="{{ key }}" class="dropdown-item"{% if confirm %} data-confirm="{{ confirm }}"{% endif %}>{{ label }}</button>
                 {% endfor %}
-            </tbody>
-        </table>
+            </form>
         </div>
     </div>
 </div>
+
+{% if explain %}
+<div class="explain"><i class="bi bi-lightbulb"></i><div>{{ explain }}</div></div>
 {% endif %}
 
-{% if email.attachments %}
-<div class="card mb-4">
-    <div class="card-body">
-        <h2 class="card-subtitle">Attachments</h2>
-        <div class="table-responsive">
-        <table class="table table-sm mb-0">
-            <thead>
-                <tr>
-                    <th>Name</th>
-                    <th>Extension</th>
-                    <th>Content Type</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for a in email.attachments %}
-                <tr>
-                    <td>{{ a.name or "-" }}</td>
-                    <td>{{ a.extension or "-" }}</td>
-                    <td>{{ a.content_type or "-" }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
+<div class="row g-3">
+    <div class="col-12{% if not embed %} col-xl-7{% endif %}">
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">rspamd symbols</h3><span class="small text-secondary">{{ email.symbols|length }}</span></div>
+            <div class="card-body">
+                {% if email.symbols %}
+                {% if email.symbols[0][1] is not none %}
+                <table class="table table-sm sym-table">
+                    <tbody>
+                        {% for name, score in email.symbols %}
+                        <tr>
+                            <td class="font-monospace">{{ name }}</td>
+                            <td class="text-end font-monospace text-nowrap">{% if score is not none %}{{ "%+.2f"|format(score) }}{% endif %}</td>
+                            <td class="w-25">{% if score %}<span class="sym-bar{% if score < 0 %} neg{% endif %}" style="width: {{ (score|abs * 100 / symbol_top)|round|int }}%"></span>{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <div class="d-flex flex-wrap gap-1">{% for name, _score in email.symbols %}<span class="badge text-bg-secondary font-monospace">{{ name }}</span>{% endfor %}</div>
+                <p class="small text-secondary mt-2 mb-0">rspamd's per-symbol scores are not stored for this message.</p>
+                {% endif %}
+                {% else %}
+                <p class="small text-secondary mb-0">{% if email.spam_score is none %}Not scored by rspamd.{% else %}No symbols.{% endif %}</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">Rule trace</h3><span class="small text-secondary">checked now against the stored message</span></div>
+            <div class="card-body">
+                {% if trace %}
+                <ol class="list-unstyled mb-0">
+                    {% for r in trace %}
+                    <li class="py-2{% if not loop.last %} border-bottom{% endif %}">
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            {% if not r.valid %}<i class="bi bi-exclamation-circle text-warning" title="invalid"></i>
+                            {% elif r.matched %}<i class="bi bi-check-circle-fill trace-ok" title="matches"></i>
+                            {% else %}<i class="bi bi-circle trace-no" title="does not match"></i>{% endif %}
+                            <span class="fw-semibold">{{ r.name }}</span>
+                            {% if r.name in email.rule_names %}<span class="badge text-bg-primary">matched when processed</span>{% endif %}
+                            {% if not r.enabled %}<span class="badge text-bg-warning">disabled</span>{% endif %}
+                            {% if r.shadow %}<span class="badge text-bg-violet">shadow</span>{% endif %}
+                            {% if r.match == "any" %}<span class="badge text-bg-secondary">any</span>{% endif %}
+                        </div>
+                        {% if r.conditions %}
+                        <ul class="list-unstyled small ms-4 mb-0 mt-1">
+                            {% for c in r.conditions %}
+                            <li class="{{ 'trace-ok' if c.ok else 'trace-no' }}"><i class="bi {{ 'bi-check' if c.ok else 'bi-x' }} me-1"></i><code>{{ c.field }}</code> {{ operator_labels.get(c.operator, c.operator) }} {% if c.operator != "is_empty" %}<code>{{ c.value }}</code>{% else %}{{ "true" if c.value == "true" else "false" }}{% endif %}</li>
+                            {% endfor %}
+                        </ul>
+                        {% endif %}
+                    </li>
+                    {% endfor %}
+                </ol>
+                {% else %}
+                <p class="small text-secondary mb-0">This account has no rules.</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">Detection</h3></div>
+            <div class="card-body">
+                {% if enrich %}
+                <table class="table table-sm">
+                    <tbody>
+                        {% for f in enrich %}
+                        <tr{% if not f.notable %} class="text-secondary"{% endif %}>
+                            <td class="detail-label" title="{{ f.name }}">{{ f.label }}</td>
+                            <td{% if f.notable %} class="fw-semibold"{% endif %}>{{ f.value }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p class="small text-secondary mb-0">No detection results stored for this message (recorded before 2.4 or without scoring).</p>
+                {% endif %}
+                {% if email.url_hosts %}<div class="small mt-2"><span class="text-secondary">Link hosts:</span> {% for h in email.url_hosts %}<code class="me-1">{{ h }}</code>{% endfor %}</div>{% endif %}
+                {% if email.list_id %}<div class="small mt-1"><span class="text-secondary">List-Id:</span> <code>{{ email.list_id }}</code></div>{% endif %}
+            </div>
         </div>
     </div>
+
+    <div class="col-12{% if not embed %} col-xl-5{% endif %}">
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">History</h3></div>
+            <div class="card-body">
+                {% if timeline %}
+                <ul class="timeline">
+                    {% for t in timeline %}
+                    <li class="{{ t.tone }}">
+                        <div>{{ t.text }} <span class="text-secondary small">by {{ t.who }}</span></div>
+                        {% if t.reason %}<div class="small text-secondary">{{ t.reason }}</div>{% endif %}
+                        <div class="t-time">{{ t.at | localtime }}</div>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% else %}
+                <p class="small text-secondary mb-0">Nothing happened to this message after it was recorded.</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">Summary</h3></div>
+            <div class="card-body">
+                <table class="table table-sm">
+                    <tbody>
+                        <tr><td class="detail-label">ID</td><td><code>{{ email.id }}</code></td></tr>
+                        {% if email.message_id %}<tr><td class="detail-label">Message-ID</td><td class="text-break"><code>{{ email.message_id }}</code></td></tr>{% endif %}
+                        <tr><td class="detail-label">IMAP UID</td><td>{% if email.uid is stale_uid %}stale{% else %}{{ email.uid }}{% endif %}</td></tr>
+                        <tr><td class="detail-label">Message size</td><td>{% if email.message_size %}{{ "{:,}".format(email.message_size) }} bytes{% else %}-{% endif %}</td></tr>
+                        <tr><td class="detail-label">Processed at</td><td>{{ email.processed_at | localtime or "-" }}</td></tr>
+                        {% if email.origin_folder %}<tr><td class="detail-label">Came from</td><td>{{ email.origin_folder }}</td></tr>{% endif %}
+                        {% if email.rspamd_learned %}<tr><td class="detail-label">Learned as</td><td>{{ email.rspamd_learned }}</td></tr>{% endif %}
+                        <tr><td class="detail-label">Notes</td><td>{{ email.processed_notes or "-" }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        {% if email.attachments %}
+        <div class="card mb-3">
+            <div class="card-header"><h3 class="card-title-sm">Attachments</h3></div>
+            <div class="card-body">
+                <table class="table table-sm">
+                    <tbody>
+                        {% for a in email.attachments %}
+                        <tr>
+                            <td class="text-break">{{ a.name or "-" }}</td>
+                            <td class="small text-secondary">{{ a.content_type or a.extension or "-" }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% if email.attachment_hashes %}<details class="small"><summary>SHA-256</summary>{% for h in email.attachment_hashes %}<div><code class="text-break">{{ h }}</code></div>{% endfor %}</details>{% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
 </div>
-{% endif %}
 
 {% if email.raw_headers %}
-<div class="card mb-4">
-    <div class="card-body">
-        <h2 class="card-subtitle">Raw Headers</h2>
-        <pre class="mb-0">{{ email.raw_headers }}</pre>
-    </div>
-</div>
+<details class="card mb-3">
+    <summary class="card-header"><span class="card-title-sm">Raw headers</span></summary>
+    <div class="card-body"><pre class="mb-0">{{ email.raw_headers }}</pre></div>
+</details>
 {% endif %}
 
 {% if logs %}
-<div class="card mb-4">
+<details class="card mb-3">
+    <summary class="card-header"><span class="card-title-sm">Log entries ({{ logs|length }})</span></summary>
     <div class="card-body">
-        <h2 class="card-subtitle">Log Entries</h2>
         <div class="table-responsive">
             <table class="table table-sm log-table mb-0">
-                <thead>
-                    <tr>
-                        <th>Time</th>
-                        <th>Level</th>
-                        <th>Logger</th>
-                        <th>Message</th>
-                    </tr>
-                </thead>
                 <tbody>
                     {% for log in logs %}
                     <tr class="log-{{ log.level }}">
                         <td class="text-nowrap small">{{ log.logged_at | localtime }}</td>
-                        <td>{{ log.level }}</td>
-                        <td>{{ log.logger_name }}</td>
+                        <td class="small">{{ log.level }}</td>
                         <td>{{ log.message }}</td>
                     </tr>
                     {% endfor %}
@@ -197,7 +218,6 @@
             </table>
         </div>
     </div>
-</div>
+</details>
 {% endif %}
-
 {% endblock %}

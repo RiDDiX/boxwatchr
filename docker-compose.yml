@@ -53,5 +53,19 @@ services:
       timeout: 5s
       retries: 3
 
+  # Optional local language model for a second opinion on mails, started only
+  # with: docker compose --profile llm up -d
+  # Then pull a model (docker compose exec ollama ollama pull llama3.2:3b) and
+  # enter http://ollama:11434 and the model name in the settings. The port is
+  # not published; boxwatchr reaches it over the compose network. Small models
+  # need 4 to 8 GB of RAM and run slowly without a GPU.
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    profiles: ["llm"]
+    volumes:
+      - ollama:/root/.ollama
+
 volumes:
   clamav-db:
+  ollama:

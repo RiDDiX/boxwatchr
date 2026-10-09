@@ -15,6 +15,8 @@ _key_missing = False
 _fernet_lock = threading.Lock()
 
 def _encrypted_passwords_exist():
+    # IMAP passwords, OAuth2 tokens, secret settings, channel secrets and
+    # queued job passwords: a new key would make all of them unreadable.
     from boxwatchr.database import count_encrypted_passwords
     try:
         return count_encrypted_passwords(_TOKEN_PREFIX) > 0
@@ -36,8 +38,8 @@ def _get_fernet():
             if _encrypted_passwords_exist():
                 if not _key_missing:
                     logger.error(
-                        "Encryption key %s is missing but encrypted IMAP passwords are stored. "
-                        "Restore the key file or re-enter the account passwords.", _KEY_PATH
+                        "Encryption key %s is missing but encrypted passwords and secrets are stored. "
+                        "Restore the key file or re-enter the passwords and secrets.", _KEY_PATH
                     )
                 _key_missing = True
                 return None

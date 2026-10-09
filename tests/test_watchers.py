@@ -1,9 +1,10 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 import support
-from boxwatchr import config, imap, rules, watchers
+from boxwatchr import audit, config, imap, rescan, rspamd_admin, rules, supervisor, watchers
 
 STATUS_KEYS = {
     "account_id", "name", "alive", "state", "last_error", "last_error_at",
@@ -44,6 +45,12 @@ class WatcherTestCase(unittest.TestCase):
 
 
 class SyncTests(WatcherTestCase):
+    def test_sync_starts_the_job_workers(self):
+        # After the first-run setup nothing else would start them.
+        with mock.patch.object(rescan, "start_workers") as start:
+            watchers.sync()
+        start.assert_called_once_with()
+
     def test_sync_starts_stops_and_restarts(self):
         self.accounts = [support.account_dict("a", "Alpha"), support.account_dict("b", "Beta")]
         self.assertEqual(watchers.start_all(), ["a", "b"])
@@ -266,6 +273,115 @@ class RescanTests(unittest.TestCase):
         self.assertEqual(w.missing_destinations, ["Archive"])
         self.assertEqual(calls, [("scan", w._stop_event), ("reprocess", w._stop_event)])
         self.assertEqual(rules.evaluate({"subject": "x"}, account_id="a"), [])
+
+
+class IdleFlagTests(unittest.TestCase):
+    class Client:
+        """Two IDLE rounds: a flag change on seq 2 plus a new message, then nothing."""
+
+        def __init__(self, stop):
+            self.stop = stop
+            self.use_uid = True
+            self.uids = [10, 11]
+            self.rounds = [[(2, b"FETCH", (b"FLAGS", (b"$Junk",))), (3, b"EXISTS"),
+                            (1, b"FETCH", (b"UID", 10, b"FLAGS", ()))]]
+            self.seq_fetches = []
+
+        def idle(self):
+            pass
+
+        def idle_check(self, timeout=1):
+            if self.rounds:
+                self.uids.append(12)
+                return self.rounds.pop(0)
+            self.stop.set()
+            return []
+
+        def idle_done(self):
+            pass
+
+        def search(self, criteria):
+            return list(self.uids)
+
+        def fetch(self, ids, items):
+            if not self.use_uid:
+                self.seq_fetches.append(ids)
+                return {seq: {b"UID": self.uids[seq - 1]} for seq in ids}
+            return {}
+
+    def test_flag_changes_reach_the_callback(self):
+        stop = threading.Event()
+        client = self.Client(stop)
+        changed, new = [], []
+        imap._watch_idle(client, {10, 11}, lambda c, uid, msg: new.append(uid), stop,
+                         flags_callback=lambda c, uids: changed.append(uids))
+        self.assertEqual(changed, [{10, 11}])
+        self.assertEqual(client.seq_fetches, [[2]])
+        self.assertTrue(client.use_uid)
+
+    def test_new_mail_is_not_a_flag_change(self):
+        client = self.Client(threading.Event())
+        self.assertEqual(imap.flag_change_uids(client, [(3, b"FETCH", (b"UID", 12, b"FLAGS", (b"$Junk",))),
+                                                        (3, b"FETCH", (b"RFC822.SIZE", 5)), (b"OK", b"Still here")]),
+                         {12})
+
+
+class ServiceTests(WatcherTestCase):
+    def test_job_workers_start_and_stop_with_the_watchers(self):
+        watchers.start_all()
+        self.assertTrue(rescan._workers and all(t.is_alive() for t in rescan._workers))
+        watchers.stop_all(timeout=5)
+        self.assertEqual(rescan._workers, [])
+        rescan._stop.clear()
+
+    def test_failures_are_notified(self):
+        events = []
+        with mock.patch.object(audit, "notify", lambda event, account_id, payload: events.append((event, account_id))):
+            watchers.mark_failed(support.account_dict("a"), "auth_failed", "bad password")
+            watchers.mark_failed(support.account_dict("b"), "stopped", "folder gone", config_error=True)
+            watchers.mark_failed(support.account_dict("c"), "reconnecting", "network")
+        self.assertEqual(events, [("watcher_auth_failed", "a"), ("watcher_down", "b")])
+
+    def test_supervisor_restart(self):
+        with self.assertRaises(ValueError):
+            supervisor.restart("rspamd; reboot")
+        with mock.patch.object(config, "SUPERVISOR_PASSWORD", ""):
+            self.assertFalse(supervisor.restart("boxwatchr")[0])
+        with mock.patch.object(config, "SUPERVISOR_PASSWORD", "x"), \
+                mock.patch.object(rspamd_admin, "_run", return_value=(0, "boxwatchr: started")) as run:
+            self.assertEqual(supervisor.restart("boxwatchr"), (True, "boxwatchr: started"))
+        self.assertEqual(run.call_args[0][0][-2:], ["restart", "boxwatchr"])
+
+
+class ConnectTests(unittest.TestCase):
+    class Client:
+        def __init__(self, host, port=None, ssl=None, timeout=None):
+            self.logins = []
+
+        def login(self, username, password):
+            self.logins.append(("password", username, password))
+
+        def oauth2_login(self, username, token):
+            self.logins.append(("oauth2", username, token))
+
+        def capabilities(self):
+            return (b"IMAP4REV1",)
+
+    def test_oauth2_accounts_sign_in_with_a_token(self):
+        from boxwatchr import oauth2
+        with mock.patch.object(imap, "IMAPClient", self.Client), \
+                mock.patch.object(oauth2, "access_token", return_value="tok") as token:
+            client = imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
+            self.assertEqual(client.logins, [("oauth2", "user", "tok")])
+            token.assert_called_once()
+            client = imap.connect(account=dict(support.account_dict("a"), auth_type="password"))
+            self.assertEqual(client.logins, [("password", "user", "secret")])
+            token.side_effect = oauth2.OAuth2Error("invalid_grant")
+            with self.assertRaises(imap.FatalImapError):
+                imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
+            token.side_effect = oauth2.OAuth2Error("token endpoint not reachable")
+            with mock.patch.object(oauth2, "signed_in", return_value=True), self.assertRaises(oauth2.OAuth2Error):
+                imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
 
 
 class AuthClassificationTests(unittest.TestCase):

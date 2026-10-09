@@ -1,0 +1,235 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+{% if new_token %}
+<div class="alert alert-success small">
+    <div class="fw-semibold mb-1">New API token. Copy it now; it is not shown again.</div>
+    <input type="text" class="form-control form-control-sm font-monospace" value="{{ new_token }}" readonly aria-label="New API token">
+</div>
+{% endif %}
+{% if recovery_codes %}
+<div class="alert alert-warning small">
+    <div class="fw-semibold mb-1">Recovery codes. Each one works once instead of a code from the app. They are not shown again.</div>
+    <pre class="mb-0 recovery-codes">{% for code in recovery_codes %}{{ code }}
+{% endfor %}</pre>
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Web password</h2>
+        <form method="post" action="/settings/security/password" class="row g-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            {% if has_password %}
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="current_password">Current password</label>
+                <input type="password" id="current_password" name="current_password" class="form-control" autocomplete="current-password">
+            </div>
+            {% endif %}
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="web_password">{% if has_password %}New password{% else %}Password{% endif %}</label>
+                <input type="password" id="web_password" name="web_password" class="form-control" autocomplete="new-password">
+                <div class="form-text">Changing the password signs out every session.</div>
+            </div>
+            {% if has_password %}
+            <div class="col-12">
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" name="disable_password" value="1" id="disable_password">
+                    <label class="form-check-label small" for="disable_password">Remove password protection (also turns off two-factor login)</label>
+                </div>
+            </div>
+            {% endif %}
+            <div class="col-12"><button type="submit" class="btn btn-primary btn-sm">Save password</button></div>
+        </form>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Two-factor login</h2>
+        {% if totp_secret %}
+        <p class="small">Scan the code with an authenticator app (Aegis, 2FAS, Google Authenticator, 1Password...), then enter the six digits it shows.</p>
+        <div class="d-flex flex-wrap gap-4 align-items-start">
+            <div class="totp-qr bg-white p-2 rounded">{{ totp_qr|safe }}</div>
+            <div>
+                <div class="small text-secondary">Or type this key:</div>
+                <code class="d-block mb-3 text-break">{{ totp_secret }}</code>
+                <form method="post" action="/settings/security/totp/enable" class="d-flex gap-2 align-items-end">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <div>
+                        <label class="form-label small" for="totp_code">Code</label>
+                        <input type="text" id="totp_code" name="code" class="form-control form-control-sm" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Turn on</button>
+                </form>
+            </div>
+        </div>
+        {% elif totp_enabled %}
+        <p class="small mb-2"><span class="badge text-bg-success">on</span> {{ recovery_left }} unused recovery code(s) left.</p>
+        {% if totp_broken %}
+        <div class="alert alert-warning small py-2">The stored TOTP secret cannot be decrypted with the current encryption key (data/secret.key), so codes from the app are refused. Sign in and confirm with a recovery code, turn two-factor login off and set it up again.</div>
+        {% endif %}
+        <form method="post" class="d-flex flex-wrap gap-2 align-items-end">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <div>
+                <label class="form-label small" for="totp_confirm">Current code</label>
+                <input type="text" id="totp_confirm" name="code" class="form-control form-control-sm" inputmode="numeric" autocomplete="one-time-code" required>
+            </div>
+            <button type="submit" class="btn btn-outline-secondary btn-sm" formaction="/settings/security/totp/recovery">New recovery codes</button>
+            <button type="submit" class="btn btn-outline-danger btn-sm" formaction="/settings/security/totp/disable">Turn off</button>
+        </form>
+        {% else %}
+        <p class="small text-secondary">After the password, the login asks for a code from an authenticator app.{% if not has_password %} Set a web password first.{% endif %}</p>
+        <form method="post" action="/settings/security/totp/start">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-outline-primary btn-sm"{% if not has_password %} disabled{% endif %}>Set up two-factor login</button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Single sign-on (OpenID Connect)</h2>
+        <p class="small text-secondary">Adds a sign-in button for your identity provider (Authentik, Keycloak, Authelia, Google...). Everyone on the list signs in as the one admin.
+            {% if oidc_redirect_uri %}Redirect URI to register: <code>{{ oidc_redirect_uri }}</code>{% endif %}</p>
+        <form method="post" action="/settings/security/oidc" class="row g-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="oidc_issuer">Issuer URL</label>
+                <input type="url" id="oidc_issuer" name="issuer" class="form-control" value="{{ oidc.issuer }}" placeholder="https://auth.example.com/application/o/boxwatchr">
+            </div>
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="oidc_client_id">Client ID</label>
+                <input type="text" id="oidc_client_id" name="client_id" class="form-control" value="{{ oidc.client_id }}">
+            </div>
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="oidc_client_secret">Client secret</label>
+                <input type="password" id="oidc_client_secret" name="client_secret" class="form-control" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if oidc_secret_saved else 'none (public client)' }}">
+            </div>
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="oidc_allowed">Allowed addresses</label>
+                <input type="text" id="oidc_allowed" name="allowed_emails" class="form-control" value="{{ oidc.allowed_emails }}" placeholder="me@example.com, @example.org">
+            </div>
+            <div class="col-12 d-flex gap-2">
+                <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                {% if oidc.issuer %}<button type="submit" name="remove" value="1" class="btn btn-outline-danger btn-sm">Remove</button>{% endif %}
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">OAuth2 apps for IMAP accounts</h2>
+        <p class="small text-secondary">Used by accounts that sign in with OAuth2 and leave the client id on their own form blank. Redirect URI to register: <code>{{ oauth_redirect_uri }}</code></p>
+        <form method="post" action="/settings/security/oauth" class="row g-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            {% for provider, label in [("microsoft", "Microsoft 365 / Outlook.com"), ("google", "Google / Gmail")] %}
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="{{ provider }}_client_id">{{ label }}: client ID</label>
+                <input type="text" id="{{ provider }}_client_id" name="{{ provider }}_client_id" class="form-control" autocomplete="off" value="{{ oauth_apps[provider].client_id }}">
+            </div>
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="{{ provider }}_client_secret">{{ label }}: client secret</label>
+                <input type="password" id="{{ provider }}_client_secret" name="{{ provider }}_client_secret" class="form-control" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if oauth_apps[provider].secret_saved else 'none' }}">
+                {% if oauth_apps[provider].secret_saved %}
+                <div class="form-check mt-1">
+                    <input class="form-check-input" type="checkbox" name="{{ provider }}_clear_secret" value="1" id="{{ provider }}_clear_secret">
+                    <label class="form-check-label small" for="{{ provider }}_clear_secret">Remove the saved secret</label>
+                </div>
+                {% endif %}
+            </div>
+            {% endfor %}
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="microsoft_tenant">Microsoft tenant</label>
+                <input type="text" id="microsoft_tenant" name="microsoft_tenant" class="form-control" value="{{ oauth_tenant }}" placeholder="common">
+                <div class="form-text">common, organizations, consumers, or your tenant id or domain for a single-tenant app.</div>
+            </div>
+            <div class="col-12"><button type="submit" class="btn btn-primary btn-sm">Save</button></div>
+        </form>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">Sessions</h2>
+        {% if sessions %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="text-secondary small"><tr><th>Signed in</th><th>Last seen</th><th>IP</th><th>Browser</th><th></th></tr></thead>
+                <tbody>
+                    {% for s in sessions %}
+                    <tr>
+                        <td class="small text-nowrap">{{ s.created_at | localtime }}</td>
+                        <td class="small text-nowrap">{{ s.last_seen_at | localtime }}</td>
+                        <td class="small"><code>{{ s.ip }}</code></td>
+                        <td class="small text-break">{{ s.user_agent }}{% if s.current %} <span class="badge text-bg-primary">this one</span>{% endif %}</td>
+                        <td class="text-end">
+                            <form method="post" action="/settings/security/sessions/{{ s.key }}/revoke">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit" class="btn btn-outline-danger btn-sm">Sign out</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="small text-secondary mb-0">No sessions recorded.</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">API tokens</h2>
+        {% if tokens %}
+        <div class="table-responsive mb-3">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="text-secondary small"><tr><th>Name</th><th>Scope</th><th>Account</th><th>Ends in</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+                <tbody>
+                    {% for t in tokens %}
+                    <tr>
+                        <td>{{ t.name }}</td>
+                        <td><span class="badge text-bg-secondary">{{ t.scope }}</span></td>
+                        <td class="small">{{ t.account_name or 'all' }}</td>
+                        <td><code>{{ t.hint }}</code></td>
+                        <td class="small text-nowrap">{{ t.created_at | localtime }}</td>
+                        <td class="small text-nowrap">{{ (t.last_used_at | localtime) if t.last_used_at else 'never' }}</td>
+                        <td class="text-end">
+                            <form method="post" action="/settings/security/tokens/{{ t.id }}/revoke">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit" class="btn btn-outline-danger btn-sm">Revoke</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+        <form method="post" action="/settings/security/tokens" class="row g-2 align-items-end">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <div class="col-12 col-md-3">
+                <label class="form-label small" for="token_name">Name</label>
+                <input type="text" id="token_name" name="name" class="form-control form-control-sm" maxlength="100" placeholder="Thunderbird">
+            </div>
+            <div class="col-12 col-md-4">
+                <label class="form-label small" for="token_scope">Scope</label>
+                <select id="token_scope" name="scope" class="form-select form-select-sm">
+                    {% for key, label in scopes.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+                </select>
+            </div>
+            <div class="col-12 col-md-3">
+                <label class="form-label small" for="token_account">Account</label>
+                <select id="token_account" name="token_account" class="form-select form-select-sm">
+                    <option value="">All (read and admin only)</option>
+                    {% for id, name in accounts.items() %}<option value="{{ id }}">{{ name }}</option>{% endfor %}
+                </select>
+            </div>
+            <div class="col-12 col-md-2"><button type="submit" class="btn btn-outline-primary btn-sm w-100">Create token</button></div>
+        </form>
+    </div>
+</div>
+{% endblock %}

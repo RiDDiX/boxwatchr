@@ -4,7 +4,7 @@
 
 A self-hosted email filtering daemon that watches your IMAP mailboxes, scores every incoming message with a spam engine, runs it through your custom rules, and takes action automatically. No cloud, no subscriptions, just your server doing exactly what you tell it to.
 
-This is a fork of [nulcraft/boxwatchr](https://github.com/nulcraft/boxwatchr), the original project by nulcraft, extended here with multiple accounts, preset rule packs, allow and block lists, blocklist feeds, spam reporting from your mail client, antivirus scanners and an rspamd settings page.
+This is a fork of [nulcraft/boxwatchr](https://github.com/nulcraft/boxwatchr), the original project by nulcraft, extended here with multiple accounts, preset rule packs, allow and block lists, blocklist feeds, spam reporting from your mail client, antivirus scanners, an rspamd settings page, extra detection checks, a quarantine, rescans, newsletters, notifications, OAuth2 and two-factor login, and backups.
 
 ---
 
@@ -23,27 +23,34 @@ Think of it like email filters on steroids, with a spam engine backing up every 
 
 ## Features
 
-- Multiple IMAP accounts, each with its own watcher, rules, presets and lists. Adding, changing or disabling an account takes effect right away.
+- Multiple IMAP accounts, each with its own watcher, rules, presets and lists. Adding, changing or disabling an account takes effect right away. Password or OAuth2 sign-in (Microsoft 365, Gmail).
 - Real-time monitoring via IMAP IDLE (or polling if the server doesn't support IDLE), plus a rescan every 5 minutes to catch anything IDLE missed
 - Spam scoring with rspamd, a production-grade spam analysis engine
 - Bayesian spam learning, from your rules or in bulk from a folder you already sorted by hand
-- Report spam and not-spam by moving mail into a folder, or from Thunderbird with the add-on in `contrib/thunderbird-report/`
-- Flexible rule engine: sender, display name, recipient, subject, headers, attachments, spam score, rspamd action and symbols, allow and block lists, and lists of values to match in one condition
+- Report spam and not-spam with your mail client's junk button, by moving mail into a folder, or from Thunderbird with the add-on in `contrib/thunderbird-report/`
+- Flexible rule engine: sender, display name, recipient, subject, headers, attachments, spam score, rspamd action and symbols, allow and block lists, lists of values to match in one condition, and 30 detection fields (sender history and contacts, lookalike domains and names, SPF/DKIM/DMARC, domain age, HTML smuggling, QR codes, encrypted archives, attachment hashes, sending country, language, bounces, text in images, a local LLM's opinion)
+- A rule builder with a dry run against your stored mail, and shadow mode per rule, per account or for everything
 - 17 built-in preset packs (authentication failures, phishing, spoofing, dangerous attachments, malware, scams, newsletters and more) with risk levels and a recommended set, switched on per account
 - Per-account allow and block lists, and shared blocklist feeds of disposable and abusive sender domains and of phishing and malware link hosts
+- A quarantine with release, undo and a safe preview, an audit trail that explains every decision, and a move limit per run
+- Rescans of whole folders (dry run first), retro-scans after feed updates, and campaign search across all accounts
+- Newsletter overview with one-click unsubscribe and cleanup, sender history, and trusted contacts from your Sent folder or a CardDAV address book
+- Notifications to webhooks, ntfy, Telegram, Matrix and e-mail, with daily or weekly digests
 - An rspamd page for thresholds, Bayes autolearn, DNS blocklists, antivirus scanners and your own rspamd config files, with a config test before anything is applied
 - Optional virus and macro scanning: ClamAV and olefy containers behind a compose profile, ICAP antivirus servers, Kaspersky Scan Engine, VirusTotal and MetaDefender
-- Dashboard with stats, spam score histograms, and rule match counts
-- Full email log so you can see every message that came through and what happened to it
+- Dashboard with charts, trends, top rules, symbols and domains, and a global search, in a dark or light theme
+- Full email log with filters and bulk actions, so you can see every message that came through and what happened to it
 - Dry run mode so you can see what boxwatchr would do before you commit to letting it run for real
+- Two-factor login, single sign-on through OpenID Connect, revocable sessions and scoped API tokens
+- Backup and restore of the database, settings and Bayes data from the dashboard
 - Rule changes made in the dashboard take effect immediately, no restart needed.
-- Completely self-hosted. No telemetry, no accounts, no cloud service in the middle.
+- Completely self-hosted. No telemetry, no accounts, no cloud service in the middle. Every check that asks an outside service is off until you turn it on.
 
 ---
 
 ## Screenshots
 
-The screenshots in `images/screenshots/` show the 1.0.x interface from before multi-account support. They're kept for reference until new ones are taken.
+The screenshots in `images/screenshots/` show the 1.0.x interface from before multi-account support and the 2.4.0 redesign. They're kept for reference until new ones are taken.
 
 ---
 
@@ -104,7 +111,7 @@ services:
         required: false
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) in this repository is the same file plus a healthcheck and the optional ClamAV and olefy scanners, which only start with `docker compose --profile av up -d` (see [Antivirus and content scanners](#antivirus-and-content-scanners)).
+The [`docker-compose.yml`](docker-compose.yml) in this repository is the same file plus a healthcheck, the optional ClamAV and olefy scanners, which only start with `docker compose --profile av up -d` (see [Antivirus and content scanners](#antivirus-and-content-scanners)), and an optional local language model, which only starts with `docker compose --profile llm up -d` (see [OCR and a local LLM](#ocr-and-a-local-llm)).
 
 Optionally create `config/.env` to set environment variables. [`config/.env.example`](config/.env.example) has every option with a short explanation. The common ones:
 
@@ -148,6 +155,17 @@ It's also written to `data/setup-token`, which is deleted once setup is complete
 - **Reporting (2.3.0).** Reporting is opt-in per account: nothing is reported until you pick a report folder on the account's edit page, and reported senders only go on the lists once you tick **Add reported senders to lists**.
 - **Image.** This fork publishes `ghcr.io/riddix/boxwatchr`. If you're coming from `nulcraft/boxwatchr`, change the image name.
 - **Database.** The schema is migrated automatically on the first start. Back up `data/` before you upgrade.
+
+**From 2.3.x to 2.4.0:**
+
+- **Schema v9.** The database is migrated on the first start: new columns on emails, rules and accounts, and tables for the audit log, background jobs, sender history and trusted contacts, notifications, sessions, API tokens, newsletters and junk keywords. Each step runs in a transaction and can run again safely. A migrated database can't be opened by 2.3.x any more (it refuses a newer schema), so back up `data/` first, or download a backup from **Settings > Maintenance** after the upgrade.
+- **Sign in again.** Sessions are now kept on the server, so the session cookie from 2.3.x isn't valid any more and you're asked for the password once. A restore from a backup signs everyone out as well.
+- **Config is now Settings.** The Config page moved to **Settings**, grouped into General, Processing, Protection, Notifications, Security, Maintenance and About (`/settings/<group>`). `/config` redirects to `/settings/general`. The web password is under **Settings > Security**.
+- **Report tokens.** Each account's API token for `/api/report` became a token with the scope `report` in the token list under **Settings > Security**. It keeps working unchanged; the Thunderbird add-on doesn't need a new one.
+- **Junk buttons report, opt-in for existing accounts.** **Learn from the junk buttons of mail clients** is off for every account that existed before the upgrade and on for accounts added later. Turn it on on the account's edit page if you want marking a message as junk in your mail client, or moving a message boxwatchr filed as spam back to the watched folder, to count as a report. Such reports teach rspamd and move the message; they never change the block and allow lists. Keywords already set when 2.4.0 first checks a folder don't count. See [Junk buttons in your mail client](#junk-buttons-in-your-mail-client).
+- **Moves per run.** A scan, a rescan or a job stops after 200 moves per account (the account's **Moves per run**). When you turn dry run off with a lot of pending mail, the rest is handled by the next runs, 5 minutes apart. Raise the limit on the account's edit page if that's too slow.
+- **Sender history starts empty.** The detection fields about senders (`sender_is_new`, `sender_first_seen_days`, `sender_message_count`) only know mail that arrives after the upgrade, so for a while most senders count as new. Don't build a rule on `sender_is_new` until the history has filled up, or scan the Sent folder first (see [Senders and trusted contacts](#senders-and-trusted-contacts)).
+- **Checks that ask the internet are off.** Domain age, sending country, attachment hash lookups, OCR and the LLM stay off until you switch them on under **Settings > Processing**. See [Detection fields](#detection-fields).
 
 ---
 
@@ -242,7 +260,7 @@ This is the folder boxwatchr monitors for new messages. Usually this is `INBOX`.
 
 ### Web Password
 
-Optional, but recommended if your dashboard is accessible over a network. Leave it blank if you're behind a reverse proxy that handles authentication, or if you're the only one who can reach it.
+Optional, but recommended if your dashboard is accessible over a network. Leave it blank if you're behind a reverse proxy that handles authentication, or if you're the only one who can reach it. Two-factor login and single sign-on can be added later under **Settings > Security**.
 
 Click **Save** to complete setup. boxwatchr starts monitoring your mailbox right away; no restart needed. Accounts you add later on the Accounts page start right away too.
 
@@ -268,15 +286,65 @@ You can add, edit, enable, disable and delete accounts there, and restart a sing
 
 If the server rejects the login, the watcher stops and tries again every 15 minutes, or immediately when you save the account. A dropped connection is retried with a growing delay, from 5 seconds up to 2 minutes.
 
-Deleting an account deletes its rules, presets, lists and email history. Log entries are kept, they just lose the link to the deleted emails.
+Deleting an account deletes its rules, presets, lists, email history, sender history, trusted contacts, newsletters, API tokens and jobs. Log entries are kept, they just lose the link to the deleted emails.
+
+### Account settings
+
+Besides the connection, an account's edit page has these settings under **Folders and processing**:
+
+| Setting | Default | What it does |
+|---|---|---|
+| **Sent folder** | detected | The folder with the mail you sent. Its recipients become trusted contacts when you scan it, and bounces and replies are checked against it. "Detect from the server" uses the folder the server marks `\Sent`, otherwise `Sent`, `INBOX.Sent`, `Sent Items` or `Sent Messages`; the form shows which one it found. |
+| **Trash folder** | detected | Where Delete in the quarantine and the newsletter cleanup move mail. Mail moved here is never a report. "Detect from the server" uses the folder the server marks `\Trash` (shown in the list once the watcher has seen it); there is no guess by name, so pick it here if your server marks none. |
+| **Own domains** | empty | Domains you send from. Lookalikes of them and unauthenticated mail claiming to be from them are flagged by the detection fields. The domain of the user name counts anyway. |
+| **Trusted Authentication-Results** | empty | The authserv-id your provider writes into its `Authentication-Results` header, for example `mx.example.com`. SPF, DKIM and DMARC are then read from that header only (anyone can add such a header further down). Without it they come from rspamd's own checks. |
+| **Moves per run** | 200 | A scan, rescan, retro-scan, campaign or bulk job stops after this many moves on this account. See [Shadow mode and move limits](#shadow-mode-and-move-limits). |
+| **Learn from the junk buttons of mail clients** | on (off for accounts from before 2.4.0) | See [Junk buttons in your mail client](#junk-buttons-in-your-mail-client). |
+| **Send rule moves to the Trash folder instead of the spam folder** | off | While on, a rule's move to the spam folder goes to the Trash folder instead (when one is known), and the mail is still listed in the quarantine. |
+| **Shadow mode** | off | Every rule of this account is evaluated and recorded, nothing is moved, flagged or learned. |
+
+The edit page also has the report folders and the report token (see [Reporting spam and not-spam](#reporting-spam-and-not-spam)) and, for OAuth2 accounts, the **OAuth2 sign-in** box.
+
+### OAuth2 sign-in (Microsoft 365, Gmail)
+
+Microsoft 365, Outlook.com and Gmail can sign in with OAuth2 instead of a password or app password. boxwatchr uses the authorization-code flow with PKCE and keeps the refresh token encrypted, like the IMAP passwords, in the database. You need your own app registration with the provider, and the dashboard has to be reachable in your browser under the address you register: both providers only accept `https://` redirect URIs, except for `http://localhost`.
+
+The redirect URI is `https://<your dashboard>/oauth2/callback`. The account form shows the exact value for the address you opened it with. Behind a reverse proxy, set `TRUST_PROXY=true` so boxwatchr sees the public host name and `https`.
+
+**Microsoft 365 and Outlook.com:**
+
+1. In the Azure portal, **Microsoft Entra ID > App registrations > New registration**. Supported account types: "Accounts in any organizational directory" for Microsoft 365, with "and personal Microsoft accounts" to include Outlook.com addresses. boxwatchr signs in through the `common` endpoint by default; for an app limited to a single tenant (`AADSTS50194` otherwise), set **Microsoft tenant** under **Settings > Security** to your tenant id or domain (or `organizations`, `consumers`).
+2. Redirect URI: platform **Web**, the URI above.
+3. **API permissions > Add a permission**: the delegated permissions `IMAP.AccessAsUser.All` and `offline_access`. Grant admin consent if your tenant asks for it.
+4. **Certificates & secrets > New client secret**. Copy the secret's value (not its ID) and the app's **Application (client) ID**.
+5. IMAP has to be enabled for the mailbox (Exchange admin center, mailbox, **Manage email apps**).
+
+boxwatchr asks for the scope `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`.
+
+**Google / Gmail:**
+
+1. In the Google Cloud console, create a project, then **APIs & Services > OAuth consent screen**. User type **Internal** for a Google Workspace domain, otherwise **External**. Add the scope `https://mail.google.com/`.
+2. With **External** and publishing status **Testing**, add your Gmail address as a test user. Google lets refresh tokens of apps in Testing expire after 7 days, so after that you have to connect again; publishing the app (unverified is fine for your own account) avoids it.
+3. **Credentials > Create credentials > OAuth client ID**, type **Web application**, with the redirect URI above as an **Authorized redirect URI**. Copy the client ID and secret.
+
+boxwatchr asks for `https://mail.google.com/` with offline access, so Google returns a refresh token on every consent.
+
+**In boxwatchr:**
+
+1. Add or edit the account with IMAP host `outlook.office365.com` or `imap.gmail.com`, port 993, SSL, and your e-mail address as the user name.
+2. **Sign-in:** OAuth2 (Microsoft 365, Gmail). Pick the **OAuth2 provider** and enter the **OAuth2 client id** and **OAuth2 client secret**, or leave them blank to use the app saved once for all accounts under **Settings > Security > OAuth2 apps for IMAP accounts**. Save.
+3. In the **OAuth2 sign-in** box below the form, click **Connect with microsoft** or **Connect with google**, sign in at the provider and allow access. You come back to the account with a `connected` badge, and the watcher restarts.
+
+The sign-in link is good for 10 minutes and only for one try. The access token is refreshed automatically when less than 5 minutes are left. If the provider revokes the refresh token (password change, an admin, 7 days in Google's Testing mode), the watcher reports `auth_failed`: click **Connect again with ...** on the account's edit page. A saved client secret is never shown again; leave the field blank to keep it. Changing the client id or the provider drops the stored tokens.
 
 ### All Accounts vs. one account
 
-With more than one account, the navbar has an account menu, and each account on the Accounts page has a **Use this account** button. Both do the same thing; the selected account gets a `selected` badge. The account button next to the title of the Dashboard, Emails, Rules, Presets, Lists, Training and Logs pages opens the same menu. The navbar button is filled while one account is selected and outlined on All Accounts.
+The account switcher at the left of the top bar picks one account or **All Accounts**, and each account on the Accounts page has a **Use this account** button. Both do the same thing; the selected account gets a `selected` badge.
 
-- **All Accounts** shows everything on the Dashboard and Emails pages.
-- **Rules, Presets and Lists** always work on one account. With several accounts and none selected, these pages show the accounts to pick from right there. With only one account it's picked for you. If you switch accounts in another tab, a form still open for the old account is refused instead of changing the newly selected one.
+- **All Accounts** shows everything on the Dashboard, Activity, Emails and Quarantine pages and in the search.
+- **Rules, Presets, Lists, Senders, Newsletters and Rescan** always work on one account. With several accounts and none selected, these pages show the accounts to pick from right there. With only one account it's picked for you. If you switch accounts in another tab, a form still open for the old account is refused instead of changing the newly selected one.
 - **Training** offers every account when All Accounts is selected, or just the selected one.
+- **Campaigns** searches every account.
 - **Logs** has its own account filter. It shows the log lines tied to that account's emails.
 
 ---
@@ -296,7 +364,9 @@ If a matching rule has **Continue processing** checked, evaluation goes on to th
 
 For example, rule 1 marks newsletters as read and continues, rule 2 moves anything with a spam score above 6 to Junk. A newsletter with a score of 8 ends up marked read and in Junk. A newsletter with a score of 2 is only marked read.
 
-You can create, edit, reorder, disable and delete rules from the **Rules** page in the dashboard. Rules are stored in the database alongside everything else. Changes take effect immediately without a restart. **Import** and **Export** move rules between accounts as JSON (rules generated by presets are not exported).
+You can create, edit, reorder, disable and delete rules from the **Rules** page in the dashboard. Drag a rule by its handle to move it, or use the arrow buttons. Each rule shows how often it matched in the last 7 days (and how often in shadow mode), and rules that belong to a preset carry a `preset` badge. **Shadow** on a rule turns shadow mode on for that rule alone (see [Shadow mode and move limits](#shadow-mode-and-move-limits)). Rules are stored in the database alongside everything else. Changes take effect immediately without a restart. **Import** and **Export** move rules between accounts as JSON (rules generated by presets are not exported).
+
+The rule form is a builder: pick a field, an operator and a value per condition row. Detection fields get a short hint and a yes/no or number input. A new rule can **Start from a template**: high spam score to the spam folder, lookalike senders, failed DMARC, brand-new sender domain, dangerous attachments, keep mail from contacts, newsletters to a folder.
 
 A rule that moves mail to a folder that doesn't exist on the server is skipped until the folder exists. boxwatchr logs a warning about it when the watcher connects.
 
@@ -378,6 +448,56 @@ For `rspamd_symbol`, **equals** and **contains** both mean "this symbol fired" (
 
 These take the **equals** operator with a value of yes or no. See [Lists and blocklists](#lists-and-blocklists).
 
+#### Detection fields
+
+boxwatchr works these out for every message before the rules run, stores them with the email (the **Detection** section of the email page) and offers them in the rule form. Yes/no fields take **equals** with yes or no, number fields the four number operators, text fields the text operators. A check that is off, failed or has nothing to say gives the neutral value in the last column; a number field with an unknown value (`-1`) never matches.
+
+| Field | Kind | What it is | Needs | Neutral value |
+|---|---|---|---|---|
+| `sender_first_seen_days` | number | Days since the account first got mail from this address | sender history (starts with 2.4.0) | `0` for a new sender |
+| `sender_message_count` | number | Messages seen from this address before this one | sender history | `0` |
+| `sender_is_new` | yes/no | First message from this address | sender history | |
+| `sender_in_contacts` | yes/no | The address is a trusted contact | [trusted contacts](#senders-and-trusted-contacts) | no |
+| `sender_lookalike_of_contact` | text | The contact address this sender imitates (`paypa1.com` for `paypal.com`, Cyrillic letters, `rn` for `m`) | trusted contacts | empty |
+| `display_name_impersonates_contact` | text | The contact whose name or address is in the display name of mail from another address | trusted contacts | empty |
+| `display_name_impersonates_own` | yes/no | One of your own domains (or its name, from four letters on) in the display name of mail from another domain | **Own domains** or an e-mail user name | no |
+| `domain_lookalike_of_own` | yes/no | The sender domain imitates one of your own domains | **Own domains** or an e-mail user name | no |
+| `domain_age_days` | number | Age of the sender domain from its RDAP registration date | `nrd_enabled` | `-1` |
+| `domain_is_new` | yes/no | Sender domain registered less than 30 days ago | `nrd_enabled` | no |
+| `auth_spf`, `auth_dkim`, `auth_dmarc` | text | `pass`, `fail`, `none` or `unknown` | **Trusted Authentication-Results**, otherwise rspamd's symbols | `unknown` |
+| `own_domain_unauthenticated` | yes/no | Mail claiming one of your own domains that fails DMARC, or fails SPF and DKIM without a DMARC pass | **Own domains** or an e-mail user name | no |
+| `sending_country` | text | Two-letter country of the first public IP in the `Received` headers | `geo_enabled` | empty |
+| `sending_asn` | text | Its network, like `AS64496` | `geo_enabled` | empty |
+| `language` | text | Language of the text: `en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `ru`, `pl`, `tr`, `zh` or `ja` | nothing | empty |
+| `html_smuggling` | yes/no | Script that builds a file in the browser (`atob(`, `Blob(`, `createObjectURL` and friends) in an HTML or SVG attachment or the HTML body | nothing | no |
+| `qr_code_url`, `qr_code_host` | text | The link in a QR code in an image (up to 10 images of up to 5 MB), and its host | nothing (`libzbar` is in the image) | empty |
+| `encrypted_archive` | yes/no | An encrypted zip, 7z or rar attachment | nothing | no |
+| `archive_password_in_body` | yes/no | The subject or text has something like `password: 1234` (also Passwort, Kennwort, mot de passe, contraseña, senha, wachtwoord, hasło, parola) next to the encrypted archive | nothing | no |
+| `archive_scan_result` | text | `clean`, `infected` or `unknown`: a zip or 7z archive opened with that password in memory (at most 50 MB, zip bomb guard) and its files sent to ClamAV | ClamAV switched on on the rspamd page | `unknown` |
+| `attachment_hash_verdict` | text | `clean`, `malicious` or `unknown` for the SHA-256 of the attachments | `hash_lookup_enabled`, optional keys | `unknown` |
+| `is_bounce` | yes/no | A delivery status notification or a mailer-daemon bounce | nothing | no |
+| `backscatter` | yes/no | A bounce for a Message-ID you never sent | a scanned Sent folder | no |
+| `thread_hijack` | yes/no | A "Re:", "AW:", "Fwd:" ... subject without `In-Reply-To`/`References`, or referring only to mail this account never sent or got | a scanned Sent folder (only the first case works without it) | no |
+| `ocr_text_hit` | text | Text read from the images of an image-only mail, when it contains a keyword of the sextortion or advance-fee presets | `ocr_enabled` and an image built with OCR | empty |
+| `llm_verdict` | text | `spam`, `ham` or `unsure` from a local model | `llm_enabled`, `llm_url`, `llm_model` | empty |
+| `llm_reason` | text | The model's one-sentence reason | the same | empty |
+
+Lookalikes compare a skeleton of both names (Cyrillic and Greek letters that look Latin, digits that pass for letters, `rn` for `m`) and allow a similarity of 85% or two edits on the registrable domain. An exact match is never a lookalike, nor is the same name under another TLD (`posteo.de` and `posteo.net`) or a sender at a big mailbox provider (gmail.com, googlemail.com, outlook.com, hotmail.com, live.com, yahoo.com, icloud.com, me.com, mail.com, gmx.de, gmx.net, web.de, t-online.de, posteo.de, posteo.net, proton.me, protonmail.com, aol.com, fastmail.com, zoho.com, yandex.com).
+
+Checks that ask a service on the internet skip it for 30 minutes after 3 failures in a row, remember a failed hash or Team Cymru lookup for an hour, and stop starting lookups 10 seconds into a message; the fields they didn't get to stay unknown. The local LLM is only skipped once those 10 seconds are up, never cut short.
+
+**Turning the opt-in checks on.** The switches are under **Settings > Processing > Detection**:
+
+| Switch | Config key | What leaves your server |
+|---|---|---|
+| Domain age lookups (RDAP) | `nrd_enabled` | The sender domain, to `https://rdap.org/domain/<domain>`, which redirects to the registry. Answers are kept 30 days, failures one day. |
+| Sending country and network | `geo_enabled` | A DNS TXT query for the sending IP (`<reversed IP>.origin.asn.cymru.com`) to Team Cymru, through the container's resolver. Cached a day. |
+| Attachment hash lookups | `hash_lookup_enabled` | The SHA-256 of up to 10 attachments per message, never the files: CIRCL hashlookup (known good files), MalwareBazaar, and VirusTotal when you set its key. Verdicts are kept 7 days, unknown ones a day. |
+| Text in images (OCR) | `ocr_enabled` | Nothing; tesseract runs in the container. Needs an image built with `WITH_OCR=true`, see [OCR and a local LLM](#ocr-and-a-local-llm). |
+| Second opinion from a local LLM | `llm_enabled` | From, Reply-To, To, Subject, Date and the first 2000 characters of the text, to the **LLM URL** you enter (an Ollama server). |
+
+Under **Lookups and models** are the **LLM URL** (an Ollama server, `http://ollama:11434` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **MalwareBazaar Auth-Key** (`hash_mb_key`, from abuse.ch; their API may refuse lookups without one). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
+
 ---
 
 ### Operators
@@ -394,7 +514,7 @@ These take the **equals** operator with a value of yes or no. See [Lists and blo
 | contains none of | `not_contains_any` | None of the values of the list appears in the field |
 | is empty | `is_empty` | Field is blank or missing (choose is empty / is not empty) |
 
-**For rspamd score:**
+**For rspamd score and the number detection fields:**
 
 | Dashboard label | Operator value | What it does |
 |---|---|---|
@@ -403,7 +523,9 @@ These take the **equals** operator with a value of yes or no. See [Lists and blo
 | greater than or equal | `greater_than_or_equal` | Score is at or above the value |
 | less than or equal | `less_than_or_equal` | Score is at or below the value |
 
-A score condition never matches an email that has no score (for example because rspamd couldn't score it).
+A score condition never matches an email that has no score (for example because rspamd couldn't score it). The same goes for a number detection field whose value is unknown.
+
+**For yes/no fields** (the list fields and the yes/no detection fields) only **equals** with yes or no is accepted.
 
 **Text matching ignores case.** `Invoice` and `invoice` are the same thing to every text condition.
 
@@ -438,7 +560,11 @@ If an action fails, for example because the server refuses a move, the other act
 
 ### Running a rule manually
 
-On the Rules page, each rule has a **Run Rule** button. This applies that one rule to every email in the database that is still in the account's watched folder. It checks the same things the live pipeline does: headers, the stored rspamd verdict, and the allow and block lists. It's a great way to catch up on emails that arrived before boxwatchr was running, or to test a new rule against your existing mail. Baseline records have no spam score, so score conditions never match them.
+On the Rules page, each rule has a **Run Rule** button. This applies that one rule to every email in the database that is still in the account's watched folder. It checks the same things the live pipeline does: headers, the stored rspamd verdict, the stored detection fields, and the allow and block lists. It's a great way to catch up on emails that arrived before boxwatchr was running. Baseline records have no spam score, so score conditions never match them. A rule in shadow mode (or an account in shadow mode) only notes what it would do, with a `[SHADOW]` prefix, like dry run does with `[DRY RUN]`.
+
+### Testing a rule before you save it
+
+The rule form has a **Try it** box: pick how many of the account's latest recorded messages to check (50, 200, 500 or 1000) and click **Test**. The rule as it is in the form, saved or not, runs through the same evaluator the pipeline uses, against the stored headers, verdicts and detection fields, and the matching messages are listed. Nothing is changed and no action runs. To see what a rule would do to mail that is still on the server, including folders other than the watched one, use a dry-run [rescan](#rescan-retro-scan-and-campaigns).
 
 ---
 
@@ -519,7 +645,7 @@ An allowlisted sender stops at the first rule and never reaches the block rule o
 
 ### Blocklists
 
-The **Blocklists** page manages feeds of known bad senders and link hosts. Feeds apply to every account. A feed is one of three kinds:
+The **Feeds** page (`/blocklists`, called Blocklists before 2.4.0) manages feeds of known bad senders and link hosts. Feeds apply to every account. A feed is one of three kinds:
 
 - **sender domain**: domains mail comes from (disposable mail providers, spam domains).
 - **sender address**: whole sender addresses.
@@ -583,7 +709,7 @@ Dry Run is your safety net. When it's enabled:
 - It does **not** submit anything to rspamd for learning
 - It logs exactly what it would have done, so you can review it in the dashboard
 
-This is how you should start out. Run it in dry run mode for a day or two, watch the Emails page, and verify that your rules are matching what you expect. Once you're satisfied, turn dry run off in Config.
+This is how you should start out. Run it in dry run mode for a day or two, watch the Emails page, and verify that your rules are matching what you expect. Once you're satisfied, turn dry run off under **Settings > General**. To try a single new rule later without stopping the others, use [shadow mode](#shadow-mode-and-move-limits) instead.
 
 ### First-run workflow in Dry Run mode
 
@@ -603,9 +729,25 @@ Here is the recommended order of operations when you are starting fresh with Dry
 
 5. **Adjust your rules and repeat** until you are happy with the results.
 
-6. **Disable Dry Run** in Config. From this point forward, boxwatchr will act on your emails for real.
+6. **Disable Dry Run** under **Settings > General**. From this point forward, boxwatchr will act on your emails for real.
 
 One important thing to know: emails evaluated in dry run that are still pending and still in the watched folder are picked up by the next rescan after you turn dry run off. They're evaluated against your current rules and the actions run for real, including spam and ham training.
+
+---
+
+## Shadow mode and move limits
+
+Dry run holds back everything, everywhere. Shadow mode is the finer tool for trying something new while the rest keeps working:
+
+- **One rule:** the **Shadow** button on the Rules page, or **Shadow mode** in the rule form. The rule is evaluated and recorded, and the other rules act as if it weren't there.
+- **One account:** **Shadow mode** on the account's edit page. No rule of that account acts.
+- **Everything:** **Shadow mode for every account** under **Settings > Processing** (config key `shadow_mode_global`).
+
+A message a shadow rule matched gets a note like `Shadow: would have moved to Junk.`, an entry in the audit trail and the **Shadow** filter on the Emails page. The dashboard counts shadow decisions separately ("Shadow (not executed)"), and the Rules page shows each rule's shadow matches of the last 7 days. While shadow mode is on anywhere, the top bar shows a **Shadow** pill. Unlike dry run, shadow mode doesn't stop reports, training jobs or anything you do by hand.
+
+**Moves per run.** Each account has a limit of moves per run (**Moves per run**, default 200). It counts the moves of one scan of the watched folder (including the retries of pending mail), one rescan, retro-scan or campaign job, and one bulk action. When the limit is reached, the run stops with a warning in the log, an entry in the audit trail and the `move_limit` notification; the rest waits for the next run. It protects you from a rule that suddenly matches everything.
+
+**Trash first.** With **Rules that move to the Trash folder move there directly** on the account's edit page, a rule's move to the spam folder goes to the Trash folder instead, when boxwatchr knows the Trash folder. Nothing else changes: the move still counts as quarantined and can be undone or released.
 
 ---
 
@@ -652,12 +794,33 @@ The **Training** page feeds a whole IMAP folder to rspamd's Bayes filter. Pick a
 
 ## Reporting spam and not-spam
 
-You can tell boxwatchr about mail it got wrong in two ways: move the message into a report folder in any mail client, or use the Thunderbird add-on. Either way a report does this:
+You can tell boxwatchr about mail it got wrong in three ways: use your mail client's junk and not-junk buttons, move the message into a report folder, or use the Thunderbird add-on (or anything else that can call the report API). Every way a report does this:
 
-- **Spam:** rspamd learns the message as spam, the sender goes on the account's block list and off its allow list (when **Add reported senders to lists** is on), and the message is moved to the account's spam folder unless it's already there.
-- **Not spam:** rspamd learns it as ham, the sender goes on the account's allow list and off its block list (same setting), and the message is moved back to the watched folder. There it isn't run through the rules again.
+- **Spam:** rspamd learns the message as spam, the sender goes on the account's block list and off its allow list (when **Add reported senders to lists** is on; never for junk-button reports), and the message is moved to the account's spam folder unless it's already there.
+- **Not spam:** rspamd learns it as ham, the sender goes on the account's allow list and off its block list (same setting, same exception), and the message is moved back to the watched folder. There it isn't run through the rules again.
 
-The email record gets the note `Reported as spam by user (folder).` (or `ham`, or `(api)`), and the email's history shows the report. Each report is logged at INFO. In dry run a report is only logged: nothing is learned, listed or moved, and a message reported from a folder in dry run isn't picked up again later.
+The email record gets the note `Reported as spam by user (folder).` (or `ham`, or `(api)`, or `(keyword)`), and the email's history and audit trail show the report. Each report is logged at INFO. In dry run a report is only logged: nothing is learned, listed or moved, and a message reported from a folder in dry run isn't picked up again later.
+
+### Junk buttons in your mail client
+
+With **Learn from the junk buttons of mail clients** on (the default for new accounts, off for accounts from before 2.4.0), boxwatchr watches the IMAP keywords mail clients set and moves out of the spam folder. Clients set these keywords on their own too (Thunderbird's junk filter marks good mail `NonJunk`), so only a change away from what boxwatchr already decided counts:
+
+- `$Junk`, `Junk` or `$Phishing` newly set on a message in the watched folder that boxwatchr already processed without it: reported as spam. In the spam folder, only on mail boxwatchr saw in the watched folder and didn't move there itself.
+- `$NotJunk` or `NonJunk` newly set, only on the way back from spam: the message carried a junk keyword before, boxwatchr moved it as spam, or it is in the spam folder. On mail nobody called spam it means nothing.
+- A message boxwatchr moved to the spam folder that you move back to the watched folder: reported as not spam.
+- Moves to the Trash folder never count, and neither does a message that comes back from Trash.
+- Mail that arrives already carrying a junk keyword was marked by a server filter, not by you: the watcher notes the keywords a message has when it processes it, and those never count.
+- These reports teach rspamd and move the message, but never put the sender on the block or allow list: only report folders and the report API do that.
+
+The watcher sees keyword changes in the watched folder right away while it idles; the report connection searches the watched folder and the spam folder every 60 seconds (`report_poll_seconds`). The first check of a folder only records which messages already carry a keyword, so nothing that was marked before is reported.
+
+What that means for your client:
+
+- **Thunderbird** sets junk keywords on the server with its junk button (`$Junk`/`$NotJunk` or `Junk`/`NonJunk`), so marking is enough, with or without its own move to the junk folder.
+- **Clients that only move junk to a folder** (most webmail and mobile clients) set no keyword. Moving a message boxwatchr filed as spam back to the inbox still counts as not spam. For moving missed spam into the spam folder to count, pick the spam folder as the account's **Report as spam** folder (see below).
+- **Gmail** has no such keywords, so for accounts on `imap.gmail.com` boxwatchr only looks at folders: moving a message from the inbox to `[Gmail]/Spam` (the Report spam button in Gmail) is a spam report when boxwatchr saw that message in the watched folder, and moving a message boxwatchr filed in Spam back to the inbox is a not-spam report.
+
+The Thunderbird add-on isn't needed for any of this; it's still handy to report without marking or moving.
 
 ### Report folders
 
@@ -679,7 +842,7 @@ The watched folder can't be a report folder, and the two have to differ. Each en
 
 ### API token
 
-The add-on, or anything else that can send an HTTP request, reports through `/api/report` with a per-account token. Create it on the account's edit page under **Report from your mail client**. The token is shown once; boxwatchr only keeps a hash and the last four characters. **Create a new token** replaces it, **Revoke** removes it.
+The add-on, or anything else that can send an HTTP request, reports through `/api/report` with a token of the scope `report`, which belongs to one account. Create it on the account's edit page under **Report from your mail client**, or under **Settings > Security > API tokens** with the scope `report` and the account. The token is shown once; boxwatchr only keeps a hash and the last four characters. On the account page **Create a new token** replaces every report token of that account (also ones made under Settings), **Revoke** revokes them all. A token of the scope `admin` can report too; it names the account with `&account=<account id>`.
 
 ```
 curl -X POST "https://boxwatchr.example.lan/api/report?kind=spam" \
@@ -689,7 +852,7 @@ curl -X POST "https://boxwatchr.example.lan/api/report?kind=spam" \
 ```
 
 - `kind` is `spam` or `ham`, the body is the raw message, at most 25 MB.
-- The token only allows reports, for its own account. A wrong or missing token gets 401, the token of a disabled account 403, more than 60 reports a minute per token get 429.
+- A `report` token only allows reports, for its own account. A wrong, revoked or missing token gets 401, the token of a disabled account 403, more than 60 reports a minute per token get 429.
 - The message is learned and the sender listed in any case. It's moved when boxwatchr finds it by its Message-ID: reported spam in the watched folder goes to the spam folder, reported not-spam in the spam folder goes back to the watched folder. Only a plain `<...>` Message-ID is looked up (no spaces, quotes, parentheses, braces, `%` or `*`), and only a message whose Message-ID matches exactly is moved.
 - The answer is JSON with `"ok": true` and what happened (`learned`, `list`, `found`, `moved_to`), or `"ok": false` and an `"error"`. A message that was learned but couldn't be moved still gets `"ok": true` with an `"error"`.
 
@@ -718,7 +881,7 @@ The add-on holds one address and one token, so its reports go to that token's ac
 
 The **rspamd** page lets you tune rspamd without editing files by hand.
 
-**Status** shows whether rspamd is reachable, whether the DNS resolver answers (checked again when the page loads, at most once a minute), its uptime, how many messages it scanned and learned, the Bayes learn counts, and whether it has loaded the blocklist maps. It also shows the installed rspamd version next to the latest release on GitHub (looked up at most every 6 hours, and only while Check for Updates is on in Config). rspamd is part of the image, so updating rspamd means pulling or rebuilding a newer boxwatchr image. The Dockerfile tracks the rspamd 4.x line. There is deliberately no button that updates the rspamd binary inside a running container.
+**Status** shows whether rspamd is reachable, whether the DNS resolver answers (checked again when the page loads, at most once a minute), its uptime, how many messages it scanned and learned, the Bayes learn counts, and whether it has loaded the blocklist maps. It also shows the installed rspamd version next to the latest release on GitHub (looked up at most every 6 hours, and only while Check for updates is on under Settings > General). rspamd is part of the image, so updating rspamd means pulling or rebuilding a newer boxwatchr image. The Dockerfile tracks the rspamd 4.x line. There is deliberately no button that updates the rspamd binary inside a running container.
 
 **Settings:**
 
@@ -811,37 +974,233 @@ The output should list `Symbol: CLAM_VIRUS (0.00)[Eicar-Test-Signature]` (or `IC
 
 ---
 
-## The dashboard pages
+## Quarantine and undo
+
+Every move a rule, a report or a campaign makes is recorded with the folder the message came from. The **Quarantine** page lists that mail: filter by account, folder, sender or subject, minimum score and status (**Held** or **Released**), and open a message for a safe preview. The preview is the message's text and a cleaned copy of its HTML in a sandboxed frame: no scripts, no remote images, no fonts, nothing loads from anywhere.
+
+Per message, or for a selection with **With selected...**:
+
+- **Release** moves the message back to the folder it came from. It gets a `release` history entry, so the watcher doesn't run the rules on it again.
+- **Release + allow sender** does the same and puts the sender on the account's allow list (and off its block list).
+- **Learn as spam** and **Learn as ham** teach rspamd the message where it is now.
+- **Delete (to Trash)** moves it to the account's Trash folder. Without a known Trash folder the message is marked deleted on the server (and expunged where the server supports UIDPLUS), so set the Trash folder on the account's edit page if your server doesn't mark one.
+- **Undo the last move** (on the message's page) moves a message back that a rule, a report or a campaign moved less than 10 minutes ago.
+
+Rescans leave a released or put-back message where you put it. Quarantine entries are deleted with the email record, so **Email history retention** applies to them. In dry run all of these only say what they would do.
+
+### The audit trail
+
+Every move, flag, learn, report, release, quarantine, shadow decision and job is written to an audit log with who did it (`rule`, `user`, `api`, `job` or `system`) and why. The top of each email's page turns it into one sentence, for example "Moved to Junk by rule 'Blocklisted senders' (matched sender_in_blocklist, sender_domain_in_blocklist) after rspamd scored 9.4 (add header; symbols ...); shadow: no.", followed by what users did with it later. The **Activity** page and the dashboard show the latest entries next to warnings from the log. Audit entries follow **Log retention**.
+
+---
+
+## Rescan, retro-scan and campaigns
+
+These run as background jobs: two at a time, never two for the same account, each with its own IMAP connection, so the watchers keep running. Progress and results show up on the **Rescan** page (job history included) and survive a restart; a cut-off rescan carries on where it stopped. **Cancel** stops a job after the current message. A finished job can send the `job_done` notification.
+
+**Rescan** runs whole folders through the full pipeline again: rspamd, detection checks, rules. Pick the account's folders (none picked means every folder except Trash, Sent, Drafts, All Mail, Important and Flagged/Starred), optionally **Only mail since** a date, and the mode:
+
+- **Dry run: list what would happen** opens the folders read-only and lists every message a rule would act on, with the rules and actions. Nothing is changed.
+- **Apply: move, flag and learn** runs the actions, within the account's moves per run, and records new and changed emails. Messages you released or put back yourself are skipped. On mail boxwatchr processed before, only new decisions run: an action already recorded on the message (a move, mark read, flag, learn) is not repeated, the processing time stays and the email gets a rescan time.
+
+A dry-run rescan first, then the same rescan with Apply, is the safe way to clean up an old mailbox with new rules. In dry run (the global switch) Apply isn't offered.
+
+**Retro-scan** re-checks the mail boxwatchr already processed in the account's watched folder over the last few days (**Retro-scan window**, 7 by default, under **Settings > Processing**; `retro_scan_days`, 0 turns it off) against the current feeds, rules and detection checks, and applies what matches now. It runs on its own for every enabled account after a blocklist feed download changed the feed's entries (checked once a minute; a "not modified" answer or the same entries again don't count, and an account that already has one waiting gets no second), and with the **Retro-scan N day(s)** button for the selected account. Spam that slipped through yesterday because its domain only reached the feed today gets caught this way.
+
+**Campaigns** searches the recorded mail of every account for one sender address, sender domain (subdomains included), link host, attachment SHA-256 or subject text, and lists up to 500 matches with their account and folder. **Quarantine all** (type `QUARANTINE` to confirm) moves every listed match that isn't quarantined yet to its account's spam folder, as a job, within each account's moves per run. Mail you released, reported as not spam or moved back yourself stays where it is. Link hosts and attachment hashes are recorded from 2.4.0 on, so older mail is only found by sender and subject.
+
+**Bulk actions** from the Emails page run as jobs too and show up on the Rescan page.
+
+---
+
+## Newsletters
+
+The **Newsletters** page groups the selected account's bulk mail by list and sender: mail with a `List-Id` or `List-Unsubscribe` header, `Precedence: bulk` (or `list`, `junk`), or the campaign headers of the big mailing services. Each line shows the number of messages, how many are unread, when the last one came, and whether it supports one-click unsubscribe. The unread counts are taken from the server again when you open the page (at most every 5 minutes, in the background, so the next visit shows them) and after a cleanup.
+
+- **Unsubscribe** uses RFC 8058 one-click unsubscribe when the newsletter offers it (a `POST` to its `List-Unsubscribe` link, at most 3 redirects, 15 seconds). The link comes from the mail, so it and every redirect must resolve to public addresses only: nothing in your LAN or the container. Otherwise it sends the unsubscribe mail to the `mailto:` address (exactly one recipient, the subject on one line) through the SMTP settings under **Settings > Notifications**. A newsletter that only offers a web page has to be unsubscribed in the browser.
+- **Unsubscribe + block** (or **Block**) also puts the sender on the account's block list. Like every list entry it only acts through a rule, see [Lists](#lists).
+- **Clean up old issues** moves issues older than a number of days to the Trash folder, keeping the newest few of each newsletter. **Preview** shows how many messages and megabytes it would move, **Run cleanup** does it as a job. In shadow mode (global or the account's) the job only counts. The moved emails are listed in the Trash folder afterwards, with a history and audit entry each. Nothing is ever expunged.
+
+The emails of a newsletter carry the **Newsletters** filter on the Emails page and a `newsletter` badge.
+
+---
+
+## Senders and trusted contacts
+
+The **Senders** page has three parts for the selected account:
+
+- **Sender history:** every address the account got mail from, with its display names, first and last seen, the number of messages and how many were spam. It's filled from 2.4.0 on and feeds the `sender_*` detection fields.
+- **Trusted contacts:** addresses that feed `sender_in_contacts` and the lookalike fields, and the **Keep mail from contacts** rule template. They come from three sources:
+  - **Scan Sent folder** reads the headers of your Sent folder (the account's Sent folder, or the one the server marks `\Sent`) as a job. Everyone you wrote to becomes a trusted contact, and the Message-IDs of your mail are indexed, which `backscatter` and `thread_hijack` need. Run it once after the upgrade and again now and then; it isn't repeated on its own.
+  - **Import from CardDAV** reads an address book: the address book URL (or the account's CardDAV home, whose address books are all read), user and password. The password is only kept for the job. Hosts that resolve to the container itself or link-local addresses are refused; your LAN is fine.
+  - **Add** one address by hand, with an optional name.
+- **Lookalike warnings** (only when there are any): senders whose address imitates a contact, with the contact they imitate.
+
+---
+
+## Notifications and digests
+
+**Settings > Notifications** sends events to channels:
+
+| Channel | Settings |
+|---|---|
+| Webhook (JSON POST) | URL. The JSON body has the title, the message, `event` and `account_id`. |
+| ntfy | Server (blank for ntfy.sh), topic, optional access token |
+| Telegram | Bot token and chat ID |
+| Matrix | Homeserver, room ID or alias, and an access token or user and password |
+| E-mail | Address to send to (blank for the digest address), through the SMTP settings on the same page |
+
+Webhook, ntfy, Telegram and Matrix go through apprise. URLs that point at the container itself or a link-local address are refused, and apprise follows no redirects (`redirect=no`), so a server can't send a notification somewhere else. Tokens and passwords are stored encrypted and never shown again; leave the field blank to keep them. **Test** sends a test message right away.
+
+Each channel picks its events:
+
+| Event | When | At most |
+|---|---|---|
+| `watcher_down` | A mailbox watcher stopped on an error it can't retry on its own (for example the watched folder is missing) | once an hour per account |
+| `watcher_auth_failed` | The IMAP login failed | once an hour per account |
+| `feed_failed` | A blocklist feed could not be downloaded or held no valid entries | once an hour |
+| `bayes_low` | Bayes has learned fewer spam or ham messages than it needs (checked hourly) | once a day |
+| `high_score_kept` | rspamd says reject, add header or rewrite subject, but no rule moved the message | every 5 minutes per account |
+| `move_limit` | A run stopped at the move limit | once an hour per account |
+| `quarantined` | A rule moved a message to the spam or Trash folder | every 5 minutes per account |
+| `job_done` | A background job finished | |
+| `digest` | The daily or weekly digest | |
+
+Events that come faster than that are held back and sent together, with a count. A failed delivery is retried twice (after 5 and 30 seconds); the last error is shown next to the channel. New channels start with `watcher_down`, `watcher_auth_failed`, `feed_failed` and `move_limit` ticked.
+
+**Digest:** pick **daily** or **weekly** and optionally an address to mail it to. The digest counts what was processed, moved, released and reported in that period (and decided in shadow mode), lists the senders moved most often and the actions from the audit trail, and goes to every channel with the `digest` event plus the address. The first one goes out one period after you turn it on; **Save and send one now** sends one right away.
+
+**SMTP for e-mail notifications:** server, port, encryption (STARTTLS, SSL or none), sender address, user and password. It is used for e-mail channels, the digest mail and `mailto:` unsubscribes. **Send a test mail to** checks it when you save.
+
+---
+
+## Sign-in and API access
+
+Everything here is on **Settings > Security**.
+
+**Web password.** Set, change or remove the dashboard password. Changing it needs the current one and signs out every session, including yours. Removing it also turns off two-factor login.
+
+**Two-factor login (TOTP).** Needs a web password. The secret is stored encrypted; if it can't be decrypted any more (the encryption key in `data/secret.key` was replaced), codes from the app are refused, only the recovery codes let you in, and this page says so: sign in with a recovery code, turn two-factor login off and set it up again. **Set up two-factor login** shows a QR code (and the secret) for any authenticator app; enter the current code and **Turn on**. You get 10 recovery codes, shown once: each works once in place of a code, for when the phone is gone. **New recovery codes** replaces them, **Turn off** turns it off; both ask for a current code. At the login, the password comes first, then the code (it has to come within 5 minutes). Codes are checked with one step of clock drift either way, and each code works only once.
+
+**Single sign-on (OpenID Connect).** Sign in to the dashboard with your identity provider (Authentik, Authelia, Keycloak, Microsoft Entra ID, Google and so on) instead of the password. Register a client at the provider with the redirect URI shown on the page (`https://<your dashboard>/login/oidc/callback`), then enter the **Issuer URL** (`https://...`, boxwatchr reads `/.well-known/openid-configuration` from it), **Client ID**, **Client secret** and **Allowed addresses**: e-mail addresses, or whole domains written as `@example.com`. A domain entry only lets in addresses the provider reports with `email_verified` true. boxwatchr asks for `openid email profile` with PKCE and lets in whoever's e-mail is on the list, as the one admin. Discovery may redirect only to public addresses, and starting a sign-in counts against the login rate limit. The login page then has **Sign in with single sign-on**. It's only offered while a web password is set, which stays the way in when the provider is down. Single sign-on skips the TOTP step: the provider's own second factor counts.
+
+**OAuth2 apps for IMAP accounts.** The client id and secret of your Microsoft and Google app registrations, used by every OAuth2 account that leaves them blank on its own form, and the **Microsoft tenant** (`common` by default; your tenant id or domain for a single-tenant app). A saved secret is never shown; leave the field blank to keep it.
+
+**Sessions.** Each login creates a session on the server; the database keeps only a hash of its id. The list shows when and from where (IP, browser) each one signed in and was last used; **Sign out** ends one, including the one you use. A session lasts 12 hours. Sign out in the user menu ends the current one.
+
+**API tokens.** Tokens for scripts and dashboards outside boxwatchr, sent as `Authorization: Bearer <token>`:
+
+| Scope | Allows |
+|---|---|
+| `report` | `POST /api/report` for its account (one account per token) |
+| `read` | `GET /api/stats` and `GET /api/search`, for one account or all |
+| `admin` | All of the above, `/api/report` for any account with `&account=<id>` |
+
+Give a token a name, a scope and optionally an account; it's shown once and stored as a SHA-256 hash with its last four characters. The list shows when each token was last used. **Revoke** ends it. A token bound to an account only ever sees that account.
+
+```
+curl -H "Authorization: Bearer <token>" "https://boxwatchr.example.lan/api/stats?range=7d&account=all"
+curl -H "Authorization: Bearer <token>" "https://boxwatchr.example.lan/api/search?q=invoice"
+```
+
+`/api/stats` takes `range` (`24h`, `7d`, `30d` or `90d`) and `account` (an account id or `all`) and returns the dashboard's numbers as JSON: KPIs with the previous period, the volume per hour or day, actions, score buckets, top rules, symbols and domains, the latest activity and the service status. It is cached for 30 seconds. `/api/search?q=` returns the same groups as the search box.
+
+---
+
+## Backup and restore
+
+**Settings > Maintenance > Backup** downloads one `.tar.gz` with:
+
+- `boxwatchr.db`, a consistent copy of the database (taken with SQLite's backup API while everything keeps running),
+- `redis/dump.rdb`, the Bayes data (unless you untick **Include the Bayes data**),
+- `rspamd/local.d/` and `rspamd/maps/` from `config/rspamd/`,
+- `secret.key` only when you tick **Include the encryption key**. With the key, the file opens every stored IMAP password and OAuth2 token, so keep it somewhere safe. Without it, a restore on another machine needs the passwords entered again.
+
+The database copy leaves out the dashboard sessions, the session secret and the setup token, so the file alone signs nobody in.
+- `manifest.json` with the boxwatchr version, the schema version and what's inside.
+
+**Restore** takes such a file (up to 1 GB, unpacking to at most 2 GB) and the word `RESTORE` typed to confirm. The archive is checked first (only the files a backup has, a boxwatchr manifest, a database that passes SQLite's check, a schema no newer than this version); a restore starts a new session secret, so everyone signs in again after the restart; a backup from an older version is migrated on the next start. Everything it replaces is kept next to the original with a `.pre-restore` suffix (`data/boxwatchr.db.pre-restore`, `config/rspamd/local.d.pre-restore/`, ...).
+
+**Restart the container after a restore.** The running process still works with the old data, and the Bayes data can't be written while Redis runs (`data/redis` belongs to the redis user), so it's put in `data/restore/dump.rdb` and swapped in by the entrypoint at the next container start (the old dump is kept as `data/redis/dump.rdb.pre-restore`):
+
+```
+docker compose restart boxwatchr
+```
+
+The **Restart boxwatchr now (database and settings only)** button restarts just the boxwatchr process, which is enough when the backup had no Bayes data. After restoring rspamd files, use **Apply** on the rspamd page as well, or restart the container.
+
+The same page has **Compact (VACUUM)** for the database, a **Log level per module** override of the global log level, the update check (**Check now**), and **Restart boxwatchr**.
+
+---
+
+## OCR and a local LLM
+
+Both are optional and off by default.
+
+**OCR.** Image-only spam (a picture of a text, so the rules see nothing) can be read with tesseract. It adds about 40 MB, so the published image leaves it out; build your own:
+
+```
+docker build --build-arg WITH_OCR=true -t boxwatchr:ocr .
+```
+
+and use `image: boxwatchr:ocr` in your compose file, or with the repository checked out:
+
+```
+WITH_OCR=true docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+```
+
+The image gets English and German language data. Then switch on **Text in images (OCR)** under **Settings > Processing**. Up to 3 images of up to 5 MB of a mail with almost no text are read; when the text contains a keyword of the sextortion or advance-fee presets (or "bitcoin"), `ocr_text_hit` holds it.
+
+**Local LLM.** A small local model can give a second opinion on each mail as `llm_verdict` (`spam`, `ham` or `unsure`) and `llm_reason`. The shipped `docker-compose.yml` has an Ollama service behind the `llm` profile:
+
+```
+docker compose --profile llm up -d
+docker compose exec ollama ollama pull llama3.2:3b
+```
+
+Then under **Settings > Processing** enter the **LLM URL** `http://ollama:11434` and the **LLM model** (`llama3.2:3b`), and switch on **Second opinion from a local LLM**. The model gets From, Reply-To, To, Subject, Date and the first 2000 characters of the text and has 20 seconds to answer with JSON; anything else counts as no answer. Ollama's port isn't published, boxwatchr reaches it over the compose network. Small models need 4 to 8 GB of RAM and are slow without a GPU, and every message waits for the answer, so try it in [shadow mode](#shadow-mode-and-move-limits) before a rule acts on it. Any other Ollama server works too; the URL is yours, so private addresses are allowed here.
+
+---
+
+## The dashboard
+
+### Layout
+
+The sidebar groups the pages: **Overview** (Dashboard, Activity), **Mail** (Emails, Quarantine, Newsletters, Senders, Training, Rescan), **Protection** (Rules, Presets, Lists, Feeds, rspamd, Campaigns), **Accounts** with a status dot per account, and **System** (Settings, Logs, About). On a phone it slides in from the menu button.
+
+The top bar has the account switcher, the search box, a **Dry run** or **Shadow** pill while one of them is on, the light/dark theme switch, and the user menu (security and sessions, settings, keyboard shortcuts, sign out). The dashboard starts in the dark theme; your choice is remembered in the browser.
+
+Keyboard shortcuts (press `?` for the list): `/` search, `j`/`k` next and previous row, `Enter` open it, `x` select it, `g` then `d`, `e` or `r` go to Dashboard, Emails or Rules, `t` switch the theme, `Esc` close the search, drawer or dialog.
 
 ### Dashboard
 
-The landing page shows you aggregate stats for the selected account (or all of them):
-- Total emails processed
-- How many have been trained as spam
-- How many have been trained as ham
-- Pending emails (scored but not yet fully processed)
-- A histogram of spam scores across all your mail
-- A table showing how many times each rule has matched
+For the selected account (or all of them) and a range of 24 hours, 7, 30 or 90 days:
+
+- Tiles with **Processed**, **Spam caught**, **Ham kept**, **Pending**, **Reported**, **Released / not spam** and **Bayes learns**, each with a small trend line and the change against the previous period of the same length. Spam caught counts mail boxwatchr moved to the spam folder or the Trash, learned as spam, or that rspamd itself rated reject, add header or rewrite subject; moves that only sort (Newsletters, Archive) don't count.
+- **Mail volume** per hour or day (spam, ham, shadow, other), **Actions taken**, and the **Spam score distribution**.
+- **Top in this range**: rules, the rspamd symbols of spam and the sender domains of spam.
+- **Status**: rspamd, Redis, the DNS resolver, Bayes, the watchers and the feeds.
+- **Recent activity** from the audit trail and the log. The **Activity** page has the longer list.
+
+Everything is counted in the database and cached for 30 seconds; the same numbers come from [`/api/stats`](#sign-in-and-api-access).
+
+### Search
+
+The search box in the top bar (`/`) finds mail by sender, subject or Message-ID, rules by name, senders from the sender history, and pages, for the selected account or all of them. Enter searches the Emails page.
 
 ### Emails
 
-A full list of every email that came through, newest first. You can see the sender, subject, date, spam score, which rule matched, and what happened. Click any email to see full details.
+Every email that came through, newest first, 50 per page. Filters: **All**, **Spam**, **Kept**, **Pending**, **In quarantine**, **Shadow**, **Reported**, **Released**, **Matched a rule** and **Newsletters**, each with its count, plus a search over sender, subject and Message-ID. Click a row to open it in a side drawer; open the full page from there.
+
+Tick messages (or `x`) and pick a **Bulk action**: **Move to spam**, **Release**, **Learn as spam**, **Learn as ham**, **Block sender**, **Allow sender** or **Run rules again**, for up to 500 messages. It runs as a job per account, each message's history records it, and the results are on the Rescan page.
 
 ### Email detail
 
-Shows everything about a specific email:
-- The account it belongs to
-- All the headers
-- Attachments
-- Spam score, rspamd action and the symbols that fired
-- Which rule matched (if any)
-- Every action that was taken (or would have been taken in dry run)
-- The full action history if you've manually marked it as spam/ham
-- The log entries tied to that specific email
+The summary sentence from the audit trail at the top, then the account, folder and badges (quarantined, released, reported, shadow, newsletter), the rspamd score, action and every symbol with its score, the rule trace (which rules matched, what they did or would have done), the **Detection** fields, attachments with their SHA-256, the history, the raw headers and the log entries of this email. **Actions** offers the bulk actions for this one message, and the arrows go to the newer and older message.
 
-### Rules, Presets, Lists, Blocklists, Training, rspamd
+### Rules, Presets, Lists, Feeds, Training, rspamd, Quarantine, Rescan, Campaigns, Newsletters, Senders
 
-Covered in their own sections above.
+Covered in their own sections above. **Feeds** is the blocklist feeds page, see [Blocklists](#blocklists).
 
 ### Logs
 
@@ -849,15 +1208,23 @@ System logs, newest first. Filterable by log level, date range and account. Usef
 
 ### Accounts
 
-Add, edit, enable, disable, delete and restart account watchers. An account's edit page also has its report folders and API token. See [Accounts](#accounts) and [Reporting spam and not-spam](#reporting-spam-and-not-spam).
+Add, edit, enable, disable, delete and restart account watchers. An account's edit page also has its folders and processing options, report folders, report token and OAuth2 sign-in. See [Accounts](#accounts) and [Reporting spam and not-spam](#reporting-spam-and-not-spam).
 
-### Config
+### Settings
 
-Log level, log retention, email history retention, dry run, the update check and the web password. All changes take effect immediately without restarting the container. IMAP settings live on the Accounts page.
+`/settings/<group>`, linked from the sidebar and the user menu. All changes take effect immediately without restarting the container. IMAP settings live on the Accounts page.
 
-Changing or removing the web password requires the current password. Changing it signs out every open session, including yours.
+| Group | What's there |
+|---|---|
+| **General** | Log level, log retention, email history retention, dry run, check for updates, and whether a new account's first scan is a baseline |
+| **Processing** | Shadow mode for every account, the detection switches, the retro-scan window, the LLM URL and model, the VirusTotal and MalwareBazaar keys |
+| **Protection** | Links to Presets, Lists, Feeds and rspamd |
+| **Notifications** | Channels, digest, SMTP |
+| **Security** | Web password, two-factor login, single sign-on, sessions, API tokens |
+| **Maintenance** | Backup, restore, VACUUM, log level per module, update check, restart |
+| **About** | Versions of boxwatchr, rspamd, Python, SQLite and the schema, and the licenses of the bundled packages |
 
-There is no "re-run setup" button. Everything the setup wizard asks for can be changed on the Accounts and Config pages.
+There is no "re-run setup" button. Everything the setup wizard asks for can be changed on the Accounts and Settings pages.
 
 ---
 
@@ -870,7 +1237,7 @@ There is no "re-run setup" button. Everything the setup wizard asks for can be c
 
 rspamd's scanner (11333), Redis (6379) and unbound (5335) only listen on 127.0.0.1 inside the container and are never exposed.
 
-The optional scanner containers listen on the compose network only, nothing is published: ClamAV on `3310`, olefy on `10050`.
+The optional containers listen on the compose network only, nothing is published: ClamAV on `3310`, olefy on `10050`, Ollama on `11434`.
 
 ---
 
@@ -909,6 +1276,8 @@ These go in `config/.env` and control container-level behavior. Everything else 
 | `ALLOW_LOCAL_IMAP` | `false` | `true` allows loopback and link-local IMAP hosts in Test Credentials and the account forms |
 | `DNS_FORWARDERS` | *(unset)* | Comma-separated IPv4 resolvers (optional `@port`) the built-in resolver forwards every query to, instead of resolving on its own |
 
+One build argument, not read from `.env`: `WITH_OCR=true` adds tesseract to an image you build yourself (see [OCR and a local LLM](#ocr-and-a-local-llm)). The two compose profiles are `av` (ClamAV, olefy) and `llm` (Ollama).
+
 ---
 
 ## Data persistence
@@ -917,20 +1286,22 @@ boxwatchr stores everything in two folders on your host:
 
 - `config/`
   - `.env`, your environment variables.
-  - `rspamd/local.d/`, rspamd config files: yours, and the ones the rspamd and Blocklists pages write (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `antivirus.conf`, `external_services.conf`, `multimap.conf`). See [`config/rspamd/local.d/README.md`](config/rspamd/local.d/README.md) for the order they're applied in. Incorrect rspamd configuration can affect scoring and Bayesian learning, so proceed with caution.
+  - `rspamd/local.d/`, rspamd config files: yours, and the ones the rspamd and Feeds pages write (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `antivirus.conf`, `external_services.conf`, `multimap.conf`). See [`config/rspamd/local.d/README.md`](config/rspamd/local.d/README.md) for the order they're applied in. Incorrect rspamd configuration can affect scoring and Bayesian learning, so proceed with caution.
   - `rspamd/maps/`, the blocklist map files rspamd reads (`blocklist_domains.map`, `blocklist_senders.map`, `blocklist_urlhosts.map`). They're rewritten from the database whenever the feeds change, and rspamd reloads them within a minute.
 - `data/`
-  - `boxwatchr.db`, the SQLite database: accounts, rules, presets, lists, settings, email history and logs. The `-wal` and `-shm` files next to it belong to it.
+  - `boxwatchr.db`, the SQLite database: accounts, rules, presets, lists, settings, email history, audit trail, sender history, trusted contacts, jobs, notification channels, sessions, API tokens and logs. The `-wal` and `-shm` files next to it belong to it.
   - `redis/`, the Bayesian training data.
-  - `secret.key`, the key that encrypts your stored IMAP passwords. Only readable by its owner (0600).
+  - `secret.key`, the key that encrypts your stored IMAP passwords, OAuth2 tokens and the other secrets in the settings (SMTP password, API keys, the TOTP secret, notification tokens). Only readable by its owner (0600).
   - `rspamd-ui-password`, the generated rspamd web interface password (only when `RSPAMD_PASSWORD` isn't set).
   - `setup-token`, the first-run setup token. Removed once setup is done.
+  - `restore/dump.rdb`, only between a restore and the next container start: the Bayes data waiting to be swapped in (see [Backup and restore](#backup-and-restore)).
+  - `*.pre-restore` (here and in `config/rspamd/`), what a restore replaced. Delete them once the restored state is fine.
 
-The optional ClamAV container keeps its signatures in the Docker volume `clamav-db`. It doesn't need a backup; freshclam downloads them again.
+The optional ClamAV container keeps its signatures in the Docker volume `clamav-db`, the optional Ollama container its models in `ollama`. Neither needs a backup; freshclam and `ollama pull` download them again.
 
-**Back these up.** The database has your entire email processing history. The Redis data has your Bayesian training. Losing it means rspamd starts fresh.
+**Back these up.** The database has your entire email processing history. The Redis data has your Bayesian training. Losing it means rspamd starts fresh. **Settings > Maintenance > Backup** puts both (and the rspamd files) into one download, see [Backup and restore](#backup-and-restore).
 
-**Keep `secret.key` with the database.** Without it, the stored IMAP passwords can't be decrypted, and nobody can recover them. boxwatchr refuses to generate a new key while encrypted passwords are still stored, so a lost key never silently replaces the old one. See [I lost data/secret.key](#troubleshooting) below.
+**Keep `secret.key` with the database.** Without it, the stored IMAP passwords and the other secrets can't be decrypted, and nobody can recover them. boxwatchr refuses to generate a new key while encrypted passwords are still stored, so a lost key never silently replaces the old one. See [I lost data/secret.key](#troubleshooting) below.
 
 ---
 
@@ -955,6 +1326,8 @@ If the error says the host points at this machine or a link-local address, see `
 Check the Accounts page first. The watcher status shows whether the account is connected, and the last error if it isn't. Then check the Logs page. Something is almost certainly logged there. Common issues:
 
 - Dry Run is on (this is expected behavior, not a bug)
+- Shadow mode is on for the rule, the account or everything (the top bar shows a **Shadow** pill)
+- The move limit stopped the scan (see below)
 - The account is new. Mail that was already in the folder is recorded as a baseline and left alone. Only new mail is processed.
 - No rules are matching. Check the Emails page. If the email shows up there, boxwatchr saw it. If no rule matched, the matched rule column will be empty.
 - The login was rejected (`auth_failed`). Fix the password on the Accounts page; saving restarts the watcher.
@@ -965,7 +1338,7 @@ When using IMAP IDLE, boxwatchr detects new messages when the server sends a not
 
 **A rule isn't matching what I expect**
 
-Use the **Run Rule** button on the rule to test it against your existing mail. If you need to see condition-level evaluation detail, set the log level to DEBUG in Config and check the Logs page for the email in question.
+Use **Try it** in the rule form to see which of the latest messages it matches, or the **Run Rule** button on the rule to test it against your existing mail. The email's page shows the detection fields and the rule trace it was judged with. If you need to see condition-level evaluation detail, set the log level to DEBUG under **Settings > General** (or only for `boxwatchr.rules` under **Settings > Maintenance > Log level per module**) and check the Logs page for the email in question.
 
 **The spam score is always 0.0**
 
@@ -1017,7 +1390,7 @@ Stop the container, open the database file at `data/boxwatchr.db` with any SQLit
 sqlite3 data/boxwatchr.db "DELETE FROM config WHERE key = 'web_password'"
 ```
 
-With no password set, the dashboard is accessible without logging in. Set a new one on the Config page.
+With no password set, the dashboard is accessible without logging in. Set a new one under **Settings > Security**.
 
 **I lost data/secret.key**
 
@@ -1029,22 +1402,51 @@ sqlite3 data/boxwatchr.db "UPDATE accounts SET password = ''"
 
 Then start the container and enter each account's password again on the Accounts page. A new key is created when the first one is saved.
 
+The other secrets encrypted with the old key can't be read with the new one either. Enter them again: **Connect again** on each OAuth2 account (and its client secret), the SMTP password and the channel tokens under **Settings > Notifications**, the VirusTotal and MalwareBazaar keys under **Settings > Processing**, and the OIDC client secret under **Settings > Security**. Two-factor login stops accepting codes; sign in with a recovery code, then turn it off and set it up again.
+
+**I lost my authenticator app**
+
+Sign in with one of the recovery codes in place of the code, then under **Settings > Security** turn two-factor login off (with another recovery code) and set it up again. Without a recovery code, stop the container and turn it off in the database:
+
+```
+sqlite3 data/boxwatchr.db "UPDATE config SET value = 'false' WHERE key = 'totp_enabled'"
+```
+
+**The OAuth2 sign-in fails**
+
+- `redirect_uri_mismatch` (Google) or `AADSTS50011` (Microsoft): the redirect URI registered with the provider must be exactly the one the account form shows, scheme, host, port and path included. Open the dashboard under the address you registered. Behind a reverse proxy, set `TRUST_PROXY=true`, otherwise boxwatchr builds the URI from the proxy's internal address.
+- "This sign-in link expired or was already used": the sign-in has to be finished within 10 minutes, and a container restart in between invalidates it. Start it again from the account page.
+- "the provider sent no refresh token": the consent didn't include offline access. For Microsoft, add `offline_access` to the app's permissions; for Google, remove boxwatchr's access in your Google account's security settings and connect again.
+- The watcher shows `auth_failed` with "OAuth2 sign-in needed": the refresh token was revoked or expired. Click **Connect again with ...** on the account's edit page.
+- `AUTHENTICATE failed` from Microsoft right after a successful connect: IMAP isn't enabled for the mailbox, or the permission is missing.
+
+**A rescan or job stopped at the move limit**
+
+The log says `Stopped the ... after N move(s), the account's limit per run`. Check the job's list on the Rescan page first: if the moves are right, raise **Moves per run** on the account's edit page and start it again. A rescan carries on where it stopped.
+
+**After a restore the Bayes counts are still the old ones**
+
+The Bayes data is only swapped in when the container starts. Restart the container (`docker compose restart boxwatchr`), not just boxwatchr. The entrypoint logs `restored the redis data from a backup`.
+
 ---
 
 ## A note on email security
 
-boxwatchr stores your IMAP passwords encrypted in the database (Fernet, from the `cryptography` library). The key is a random key in `data/secret.key`, readable only by the user boxwatchr runs as, so anyone with full access to your server could still recover the passwords. Use this on a server you control and trust.
+boxwatchr stores your IMAP passwords, OAuth2 tokens and the other secrets you enter (SMTP password, API keys, notification tokens, the OIDC client secret, the TOTP secret) encrypted in the database (Fernet, from the `cryptography` library). The key is a random key in `data/secret.key`, readable only by the user boxwatchr runs as, so anyone with full access to your server could still recover them. Use this on a server you control and trust.
 
-The web password is stored as a PBKDF2-SHA256 hash with 600,000 iterations. Hashes from older versions are upgraded the next time you log in. Sessions last 12 hours, and changing the password signs out every open session. Five failed logins from one IP lock it out for a minute.
+The web password is stored as a PBKDF2-SHA256 hash with 600,000 iterations. Hashes from older versions are upgraded the next time you log in. Sessions last 12 hours, are kept on the server and can be signed out one by one under **Settings > Security**; changing the password signs out every open session. Five failed logins from one IP lock it out for a minute; wrong two-factor codes and wrong current passwords on the security page count against the same limit. Two-factor login (TOTP, with single-use recovery codes stored as hashes) and single sign-on through OpenID Connect are optional, see [Sign-in and API access](#sign-in-and-api-access).
 
 Other things worth knowing:
 
 - A fresh install can only be set up with the one-time setup token from the container log, so nobody else on your network can claim it first.
 - The rspamd controller (which can retrain Bayes and change settings) only listens inside the container unless you set `RSPAMD_UI_EXPOSE=true`.
-- API tokens for `/api/report` are stored as SHA-256 hashes with only their last four characters in clear, and compared in constant time. A token can only report messages for its own account, at most 60 a minute. The endpoint takes no session cookie, so it needs no CSRF token.
-- The dashboard sends a strict Content-Security-Policy and the usual security headers. Bootstrap and the icons are bundled in the image; no page loads anything from a CDN.
-- The update check asks the GitHub Releases API of this fork (`RiDDiX/boxwatchr`) for the latest version, at most once an hour, in the background. It never holds up a page, and you can turn it off in Config.
-- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for Updates is on, the boxwatchr and rspamd release lookups on GitHub.
+- API tokens are stored as SHA-256 hashes with only their last four characters in clear, and have a scope (`report`, `read` or `admin`). A `report` token can only report messages for its own account, at most 60 a minute. Requests with a token take no session cookie, so they need no CSRF token.
+- The OAuth2 and OIDC callbacks trust nothing but a single-use state value that expires after 10 minutes, and use PKCE.
+- The quarantine preview shows mail in a sandboxed frame with its own Content-Security-Policy: no scripts, no remote images, no fonts.
+- URLs you or a message hand to boxwatchr (feeds, webhooks, ntfy, Matrix, CardDAV, unsubscribe links) are refused when they point at the container itself, a loopback or a link-local address. Feeds and unsubscribe links are checked again on every redirect. The LLM URL is the exception: it usually is a container next door.
+- The dashboard sends a strict Content-Security-Policy and the usual security headers. Bootstrap, the icons and Chart.js are bundled in the image; no page loads anything from a CDN.
+- The update check asks the GitHub Releases API of this fork (`RiDDiX/boxwatchr`) for the latest version, at most once an hour, in the background. It never holds up a page, and you can turn it off under Settings > General.
+- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for updates is on, the boxwatchr and rspamd release lookups on GitHub. Only when you turn them on: rdap.org (sender domains), Team Cymru's DNS (sending IPs), CIRCL hashlookup, MalwareBazaar and VirusTotal (attachment hashes), your Ollama server (headers and text), your notification channels and SMTP server, the OAuth2 providers of your accounts, your OIDC provider, your CardDAV server, and the unsubscribe links and addresses of newsletters you unsubscribe from. [DISCLOSURES.md](DISCLOSURES.md) lists them with what they receive.
 
 The rspamd HTTP connection is intentionally plain HTTP on localhost. There's no need for TLS when both services are on the same machine.
 
@@ -1056,8 +1458,8 @@ Running boxwatchr behind a reverse proxy is strongly recommended if your dashboa
 - Use your own domain instead of a raw IP address and port
 - Add HTTP basic authentication at the proxy level as an extra layer on top of (or instead of) the built-in web password
 
-Set `TRUST_PROXY=true` so boxwatchr sees the real client IP, and `SECURE_COOKIES=true` once the dashboard is only served over HTTPS. If the proxy adds basic authentication, leave `/api/report` out of it: the Thunderbird add-on authenticates with its API token and can't answer a login prompt.
+Set `TRUST_PROXY=true` so boxwatchr sees the real client IP, and `SECURE_COOKIES=true` once the dashboard is only served over HTTPS. `TRUST_PROXY` also makes the OAuth2 and single sign-on redirect URIs use the public host name and `https`. If the proxy adds basic authentication, leave `/api/report` out of it (and `/api/stats` and `/api/search` if scripts use them with a token): those authenticate with their API token and can't answer a login prompt.
 
 Popular options include Nginx Proxy Manager, Caddy, Traefik, and nginx. For nginx and Apache, example configurations are included in the `reverse-proxy/` directory of this repository. They cover SSL, OCSP stapling, security headers, IP-based access control, optional basic auth, and sub-path proxying for the rspamd web interface at `/rspamd-ui/` (which needs `RSPAMD_UI_EXPOSE=true` and is limited to private networks in the examples). Don't proxy `/rspamd` or `/rspamd/` to rspamd: those paths belong to boxwatchr's own rspamd settings page.
 
-One note on authentication: if you use a reverse proxy project that supports single sign-on (SSO) or identity-aware proxy features, passing those authentication headers through to boxwatchr has not been tested. The built-in web password is the supported authentication method.
+One note on authentication: if you use a reverse proxy project that supports single sign-on (SSO) or identity-aware proxy features, passing those authentication headers through to boxwatchr is not supported. Use boxwatchr's own [single sign-on](#sign-in-and-api-access) through OpenID Connect with the same identity provider instead, or the web password.

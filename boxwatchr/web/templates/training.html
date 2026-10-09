@@ -1,11 +1,9 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / Training{% endblock %}
 
+{% block page_header %}Training{% endblock %}
+
 {% block content %}
-<div class="d-flex align-items-center gap-3 mb-4 flex-wrap">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-mortarboard-fill page-title-icon"></i>Training</h1>
-    {% include "_account_switch.html" %}
-</div>
 
 <p class="text-secondary small mb-4">
     Pick a folder on each account and submit every message in it to rspamd as

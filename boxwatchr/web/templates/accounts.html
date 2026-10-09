@@ -1,12 +1,10 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / Accounts{% endblock %}
 
-{% block content %}
-<div class="d-flex align-items-center justify-content-between mb-4">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-people-fill page-title-icon"></i>Accounts</h1>
-    <a href="/accounts/new" class="btn btn-primary btn-sm">Add Account</a>
-</div>
+{% block page_header %}Accounts{% endblock %}
+{% block page_actions %}<a href="/accounts/new" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg me-1"></i>Add Account</a>{% endblock %}
 
+{% block content %}
 {% if not accounts %}
 <div class="card">
     <div class="card-body text-center py-5">
@@ -31,6 +29,8 @@
                     {% else %}
                     <span class="badge text-bg-secondary">disabled</span>
                     {% endif %}
+                    {% if account.shadow %}<span class="badge text-bg-violet" title="Rules are evaluated and recorded, nothing is moved">shadow</span>{% endif %}
+                    {% if account.auth_type == "oauth2" %}<span class="badge text-bg-info">OAuth2 {{ account.oauth_provider or "" }}</span>{% endif %}
                 </div>
                 <div class="small text-secondary">
                     <span>{{ account.host }}:{{ account.port }}</span>
@@ -42,6 +42,9 @@
                     <span>{{ account.tls_mode }}</span>
                     <span class="mx-1">&middot;</span>
                     <span>poll {{ account.poll_interval }}s</span>
+                    <span class="mx-1">&middot;</span>
+                    <span>max {{ account.max_moves_per_run }} moves per run</span>
+                    {% if not account.keyword_reports %}<span class="mx-1">&middot;</span><span>junk buttons ignored</span>{% endif %}
                 </div>
                 {% set w = account.watcher %}
                 <div class="small mt-1">

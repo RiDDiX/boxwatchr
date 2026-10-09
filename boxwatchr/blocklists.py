@@ -234,8 +234,9 @@ def parse(text, kind):
 # Fetching
 # ---------------------------------------------------------------------------
 
-def check_url(url):
-    """Error message for a feed URL boxwatchr will not fetch, or None."""
+def check_url(url, public=False):
+    """Error message for a feed URL boxwatchr will not fetch, or None.
+    public: every address of the host must be a public one (URLs from mail)."""
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -243,7 +244,11 @@ def check_url(url):
         return "That is not a valid URL."
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return "Only http:// and https:// URLs are supported."
-    if netcheck.is_local_target(parts.hostname, port or (443 if parts.scheme == "https" else 80)):
+    port = port or (443 if parts.scheme == "https" else 80)
+    if public:
+        if not netcheck.is_public_target(parts.hostname, port):
+            return "%s does not resolve to a public address." % parts.hostname
+    elif netcheck.is_local_target(parts.hostname, port):
         return "%s points at this machine or a link-local address." % parts.hostname
     return None
 
@@ -305,6 +310,12 @@ def _record_failure(row, error):
         database.record_blocklist_error(row["id"], error[:500])
     except sqlite3.Error as e:
         logger.error("Could not record the blocklist error for '%s': %s", row["name"], e)
+    try:
+        from boxwatchr import notify
+        notify.emit("feed_failed", None, {"message": "Blocklist '%s' could not be refreshed: %s" % (row["name"], error),
+                                          "feed": row["name"], "error": error})
+    except Exception as e:
+        logger.debug("Could not queue the feed_failed notification: %s", e)
 
 
 def refresh_source(row):

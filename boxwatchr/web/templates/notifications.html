@@ -1,0 +1,147 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+<div class="card mb-4">
+    <div class="card-body">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+            <h2 class="card-subtitle mb-0">Channels</h2>
+            <div class="d-flex flex-wrap gap-1">
+                {% for kind in kinds %}<a href="/settings/notifications?new={{ kind }}" class="btn btn-sm btn-outline-primary"><i class="bi bi-plus-lg me-1"></i>{{ kind_labels[kind] }}</a>{% endfor %}
+            </div>
+        </div>
+        {% if channels %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="text-secondary small"><tr><th>Name</th><th>Type</th><th>Events</th><th>Last sent</th><th></th></tr></thead>
+                <tbody>
+                    {% for ch in channels %}
+                    <tr>
+                        <td>{{ ch.name }}{% if not ch.enabled %} <span class="badge text-bg-secondary">off</span>{% endif %}</td>
+                        <td class="small">{{ kind_labels.get(ch.kind, ch.kind) }}</td>
+                        <td class="small">{{ ch.events|length }} of {{ events|length }}</td>
+                        <td class="small">{{ (ch.last_sent_at | localtime) if ch.last_sent_at else 'never' }}
+                            {% if ch.last_error %}<div class="text-danger text-break">{{ ch.last_error }}</div>{% endif %}</td>
+                        <td class="text-end text-nowrap">
+                            <form method="post" class="d-inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                <a href="/settings/notifications?edit={{ ch.id }}" class="btn btn-sm btn-outline-secondary">Edit</a>
+                                <button type="submit" class="btn btn-sm btn-outline-secondary" formaction="/settings/notifications/channels/{{ ch.id }}/test">Test</button>
+                                <button type="submit" class="btn btn-sm btn-outline-danger" formaction="/settings/notifications/channels/{{ ch.id }}/delete">Delete</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="small text-secondary mb-0">No channels yet. Add one above.</p>
+        {% endif %}
+    </div>
+</div>
+
+{% if form_channel %}
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">{{ 'Edit' if form_channel.id else 'New' }} {{ kind_labels[form_channel.kind] }} channel</h2>
+        <form method="post" action="/settings/notifications/channels" class="row g-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="channel_id" value="{{ form_channel.id }}">
+            <input type="hidden" name="kind" value="{{ form_channel.kind }}">
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="ch_name">Name</label>
+                <input type="text" id="ch_name" name="name" class="form-control" value="{{ form_channel.name }}" maxlength="100">
+            </div>
+            {% for key in kinds[form_channel.kind] %}
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="cfg_{{ key }}">{{ field_labels.get(key, key) }}</label>
+                {% if key in secret_fields %}
+                <input type="password" id="cfg_{{ key }}" name="cfg_{{ key }}" class="form-control" autocomplete="off"
+                       placeholder="{{ 'saved, leave blank to keep' if key in form_channel.secrets_set else '' }}">
+                {% else %}
+                <input type="text" id="cfg_{{ key }}" name="cfg_{{ key }}" class="form-control" value="{{ form_channel.config.get(key, '') }}">
+                {% endif %}
+            </div>
+            {% endfor %}
+            <div class="col-12">
+                <div class="form-label">Events</div>
+                <div class="row g-1">
+                    {% for key, label in events.items() %}
+                    <div class="col-12 col-md-6">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="events" value="{{ key }}" id="ev_{{ key }}"{% if key in form_channel.events %} checked{% endif %}>
+                            <label class="form-check-label small" for="ev_{{ key }}">{{ label }}</label>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            <div class="col-12">
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" name="enabled" value="1" id="ch_enabled"{% if form_channel.enabled %} checked{% endif %}>
+                    <label class="form-check-label" for="ch_enabled">Enabled</label>
+                </div>
+            </div>
+            <div class="col-12 d-flex gap-2">
+                <button type="submit" class="btn btn-primary btn-sm">Save channel</button>
+                <a href="/settings/notifications" class="btn btn-outline-secondary btn-sm">Cancel</a>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">Digest</h2>
+                <p class="small text-secondary">A summary of what was moved, released and reported, sent to the channels that have the digest event and to the address below.</p>
+                <form method="post" action="/settings/notifications/digest" class="row g-2 align-items-end">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <div class="col-12 col-sm-4">
+                        <label class="form-label small" for="digest_cadence">How often</label>
+                        <select id="digest_cadence" name="digest_cadence" class="form-select form-select-sm">
+                            {% for c in cadences %}<option value="{{ c }}"{% if c == digest.cadence %} selected{% endif %}>{{ c }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-12 col-sm-8">
+                        <label class="form-label small" for="digest_to">E-mail to</label>
+                        <input type="email" id="digest_to" name="digest_to" class="form-control form-control-sm" value="{{ digest.to }}">
+                    </div>
+                    <div class="col-12 d-flex gap-2">
+                        <button type="submit" class="btn btn-sm btn-primary">Save</button>
+                        <button type="submit" name="send_now" value="1" class="btn btn-sm btn-outline-secondary">Save and send one now</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="card-subtitle">SMTP for e-mail notifications</h2>
+                <form method="post" action="/settings/notifications/smtp" class="row g-2">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                    <div class="col-8"><label class="form-label small" for="smtp_host">Server</label>
+                        <input type="text" id="smtp_host" name="smtp_host" class="form-control form-control-sm" value="{{ smtp.host }}"></div>
+                    <div class="col-4"><label class="form-label small" for="smtp_port">Port</label>
+                        <input type="text" id="smtp_port" name="smtp_port" class="form-control form-control-sm" value="{{ smtp.port }}" inputmode="numeric"></div>
+                    <div class="col-12 col-sm-4"><label class="form-label small" for="smtp_tls">Encryption</label>
+                        <select id="smtp_tls" name="smtp_tls" class="form-select form-select-sm">
+                            {% for t in tls_modes %}<option value="{{ t }}"{% if t == smtp.tls %} selected{% endif %}>{{ t }}</option>{% endfor %}
+                        </select></div>
+                    <div class="col-12 col-sm-8"><label class="form-label small" for="smtp_from">Sender address</label>
+                        <input type="text" id="smtp_from" name="smtp_from" class="form-control form-control-sm" value="{{ smtp['from'] }}"></div>
+                    <div class="col-12 col-sm-6"><label class="form-label small" for="smtp_user">User</label>
+                        <input type="text" id="smtp_user" name="smtp_user" class="form-control form-control-sm" value="{{ smtp.user }}" autocomplete="off"></div>
+                    <div class="col-12 col-sm-6"><label class="form-label small" for="smtp_password">Password</label>
+                        <input type="password" id="smtp_password" name="smtp_password" class="form-control form-control-sm" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if smtp_password_saved else '' }}"></div>
+                    <div class="col-12"><label class="form-label small" for="test_to">Send a test mail to (optional)</label>
+                        <input type="email" id="test_to" name="test_to" class="form-control form-control-sm"></div>
+                    <div class="col-12"><button type="submit" class="btn btn-sm btn-primary">Save</button></div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,52 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+<form method="post" action="/settings/processing">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="card-subtitle">Detection</h2>
+            <p class="small text-secondary">All of these are off by default. The ones that send something out say what.</p>
+            {% for key, label, hint, on in flags %}
+            <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" name="{{ key }}" value="1" id="{{ key }}"{% if on %} checked{% endif %}>
+                <label class="form-check-label" for="{{ key }}">{{ label }}</label>
+                <div class="form-text mt-0">{{ hint }}</div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="card-subtitle">Lookups and models</h2>
+            <div class="row g-3">
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="retro_scan_days">Retro-scan window (days)</label>
+                    <input type="number" id="retro_scan_days" name="retro_scan_days" class="form-control" value="{{ retro_scan_days }}" min="0" max="365">
+                    <div class="form-text">After a feed update, mail from this many days is checked again with the new lists. 0 turns it off.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="llm_url">LLM URL</label>
+                    <input type="url" id="llm_url" name="llm_url" class="form-control" value="{{ llm_url }}" placeholder="http://ollama:11434">
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="llm_model">LLM model</label>
+                    <input type="text" id="llm_model" name="llm_model" class="form-control" value="{{ llm_model }}" placeholder="llama3.2:3b">
+                </div>
+                {% for key, label, saved in lookup_keys %}
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="{{ key }}">{{ label }} (optional)</label>
+                    <input type="password" id="{{ key }}" name="{{ key }}" class="form-control" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if saved else 'not set' }}">
+                    {% if saved %}
+                    <div class="form-check mt-1">
+                        <input class="form-check-input" type="checkbox" name="clear_{{ key }}" value="1" id="clear_{{ key }}">
+                        <label class="form-check-label small" for="clear_{{ key }}">Remove the saved key</label>
+                    </div>
+                    {% endif %}
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+    <button type="submit" class="btn btn-primary">Save</button>
+</form>
+{% endblock %}

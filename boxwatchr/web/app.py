@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from flask import Flask, abort, flash, jsonify, make_response, redirect, render_template, request, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
-from boxwatchr import config, imap
+from boxwatchr import config, imap, watchers
 from boxwatchr.crypto import encrypt_password, decrypt_password
 from boxwatchr.database import get_config, set_config, bulk_set_config, upsert_account, get_first_account, get_all_accounts, get_account
 from boxwatchr.logger import get_logger
@@ -27,7 +27,6 @@ except OSError:
 
 app = Flask(__name__, template_folder="templates")
 
-_EMAILS_PAGE_SIZE = 15
 _LOGS_PAGE_SIZE = 100
 _LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"]
 _TLS_MODES = ["ssl", "starttls", "none"]
@@ -108,13 +107,24 @@ def _is_authenticated():
         return True
     if not session.get("authenticated"):
         return False
-    return hmac.compare_digest(str(session.get("pw_fp", "")), _password_fingerprint(config.WEB_PASSWORD))
+    if not hmac.compare_digest(str(session.get("pw_fp", "")), _password_fingerprint(config.WEB_PASSWORD)):
+        return False
+    # The cookie alone is not enough: the server-side row can be revoked
+    # from the security page or by signing out elsewhere.
+    from boxwatchr import sessions
+    sid = session.get("sid")
+    if not sessions.is_valid(sid):
+        return False
+    sessions.touch(sid)
+    return True
 
 def _login_session(stored_hash):
+    from boxwatchr import sessions
     session.clear()
     session.permanent = True
     session["authenticated"] = True
     session["pw_fp"] = _password_fingerprint(stored_hash)
+    session["sid"] = sessions.create(request)
 
 _LOCAL_TZ = datetime.now(timezone.utc).astimezone().tzinfo
 
@@ -154,10 +164,33 @@ def _require_auth(f):
             return jsonify({"error": "Unauthorized."}), 401
         if not config.SETUP_COMPLETE:
             return redirect(url_for("setup"))
-        session.pop("authenticated", None)
-        session.pop("pw_fp", None)
+        for key in ("authenticated", "pw_fp", "sid"):
+            session.pop(key, None)
         return redirect(url_for("login"))
     return decorated
+
+def _bearer_token():
+    header = request.headers.get("Authorization", "")
+    scheme, _, token = header.partition(" ")
+    return token.strip() if scheme.lower() == "bearer" and token.strip() else None
+
+def require_api(scope):
+    """Session login, or an API token with `scope` (or admin) in the
+    Authorization header. Token requests carry no cookie, so no CSRF."""
+    def wrap(f):
+        @functools.wraps(f)
+        def decorated(*args, **kwargs):
+            token = _bearer_token()
+            if token is None:
+                return _require_auth(f)(*args, **kwargs)
+            from boxwatchr import sessions
+            row = sessions.check(token, scope) if config.SETUP_COMPLETE else None
+            if row is None:
+                return jsonify({"error": "Unauthorized."}), 401
+            request.api_token = row
+            return f(*args, **kwargs)
+        return decorated
+    return wrap
 
 
 def _score_class(score):
@@ -303,7 +336,6 @@ def account_chooser(title, icon):
         "account_chooser.html",
         page_title=title,
         page_icon=icon,
-        show_logout=bool(config.WEB_PASSWORD),
     )
 
 def _account_name(account_id):
@@ -334,10 +366,81 @@ def get_selected_account_name():
     row = get_account(acct_id)
     return row["name"] if row else "All Accounts"
 
+def _item(label, href, icon, *match):
+    return {"label": label, "href": href, "icon": icon, "match": match or (href,)}
+
+# Sidebar; a group of None renders without a heading
+NAV = [
+    ("Overview", [
+        _item("Dashboard", "/dashboard", "bi-speedometer2", "/dashboard", "/"),
+        _item("Activity", "/activity", "bi-activity"),
+    ]),
+    ("Mail", [
+        _item("Emails", "/emails", "bi-envelope"),
+        _item("Quarantine", "/quarantine", "bi-shield-lock"),
+        _item("Newsletters", "/newsletters", "bi-newspaper"),
+        _item("Senders", "/senders", "bi-person-lines-fill"),
+        _item("Training", "/training", "bi-mortarboard"),
+        _item("Rescan", "/rescan", "bi-arrow-repeat"),
+    ]),
+    ("Protection", [
+        _item("Rules", "/rules", "bi-funnel"),
+        _item("Presets", "/presets", "bi-shield-check"),
+        _item("Lists", "/lists", "bi-list-check"),
+        _item("Feeds", "/blocklists", "bi-rss"),
+        _item("rspamd", "/rspamd", "bi-cpu"),
+        _item("Campaigns", "/campaigns", "bi-diagram-3"),
+    ]),
+    (None, [
+        _item("Accounts", "/accounts", "bi-people"),
+    ]),
+    ("System", [
+        _item("Settings", "/settings/general", "bi-gear", "/settings", "/config"),
+        _item("Logs", "/logs", "bi-journal-text"),
+        _item("About", "/settings/about", "bi-info-circle"),
+    ]),
+]
+
+def nav_item_for(path):
+    """The sidebar entry for a path: the one with the longest matching prefix."""
+    best, best_len = None, -1
+    for _group, items in NAV:
+        for item in items:
+            for prefix in item["match"]:
+                hit = path == prefix or (prefix != "/" and path.startswith(prefix + "/"))
+                if hit and len(prefix) > best_len:
+                    best, best_len = item, len(prefix)
+    return best
+
+def _account_dots(accounts):
+    try:
+        status = {s["account_id"]: s for s in watchers.status()}
+    except Exception:
+        status = {}
+    dots = []
+    for a in accounts:
+        w = status.get(a["id"])
+        if not a["enabled"]:
+            state, title = "off", "disabled"
+        elif w is None or not w.get("alive"):
+            state, title = "warn", "watcher not running"
+        elif w.get("last_error") and w.get("state") not in ("idle", "polling", "running"):
+            state, title = "err", w.get("last_error")
+        else:
+            state, title = "ok", w.get("state") or "running"
+        dots.append({"name": a["name"], "state": state, "title": title})
+    return dots
+
 @app.context_processor
 def _inject_globals():
     accounts = get_all_accounts() if config.SETUP_COMPLETE else []
     selected_id = get_selected_account_id()
+    selected = next((a for a in accounts if a["id"] == selected_id), None)
+    shadow_global = config.SHADOW_MODE_GLOBAL
+    shadow_accounts = [a["name"] for a in accounts if a["shadow"]]
+    if selected is not None:
+        shadow_accounts = [selected["name"]] if selected["shadow"] else []
+    item = nav_item_for(request.path)
     return {
         "dry_run": config.DRYRUN,
         "app_version": APP_VERSION,
@@ -346,6 +449,17 @@ def _inject_globals():
         # What resolve_account_id() returns; per-account forms post it back.
         "resolved_account_id": selected_id or (accounts[0]["id"] if len(accounts) == 1 else ""),
         "selected_account_name": get_selected_account_name(),
+        "show_logout": bool(config.WEB_PASSWORD),
+        "nav": NAV,
+        "nav_active": item["href"] if item else None,
+        "nav_icon": item["icon"] if item else None,
+        "account_dots": _account_dots(accounts),
+        "shadow_global": shadow_global,
+        "shadow_active": shadow_global or bool(shadow_accounts),
+        "shadow_title": ("Shadow mode is on for every account: rules are evaluated and recorded, nothing is moved."
+                         if shadow_global else
+                         "Shadow mode is on for %s: rules are evaluated and recorded, nothing is moved."
+                         % ", ".join(shadow_accounts)),
     }
 
 @app.after_request
@@ -403,6 +517,8 @@ def init_app():
     import boxwatchr.web.login  # noqa: F401
     import boxwatchr.web.setup  # noqa: F401
     import boxwatchr.web.config  # noqa: F401
+    import boxwatchr.web.api_stats  # noqa: F401
+    import boxwatchr.web.search  # noqa: F401
     import boxwatchr.web.dashboard  # noqa: F401
     import boxwatchr.web.emails  # noqa: F401
     import boxwatchr.web.email_detail  # noqa: F401
@@ -411,6 +527,7 @@ def init_app():
     import boxwatchr.web.rule_form  # noqa: F401
     import boxwatchr.web.version  # noqa: F401
     import boxwatchr.web.accounts  # noqa: F401
+    import boxwatchr.web.oauth_routes  # noqa: F401
     import boxwatchr.web.presets  # noqa: F401
     import boxwatchr.web.lists  # noqa: F401
     import boxwatchr.web.training  # noqa: F401

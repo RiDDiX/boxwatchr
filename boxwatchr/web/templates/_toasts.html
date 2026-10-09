@@ -1,0 +1,23 @@
+<div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+    {% set cat = category if category in ('success', 'danger', 'warning', 'info') else 'info' %}
+    <div class="toast bw-toast bw-toast-{{ cat }} show" role="{{ 'alert' if cat in ('danger', 'warning') else 'status' }}" data-flash data-autohide="{{ 'false' if cat == 'danger' else 'true' }}">
+        <div class="toast-body">
+            <i class="bi {{ {'success': 'bi-check-circle-fill', 'danger': 'bi-x-octagon-fill', 'warning': 'bi-exclamation-triangle-fill'}.get(cat, 'bi-info-circle-fill') }}"></i>
+            <div>{{ message }}</div>
+            <button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="Close"></button>
+        </div>
+    </div>
+    {% endfor %}
+    {% endwith %}
+</div>
+<template id="toast-template">
+    <div class="toast bw-toast" role="status">
+        <div class="toast-body">
+            <i class="bi bi-info-circle-fill"></i>
+            <div class="toast-text"></div>
+            <button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="Close"></button>
+        </div>
+    </div>
+</template>

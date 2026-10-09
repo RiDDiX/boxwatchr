@@ -1,0 +1,112 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Quarantine{% endblock %}
+{% block page_header %}Quarantine{% endblock %}
+{% block page_actions %}<span class="text-secondary small">{{ total }} message{{ '' if total == 1 else 's' }}</span>{% endblock %}
+
+{% block content %}
+<p class="text-secondary small mb-3">
+    Messages boxwatchr moved out of the inbox, by a rule or a report. Release puts a message back where it came from;
+    release + allow also adds the sender to the allow list. Delete moves it to Trash on the server.
+</p>
+
+<form method="get" class="d-flex flex-wrap gap-2 align-items-end mb-3">
+    <div>
+        <label class="form-label small" for="q-filter">Sender or subject</label>
+        <input type="search" id="q-filter" name="q" value="{{ filters.q }}" class="form-control form-control-sm">
+    </div>
+    <div>
+        <label class="form-label small" for="status-filter">Status</label>
+        <select id="status-filter" name="status" class="form-select form-select-sm">
+            <option value="held"{% if filters.status == 'held' %} selected{% endif %}>Held</option>
+            <option value="released"{% if filters.status == 'released' %} selected{% endif %}>Released</option>
+            <option value="all"{% if filters.status == 'all' %} selected{% endif %}>All</option>
+        </select>
+    </div>
+    {% if folders %}
+    <div>
+        <label class="form-label small" for="folder-filter">Folder</label>
+        <select id="folder-filter" name="folder" class="form-select form-select-sm">
+            <option value="">Any</option>
+            {% for f in folders %}<option value="{{ f }}"{% if f == filters.folder %} selected{% endif %}>{{ f }}</option>{% endfor %}
+        </select>
+    </div>
+    {% endif %}
+    <div>
+        <label class="form-label small" for="score-filter">Min score</label>
+        <input type="number" step="0.1" id="score-filter" name="min_score" value="{{ filters.min_score }}" class="form-control form-control-sm">
+    </div>
+    <button type="submit" class="btn btn-sm btn-outline-secondary">Filter</button>
+    <a href="/quarantine" class="btn btn-sm btn-outline-secondary">Reset</a>
+</form>
+
+<form method="post" action="/quarantine/bulk">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+    <input type="hidden" name="next" value="list">
+    <div class="d-flex flex-wrap gap-2 align-items-center mb-2" data-bulk-bar hidden>
+        <span class="small text-secondary"><span data-selected-count>0</span> selected</span>
+        <select name="action" class="form-select form-select-sm w-auto" aria-label="Bulk action">
+            <option value="">With selected...</option>
+            <option value="release">Release</option>
+            <option value="release_allow">Release + allow sender</option>
+            <option value="learn_spam">Learn as spam</option>
+            <option value="learn_ham">Learn as ham</option>
+            <option value="delete">Delete (to Trash)</option>
+        </select>
+        <button type="submit" class="btn btn-sm btn-primary">Apply</button>
+    </div>
+    {% if rows %}
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead class="text-secondary small">
+                <tr>
+                    <th><input type="checkbox" class="form-check-input" data-select-all aria-label="Select all"></th>
+                    <th>When</th>
+                    {% if multi_account %}<th>Account</th>{% endif %}
+                    <th>Sender</th>
+                    <th>Subject</th>
+                    <th class="text-end">Score</th>
+                    <th>Folder</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <td>{% if row.quarantined_at %}<input type="checkbox" class="form-check-input" name="ids" value="{{ row.id }}" data-row-check aria-label="Select">{% endif %}</td>
+                    <td class="small text-nowrap">{{ (row.quarantined_at or row.released_at) | localtime }}</td>
+                    {% if multi_account %}<td class="small">{{ row.account_name }}</td>{% endif %}
+                    <td class="small text-break">{{ row.sender }}</td>
+                    <td class="text-break"><a href="/quarantine/{{ row.id }}">{{ row.subject or '(no subject)' }}</a>
+                        {% if not row.quarantined_at %}<span class="badge text-bg-success ms-1">released</span>{% endif %}</td>
+                    <td class="text-end small">{{ '%.1f' % row.spam_score if row.spam_score is not none else '' }}</td>
+                    <td class="small"><code>{{ row.quarantine_folder or '' }}</code></td>
+                    <td class="text-nowrap text-end">
+                        {% if row.quarantined_at %}
+                        <button type="submit" class="btn btn-sm btn-outline-success" formaction="/quarantine/{{ row.id }}/release">Release</button>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="text-center text-secondary py-5">Nothing in quarantine{% if filters.q or filters.folder or filters.min_score %} for these filters{% endif %}.</div>
+    {% endif %}
+</form>
+
+{% if total_pages > 1 %}
+<nav class="mt-3">
+    <ul class="pagination pagination-sm mb-0">
+        <li class="page-item {% if page == 1 %}disabled{% endif %}">
+            <a class="page-link" href="?{{ dict(filters, page=page - 1)|urlencode }}">&larr; Prev</a>
+        </li>
+        <li class="page-item disabled"><span class="page-link">Page {{ page }} of {{ total_pages }}</span></li>
+        <li class="page-item {% if page == total_pages %}disabled{% endif %}">
+            <a class="page-link" href="?{{ dict(filters, page=page + 1)|urlencode }}">Next &rarr;</a>
+        </li>
+    </ul>
+</nav>
+{% endif %}
+{% endblock %}

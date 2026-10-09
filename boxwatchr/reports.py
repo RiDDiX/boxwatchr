@@ -13,6 +13,23 @@ Only mail that arrives in a report folder after its first poll is a report,
 and never a message boxwatchr moved there itself. When the spam folder is
 the spam report folder, only messages boxwatchr saw in the watched folder
 count: the rest was filed there by the provider.
+
+Keywords are the third way (accounts.keyword_reports). Mail clients set
+them on their own too (Thunderbird's junk filter marks mail NonJunk), so
+only a change away from what boxwatchr already knows counts:
+- $Junk, Junk or $Phishing on a message in the watched folder that
+  boxwatchr processed without it, or on one the user moved to the spam
+  folder, reports it as spam;
+- $NotJunk or NonJunk reports it as not spam only on the way back from
+  spam: it carried a spam keyword before, boxwatchr quarantined it, or it
+  is in the spam folder.
+A message boxwatchr moved to the spam folder that the user moves back is not
+spam either. Keyword reports teach rspamd and move the message; they never
+put the sender on a list. The watcher passes the flag changes it sees while
+idling and remembers the keywords a message arrived with; the report thread
+searches both folders on every poll. Moves to the Trash folder never count.
+Gmail has no such keywords: there, moving a message boxwatchr saw to the
+spam folder is the report.
 """
 
 import imaplib
@@ -25,7 +42,7 @@ from datetime import datetime, timezone
 from email import message_from_string
 from email.utils import parseaddr
 
-from boxwatchr import config, database, imap, presets, rules, spam
+from boxwatchr import audit, config, database, imap, presets, rules, spam
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.reports")
@@ -36,9 +53,13 @@ BACKOFF_MIN = 5
 BACKOFF_MAX = 300
 STOP_TIMEOUT = 5.0
 
+SPAM_KEYWORDS = ("$Junk", "Junk", "$Phishing")
+HAM_KEYWORDS = ("$NotJunk", "NonJunk")
+GMAIL_HOSTS = ("imap.gmail.com", "imap.googlemail.com")
+
 # Changing any of these needs a new thread.
 _RESTART_KEYS = ("host", "port", "username", "password", "tls_mode", "folder",
-                 "report_spam_folder", "report_ham_folder", "report_blocklist")
+                 "report_spam_folder", "report_ham_folder", "report_blocklist", "keyword_reports", "auth_type")
 # The connection is gone or the database is busy: retry the message later.
 # A NO or BAD from the server is about that one message and is not retried.
 _RETRY_ERRORS = (imaplib.IMAP4.abort, OSError, sqlite3.OperationalError)
@@ -68,6 +89,29 @@ def _poll_seconds():
 
 def _spam_folder(client, folder_names):
     return presets.pick_spam_folder(folder_names, imap.special_use_folders(client)) or presets.DEFAULT_SPAM_FOLDER
+
+
+def spam_folder_of(account_id):
+    """The account's spam folder as last detected on the server."""
+    return database.get_config(database.ACCOUNT_SPAM_FOLDER_KEY % account_id) or presets.DEFAULT_SPAM_FOLDER
+
+
+def trash_folder_of(account_id, options=None):
+    """The account's Trash folder: its setting, else the server's \\Trash
+    folder as last seen by the watcher, else None."""
+    options = options or database.account_options(account_id)
+    return options.get("trash_folder") or database.get_config(database.ACCOUNT_TRASH_FOLDER_KEY % account_id) or None
+
+
+def is_gmail(account):
+    return (account.get("host") or "").strip().lower() in GMAIL_HOSTS
+
+
+def keyword_reports_on(account):
+    if "keyword_reports" in account:
+        return bool(account["keyword_reports"])
+    row = database.get_account(account["id"]) if account.get("id") else None
+    return bool(row is not None and row["keyword_reports"])
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +154,8 @@ def report(account, raw, kind, source="folder", details=None):
         logger.warning("[%s] rspamd did not learn the %s report: %s",
                        account["name"], kind, spam.last_learn_error() or "unknown error")
     listed = None
-    if account.get("report_blocklist", True) and "@" in sender:
+    # Keywords can come from a client's own filter, so only folder and API reports change the lists.
+    if account.get("report_blocklist", True) and "@" in sender and source != "keyword":
         listed, other = ("block_sender", "allow_sender") if kind == "spam" else ("allow_sender", "block_sender")
         # A report overrules an earlier report the other way.
         database.add_account_list_entry(account["id"], listed, sender)
@@ -158,9 +203,10 @@ def _record(account, kind, source, details, raw, folder=None, uid=None, uidvalid
     note = "Reported as %s by user (%s)." % (kind, source)
     entry = {"at": at, "by": "user", "action": "report_" + kind}
     row = _tracked_row(account["id"], details)
+    email_id = row["id"] if row is not None else None
     if row is not None:
         if _last_report(row) == entry["action"]:
-            return
+            return email_id
         try:
             actions = json.loads(row["actions"] or "[]")
         except (TypeError, ValueError):
@@ -171,16 +217,35 @@ def _record(account, kind, source, details, raw, folder=None, uid=None, uidvalid
             history=row_history(row) + [entry],
         )
     elif uid is not None:
+        email_id = uuid.uuid4().hex[:12]
         database.enqueue_email(
             uid=str(uid), folder=folder, sender=details["sender"], recipients=",".join(details["recipients"]),
             subject=details["subject"], date_received=details["date_received"], message_size=len(raw),
             spam_score=None, rule_matched=None, actions=[], raw_headers=details["raw_headers"], attachments=[],
-            processed=1, processed_at=at, processed_notes=note, email_id=uuid.uuid4().hex[:12], history=[entry],
+            processed=1, processed_at=at, processed_notes=note, email_id=email_id, history=[entry],
             message_id=details["message_id"] or None, account_id=account["id"], uidvalidity=uidvalidity,
             content_hash=database.compute_dedup_hash(details["message_id"], details["sender"], details["subject"],
                                                      details["date_received"], details["recipients"]),
         )
     database.flush()
+    if email_id is not None:
+        database.update_email_fields(email_id, reported_at=at)
+    audit.record(account["id"], email_id, "api" if source == "api" else "user", entry["action"], source,
+                 {"sender": details["sender"], "message_id": details["message_id"] or None, "folder": folder})
+    return email_id
+
+
+def _mark_moved(account, email_id, kind, target):
+    """Quarantine fields after a report moved the message: spam is in
+    quarantine now, not-spam is out of it."""
+    if email_id is None:
+        return
+    if kind == "spam":
+        database.update_email_fields(email_id, quarantined_at=_now(), quarantine_folder=target,
+                                     origin_folder=account["folder"], released_at=None, is_spam=1)
+    else:
+        database.update_email_fields(email_id, quarantined_at=None, quarantine_folder=None, released_at=_now(),
+                                     is_spam=0)
 
 
 def _summary(result, moved_to):
@@ -213,20 +278,31 @@ def _report_uid(client, account, folder, kind, spam_folder, uid, uidvalidity, se
     elif _moved_by_boxwatchr(row, folder):
         logger.debug("[%s] UID %s in %s was moved there by boxwatchr, not a report", account["name"], uid, folder)
         return "skipped"
+    return _report_message(client, account, folder, uid, kind, spam_folder, uidvalidity, "folder", raw, details, row)
+
+
+def _report_message(client, account, folder, uid, kind, spam_folder, uidvalidity, source, raw, details, row):
+    """Report one fetched message and move it where its kind belongs:
+    spam to the spam folder, not-spam to the watched folder."""
     target = spam_folder if kind == "spam" else account["folder"]
     if row is not None and _last_report(row) == "report_" + kind:
         # Already reported (through the API, or a move that failed): only move it.
-        if target != folder:
-            _move_reported(client, account, folder, uid, target)
+        if target != folder and _move_reported(client, account, folder, uid, target):
+            _mark_moved(account, row["id"], kind, target)
         return "skipped"
-    result = report(account, raw, kind, "folder", details)
+    result = report(account, raw, kind, source, details)
     if result.get("dry_run"):
         return "skipped"
-    _record(account, kind, "folder", details, raw, folder, uid, uidvalidity)
+    email_id = _record(account, kind, source, details, raw, folder, uid, uidvalidity)
     moved_to = None
-    if target != folder and _move_reported(client, account, folder, uid, target):
+    if target == folder:
+        # Already where it belongs (a user's move); the row follows.
+        _mark_moved(account, email_id, kind, target)
+    elif _move_reported(client, account, folder, uid, target):
         moved_to = target
-    logger.info("[%s] UID %s in %s reported as %s: %s", account["name"], uid, folder, kind, _summary(result, moved_to))
+        _mark_moved(account, email_id, kind, target)
+    logger.info("[%s] UID %s in %s reported as %s (%s): %s", account["name"], uid, folder, kind, source,
+                _summary(result, moved_to))
     return "reported"
 
 
@@ -320,9 +396,10 @@ def report_raw(account_id, raw_bytes, kind):
             if uids:
                 uid = max(uids)
                 envelope = (client.fetch([uid], ["ENVELOPE"]).get(uid) or {}).get(b"ENVELOPE")
-                _record(account, kind, "api", _details(raw_bytes, envelope), raw_bytes, source, uid,
-                        info.get(b"UIDVALIDITY"))
+                email_id = _record(account, kind, "api", _details(raw_bytes, envelope), raw_bytes, source, uid,
+                                   info.get(b"UIDVALIDITY"))
                 imap.move_message(client, uid, target)
+                _mark_moved(account, email_id, kind, target)
                 result.update(found=True, moved_to=target)
             else:
                 _record(account, kind, "api", details, raw_bytes)
@@ -339,6 +416,170 @@ def report_raw(account_id, raw_bytes, kind):
     logger.info("[%s] Message %s reported as %s (api): %s",
                 account["name"], details["message_id"], kind, _summary(result, result["moved_to"]))
     return result
+
+
+# ---------------------------------------------------------------------------
+# Keywords
+# ---------------------------------------------------------------------------
+
+_KEYWORD_NAMES = {k.lower(): k for k in SPAM_KEYWORDS + HAM_KEYWORDS}
+
+
+def _keywords(flags):
+    """The report keywords among an IMAP flag list, spelled as above."""
+    found = set()
+    for flag in flags or ():
+        flag = flag.decode("ascii", errors="replace") if isinstance(flag, bytes) else str(flag)
+        if flag.lower() in _KEYWORD_NAMES:
+            found.add(_KEYWORD_NAMES[flag.lower()])
+    return found
+
+
+def _search_keywords(client):
+    found = {}
+    for keyword in SPAM_KEYWORDS + HAM_KEYWORDS:
+        for uid in client.search(["KEYWORD", keyword]):
+            found.setdefault(uid, set()).add(keyword)
+    return found
+
+
+def _keyword_kind(added, now):
+    if added & set(SPAM_KEYWORDS) and not now & set(HAM_KEYWORDS):
+        return "spam"
+    if added & set(HAM_KEYWORDS) and not now & set(SPAM_KEYWORDS):
+        return "ham"
+    return None
+
+
+def remember_keywords(account_id, folder, uid, flags):
+    """The report keywords a message had when the watcher processed it. They
+    were set before the user saw it (a server filter), so they are no report."""
+    found = _keywords(flags)
+    if account_id and found:
+        database.set_keyword_state(account_id, folder, {uid: " ".join(sorted(found))})
+
+
+def _keyword_counts(account, folder, uid, kind, spam_folder, row, before):
+    """Whether a keyword just set on a message is the user's report."""
+    if kind == "ham":
+        # Not junk is only news on the way back from spam.
+        # Quarantined means moved as spam (is_spam), not sorted into Newsletters or an archive.
+        return bool(before & set(SPAM_KEYWORDS)) or folder == spam_folder or (
+            row is not None and (row["is_spam"] == 1 or _moved_by_boxwatchr(row, spam_folder)))
+    if row is None:
+        # Not seen by boxwatchr: filed by the provider or not processed yet.
+        return False
+    if folder == spam_folder:
+        # Moved there by the user, not by boxwatchr.
+        return not _moved_by_boxwatchr(row, folder)
+    # Processed without it: the watcher may have just remembered it arriving with the keyword.
+    fresh = set(database.get_keyword_state(account["id"], folder).get(uid, "").split())
+    return folder == account["folder"] and not fresh & set(SPAM_KEYWORDS)
+
+
+def _keyword_report(client, account, folder, uid, kind, spam_folder, uidvalidity, before=frozenset()):
+    data = client.fetch([uid], ["BODY.PEEK[]", "ENVELOPE"]).get(uid)
+    if not data:
+        return "skipped"
+    raw = data.get(b"BODY[]", b"")
+    details = _details(raw, data.get(b"ENVELOPE"))
+    database.flush()
+    row = _tracked_row(account["id"], details)
+    if not _keyword_counts(account, folder, uid, kind, spam_folder, row, before):
+        logger.debug("[%s] UID %s in %s has a %s keyword that is not a report", account["name"], uid, folder, kind)
+        return "skipped"
+    return _report_message(client, account, folder, uid, kind, spam_folder, uidvalidity, "keyword", raw, details, row)
+
+
+def check_keywords(client, account, folder, spam_folder, uidvalidity, uids=None, uidnext=None):
+    """Report the messages of folder (selected read-write on client) whose
+    spam or not-spam keyword was set since the last check. uids limits the
+    check to those messages (IDLE said their flags changed); without it the
+    whole folder is searched. uidnext (from SELECT) moves the mark of the
+    first check past mail that is still arriving. Returns how many were
+    reported."""
+    account_id = account["id"]
+    if folder == trash_folder_of(account_id):
+        return 0
+    state = database.get_keyword_state(account_id, folder)
+    mark = (state.pop(0, "") or "").split()
+    if not mark or mark[0] != str(uidvalidity):
+        # First check of the folder or it was renumbered: only later changes count.
+        current = _search_keywords(client)
+        high = max([uidnext - 1 if uidnext else 0] + list(current))
+        rows = {uid: " ".join(sorted(k)) for uid, k in current.items()}
+        rows[0] = "%s %s" % (uidvalidity, high)
+        database.set_keyword_state(account_id, folder, rows, replace=True)
+        return 0
+    high = int(mark[1]) if len(mark) > 1 else 0
+    if uids is None:
+        current = _search_keywords(client)
+        check = sorted(current)
+    else:
+        fetched = client.fetch(sorted(uids), ["FLAGS"]) if uids else {}
+        current = {uid: _keywords(data.get(b"FLAGS")) for uid, data in fetched.items()}
+        check = sorted(set(uids) & set(fetched))
+    changes = {}
+    reported = 0
+    try:
+        for uid in check:
+            now = current.get(uid, set())
+            before = set(state.get(uid, "").split())
+            if now != before:
+                changes[uid] = " ".join(sorted(now))
+            kind = _keyword_kind(now - before, now)
+            if kind is None:
+                continue
+            try:
+                outcome = _keyword_report(client, account, folder, uid, kind, spam_folder, uidvalidity, before)
+            except _RETRY_ERRORS:
+                changes.pop(uid, None)
+                raise
+            except Exception as e:
+                logger.error("[%s] Could not report UID %s in %s from its keywords: %s", account["name"], uid, folder, e)
+                outcome = "skipped"
+            reported += outcome == "reported"
+    finally:
+        if uids is None:
+            changes.update({uid: "" for uid in state if uid not in current})
+            changes[0] = "%s %s" % (uidvalidity, max([high, uidnext - 1 if uidnext else 0] + list(current)))
+        database.set_keyword_state(account_id, folder, changes)
+    return reported
+
+
+def keyword_changes(client, account, uids, uidvalidity):
+    """IDLE told the watcher the flags of these UIDs in its folder changed."""
+    if not keyword_reports_on(account) or is_gmail(account):
+        return 0
+    with _account_lock(account["id"]):
+        return check_keywords(client, account, account["folder"], spam_folder_of(account["id"]), uidvalidity, uids=uids)
+
+
+def moved_back(account, row, raw):
+    """A message boxwatchr moved to the spam folder is back in the watched
+    folder: the user moved it, so it is not spam. Returns True when this
+    was reported. Coming back from the Trash folder is not a report."""
+    if not keyword_reports_on(account):
+        return False
+    spam_folder = spam_folder_of(account["id"])
+    history = row_history(row)
+    last = history[-1] if history else {}
+    from_spam = last.get("by") == "boxwatchr" and last.get("action") == "move" and last.get("destination") == spam_folder
+    if not from_spam or spam_folder == trash_folder_of(account["id"]):
+        return False
+    with _account_lock(account["id"]):
+        details = _details(raw)
+        details.update(sender=row["sender"] or details["sender"], subject=row["subject"] or "",
+                       date_received=row["date_received"] or "",
+                       recipients=[r for r in (row["recipients"] or "").split(",") if r])
+        result = report(account, raw, "ham", "keyword", details)
+        if result.get("dry_run"):
+            return False
+        email_id = _record(account, "ham", "keyword", details, raw)
+        _mark_moved(account, email_id or row["id"], "ham", account["folder"])
+    logger.info("[%s] Message %s was moved out of %s by the user, reported as not spam: %s",
+                account["name"], row["message_id"] or row["id"], spam_folder, _summary(result, None))
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -368,8 +609,10 @@ class ReportWatcher:
     def start(self):
         self._thread = threading.Thread(target=self._main, daemon=True, name="reports-%s" % self.account_name)
         self._thread.start()
-        logger.info("[%s] Report folder watcher started (%s)", self.account_name,
-                    ", ".join("%s: %s" % pair for pair in self.folders()))
+        watched = ["%s: %s" % pair for pair in self.folders()]
+        if keyword_reports_on(self.account):
+            watched.append("keywords")
+        logger.info("[%s] Report watcher started (%s)", self.account_name, ", ".join(watched))
 
     def stop(self):
         self._stop_event.set()
@@ -396,7 +639,22 @@ class ReportWatcher:
                     self.last_error = "the not-spam report folder %r is the spam folder" % folder
                 self.reported_count += poll_folder(client, self.account, folder, kind, spam_folder,
                                                    self._stop_event)
+            if keyword_reports_on(self.account) and not self._stop_event.is_set():
+                self._poll_keywords(client, folder_names, spam_folder)
         self.last_poll_at = _now()
+
+    def _poll_keywords(self, client, folder_names, spam_folder):
+        if is_gmail(self.account):
+            if spam_folder in folder_names and spam_folder not in dict(self.folders()).values():
+                self.reported_count += poll_folder(client, self.account, spam_folder, "spam", spam_folder,
+                                                   self._stop_event)
+            return
+        for folder in dict.fromkeys((self.account["folder"], spam_folder)):
+            if self._stop_event.is_set() or folder not in folder_names:
+                continue
+            info = imap.select_folder(client, folder)
+            self.reported_count += check_keywords(client, self.account, folder, spam_folder,
+                                                  info.get(b"UIDVALIDITY"), uidnext=info.get(b"UIDNEXT"))
 
     def _main(self):
         backoff = BACKOFF_MIN
@@ -433,12 +691,12 @@ class ReportWatcher:
 
 def _wanted():
     return {a["id"]: a for a in config.get_all_account_dicts()
-            if a.get("report_spam_folder") or a.get("report_ham_folder")}
+            if a.get("report_spam_folder") or a.get("report_ham_folder") or keyword_reports_on(a)}
 
 
 def sync():
     """Start, stop and restart the report threads to match the accounts:
-    one per enabled account with a report folder. Called with
+    one per enabled account with a report folder or keyword reports. Called with
     watchers.sync. Returns {"started": [...], "stopped": [...]}."""
     actions = {"started": [], "stopped": []}
     with _lock:
@@ -481,6 +739,7 @@ def status():
             "alive": w.is_alive(),
             "state": w.state,
             "folders": dict((kind, folder) for kind, folder in w.folders()),
+            "keywords": keyword_reports_on(w.account),
             "last_error": w.last_error,
             "last_poll_at": w.last_poll_at,
             "reported_count": w.reported_count,

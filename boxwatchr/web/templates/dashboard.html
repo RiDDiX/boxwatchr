@@ -1,137 +1,207 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / Dashboard{% endblock %}
+{% block page_header %}Dashboard{% endblock %}
+{% block page_actions %}
+<nav class="seg" aria-label="Time range">
+    {% for r in ranges %}<a href="?range={{ r }}"{% if r == range_key %} class="active" aria-current="true"{% endif %}>{{ r }}</a>{% endfor %}
+</nav>
+{% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-center gap-3 mb-4 flex-wrap">
-    <h1 class="h4 fw-semibold mb-0 page-title"><i class="bi bi-grid-fill page-title-icon"></i>Dashboard</h1>
-    {% include "_account_switch.html" %}
-</div>
+<div id="dashboard" data-stats-url="{{ stats_url }}">
 
-<div class="row g-3 mb-4">
-    <div class="col-12 col-sm-6 col-lg-3">
-        <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">Total Emails</h2>
-                <div class="stat-value">{{ stats.total }}</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12 col-sm-6 col-lg-3">
-        <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">Trained: Spam{% if stats.trained_from_rspamd %} <span class="small text-secondary fw-normal" title="Bayes learn count reported by rspamd, all accounts">(from rspamd)</span>{% endif %}</h2>
-                <div class="stat-value score-high">{{ stats.spam_caught }}</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12 col-sm-6 col-lg-3">
-        <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">Trained: Ham{% if stats.trained_from_rspamd %} <span class="small text-secondary fw-normal" title="Bayes learn count reported by rspamd, all accounts">(from rspamd)</span>{% endif %}</h2>
-                <div class="stat-value score-low">{{ stats.ham_learned }}</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12 col-sm-6 col-lg-3">
-        <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">Pending</h2>
-                <div class="stat-value score-med">{{ stats.pending }}</div>
-            </div>
-        </div>
-    </div>
-</div>
-
-{% if watcher_cards %}
-<div class="row g-3 mb-4">
-    {% for card in watcher_cards %}
-    {% set w = card.watcher %}
-    <div class="col-12 col-sm-6 col-lg-3">
-        <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">{{ card.name }}</h2>
-                {% if w %}
-                <span class="badge {% if w.alive %}text-bg-success{% else %}text-bg-secondary{% endif %}">{{ w.state or ("running" if w.alive else "stopped") }}</span>
-                <div class="small text-secondary mt-2">last ok: {{ (w.last_ok_at | localtime) or "never" }}</div>
-                {% if w.last_error %}<div class="small text-danger mt-1 text-truncate" title="{{ w.last_error }}">{{ w.last_error }}</div>{% endif %}
-                {% else %}
-                <span class="badge text-bg-secondary">{% if card.enabled %}not running{% else %}disabled{% endif %}</span>
-                {% endif %}
-            </div>
+<div class="kpi-grid mb-3">
+    {% for k in stats.kpis %}
+    <div class="card">
+        <div class="kpi" data-kpi="{{ k.key }}">
+            <div class="kpi-label">{{ k.label }}</div>
+            <div class="kpi-value">{{ "{:,}".format(k.value) if k.value is not none else "-" }}</div>
+            {% if k.delta_pct is not none %}
+            {% set rising = k.delta_pct > 0 %}
+            {% set tone = "" if not k.good or k.delta_pct == 0 else ("good" if (rising and k.good == "up") or (not rising and k.good == "down") else "bad") %}
+            <div class="kpi-delta {{ tone }}" title="previous {{ range_key }}: {{ k.prev }}"><i class="bi {{ 'bi-arrow-up-right' if rising else ('bi-arrow-down-right' if k.delta_pct < 0 else 'bi-dash') }}"></i> {{ "%+d"|format(k.delta_pct) }}% vs previous {{ range_key }}</div>
+            {% elif k.detail %}
+            <div class="kpi-delta">{{ k.detail }}</div>
+            {% elif k.prev is not none %}
+            <div class="kpi-delta">previous {{ range_key }}: {{ k.prev }}</div>
+            {% endif %}
+            {% if sparks[k.key] %}
+            <div class="spark" aria-hidden="true">{% for h in sparks[k.key] %}<span style="height: {{ h }}%"></span>{% endfor %}</div>
+            {% endif %}
         </div>
     </div>
     {% endfor %}
 </div>
-{% endif %}
 
-<div class="row g-4">
-    <div class="col-12 col-md-6">
+<div class="row g-3 mb-3">
+    <div class="col-12 col-xl-8">
         <div class="card h-100">
-            <div class="card-body">
-                <h2 class="card-subtitle">Spam Score Distribution</h2>
-                {% set bucket_total = stats.score_buckets.values()|sum %}
-                {% if bucket_total > 0 %}
-                <div class="table-responsive">
-                <table class="table table-sm mb-0">
-                    <thead>
-                        <tr>
-                            <th>Range</th>
-                            <th>Count</th>
-                            <th>Share</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {% for label, count in stats.score_buckets.items() %}
-                        <tr>
-                            <td>{{ label }}</td>
-                            <td>{{ count }}</td>
-                            <td>
-                                <div class="d-flex align-items-center gap-2">
-                                    <div class="progress flex-grow-1 score-progress">
-                                        <div class="progress-bar" style="width: {{ (count / bucket_total * 100)|int }}%"></div>
-                                    </div>
-                                    <span class="text-secondary small">{{ "%.0f"|format(count / bucket_total * 100) }}%</span>
-                                </div>
-                            </td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
+            <div class="card-header">
+                <h2 class="card-title-sm">Mail volume</h2>
+                <div class="legend">
+                    <span><i style="--sw: var(--chart-2)"></i>spam</span>
+                    <span><i style="--sw: var(--chart-3)"></i>ham</span>
+                    <span><i style="--sw: var(--chart-5)"></i>shadow</span>
+                    <span><i style="--sw: var(--chart-7)"></i>pending / other</span>
                 </div>
-                {% else %}
-                <p class="text-secondary small mb-0">No data yet.</p>
-                {% endif %}
+            </div>
+            <div class="card-body">
+                <div class="chart-box">
+                    <canvas id="volume-chart" hidden aria-label="Mail volume per {{ stats.unit }}"></canvas>
+                    <p class="chart-fallback mb-0">{{ stats.kpis[0].value }} message(s) in the last {{ range_key }}: {{ stats.kpis[1].value }} spam, {{ stats.kpis[2].value }} ham.</p>
+                </div>
             </div>
         </div>
     </div>
-    <div class="col-12 col-md-6">
+    <div class="col-12 col-xl-4">
         <div class="card h-100">
+            <div class="card-header"><h2 class="card-title-sm">Actions taken</h2></div>
             <div class="card-body">
-                <h2 class="card-subtitle">Rules Matched</h2>
-                {% if stats.rule_counts %}
-                <div class="table-responsive">
-                <table class="table table-sm mb-0">
-                    <thead>
-                        <tr>
-                            <th>Rule</th>
-                            <th>Count</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {% for name, count in stats.rule_counts %}
-                        <tr>
-                            <td>{{ name }}</td>
-                            <td>{{ count }}</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
+                <div class="chart-box-sm">
+                    <canvas id="actions-chart" hidden aria-label="Actions taken"></canvas>
+                    <div class="chart-fallback">{% if not stats.actions %}No mail processed in this range.{% endif %}</div>
                 </div>
-                {% else %}
-                <p class="text-secondary small mb-0">No rules have matched yet.</p>
+                {% if stats.actions %}
+                <ul class="rank-list mt-3">
+                    {% for a in stats.actions %}
+                    <li><span><i class="d-inline-block rounded-1 me-2 legend-swatch" style="--sw: var(--chart-{{ a.color }})"></i>{{ a.label }}</span><span class="num">{{ a.count }}</span></li>
+                    {% endfor %}
+                </ul>
                 {% endif %}
             </div>
         </div>
     </div>
 </div>
+
+<div class="row g-3 mb-3">
+    <div class="col-12 col-lg-5">
+        <div class="card h-100">
+            <div class="card-header"><h2 class="card-title-sm">Spam score distribution</h2></div>
+            <div class="card-body">
+                {% if stats.scores|sum(attribute="count") %}
+                <div class="histo" role="img" aria-label="Messages per score range">
+                    {% for s in stats.scores %}
+                    <div class="histo-col">
+                        <div class="histo-count">{{ s.count }}</div>
+                        <div class="histo-bar" style="height: {{ (s.count * 100 / score_top)|round|int }}%; --bar: var({{ '--chart-3' if loop.index0 < 2 else ('--chart-4' if loop.index0 < 4 else '--chart-2') }})"></div>
+                        <div class="histo-label">{{ s.label }}</div>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <div class="empty"><i class="bi bi-bar-chart"></i>No scored mail in this range.</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-7">
+        <div class="card h-100">
+            <div class="card-header">
+                <h2 class="card-title-sm">Top in this range</h2>
+                <ul class="nav nav-pills nav-sm small" role="tablist">
+                    <li class="nav-item" role="presentation"><button class="nav-link py-1 px-2 active" data-bs-toggle="tab" data-bs-target="#top-rules" type="button" role="tab" aria-controls="top-rules" aria-selected="true">Rules</button></li>
+                    <li class="nav-item" role="presentation"><button class="nav-link py-1 px-2" data-bs-toggle="tab" data-bs-target="#top-symbols" type="button" role="tab" aria-controls="top-symbols" aria-selected="false">Symbols</button></li>
+                    <li class="nav-item" role="presentation"><button class="nav-link py-1 px-2" data-bs-toggle="tab" data-bs-target="#top-domains" type="button" role="tab" aria-controls="top-domains" aria-selected="false">Domains</button></li>
+                </ul>
+            </div>
+            <div class="card-body tab-content">
+                {% for pane, items, empty, hint in [
+                    ("top-rules", stats.top_rules, "No rules have matched in this range.", "rule matches"),
+                    ("top-symbols", stats.top_symbols, "No spam with rspamd symbols in this range.", "rspamd symbols on spam"),
+                    ("top-domains", stats.top_domains, "No spam senders in this range.", "sender domains of spam"),
+                ] %}
+                <div class="tab-pane fade{% if loop.first %} show active{% endif %}" id="{{ pane }}" role="tabpanel">
+                    {% if items %}
+                    {% set top = items[0].count or 1 %}
+                    <ul class="rank-list">
+                        {% for item in items %}
+                        <li><span class="rank-fill" style="width: {{ (item.count * 100 / top)|round|int }}%"></span><span>{{ item.name }}</span><span class="num">{{ item.count }}</span></li>
+                        {% endfor %}
+                    </ul>
+                    <p class="small text-secondary mt-2 mb-0">Most frequent {{ hint }}, last {{ range_key }}.</p>
+                    {% else %}
+                    <div class="empty"><i class="bi bi-list-ol"></i>{{ empty }}</div>
+                    {% endif %}
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-12 col-lg-5">
+        <div class="card h-100">
+            <div class="card-header"><h2 class="card-title-sm">Status</h2></div>
+            <div class="card-body">
+                {% set st = stats.status %}
+                <table class="table table-sm status-table">
+                    <tbody>
+                        {% for a in st.accounts %}
+                        <tr>
+                            <td class="detail-label"><span class="status-dot {{ 'off' if not a.enabled else ('ok' if a.alive and not a.last_error else ('err' if a.last_error else 'warn')) }} me-2"></span>{{ a.name }}</td>
+                            <td>
+                                <span class="badge {{ 'text-bg-success' if a.alive else 'text-bg-secondary' }}">{{ a.state }}</span>
+                                {% if a.shadow %}<span class="badge text-bg-violet">shadow</span>{% endif %}
+                                {% if a.reports %}<span class="badge text-bg-info" title="report folder watcher">reports: {{ a.reports }}</span>{% endif %}
+                                <div class="small text-secondary">last ok {{ (a.last_ok_at | localtime) or "never" }}</div>
+                                {% if a.last_error %}<div class="small text-danger text-truncate" title="{{ a.last_error }}">{{ a.last_error }}</div>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr><td class="detail-label">rspamd</td><td>{% if st.rspamd %}<span class="badge text-bg-success">reachable</span>{% else %}<span class="badge text-bg-danger">not reachable</span>{% endif %}</td></tr>
+                        <tr><td class="detail-label">DNS resolver</td><td>{% if st.dns %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set DNS_FORWARDERS in .env, see the README</span>{% endif %}</td></tr>
+                        <tr>
+                            <td class="detail-label">Bayes</td>
+                            <td>
+                                {% if st.bayes %}
+                                <span class="badge {{ 'text-bg-success' if st.bayes.ready else 'text-bg-warning' }}">{{ "active" if st.bayes.ready else "still learning" }}</span>
+                                <span class="small text-secondary ms-1">{{ st.bayes.spam }} spam / {{ st.bayes.ham }} ham, needs {{ st.bayes.min_learns }} of each</span>
+                                {% else %}<span class="text-secondary small">unknown (rspamd not reachable)</span>{% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="detail-label">Feeds</td>
+                            <td>
+                                {% if st.feeds %}
+                                {% set waiting = st.feeds|selectattr("fetched", "false")|selectattr("ok")|list|length %}
+                                <span class="badge {{ 'text-bg-success' if not st.feeds_failing else 'text-bg-warning' }}">{{ st.feeds|length - st.feeds_failing - waiting }} of {{ st.feeds|length }} loaded</span>
+                                {% if waiting %}<span class="badge text-bg-secondary">{{ waiting }} not fetched yet</span>{% endif %}
+                                {% for f in st.feeds if not f.ok %}<div class="small text-warning text-truncate" title="{{ f.status }}">{{ f.name }}: {{ f.status }}</div>{% endfor %}
+                                {% else %}<span class="text-secondary small">none enabled</span>{% endif %}
+                                <a href="/blocklists" class="small ms-1">feeds</a>
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="detail-label">Jobs</td>
+                            <td>
+                                {% for j in st.jobs %}<div class="small"><span class="badge text-bg-info">{{ j.status }}</span> {{ j.kind }}{% if j.total %} {{ j.progress }}/{{ j.total }}{% endif %}</div>{% else %}<span class="text-secondary small">idle</span>{% endfor %}
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-lg-7">
+        <div class="card h-100">
+            <div class="card-header">
+                <h2 class="card-title-sm">Recent activity</h2>
+                <a href="/activity" class="small">all activity</a>
+            </div>
+            <div class="card-body pt-1">
+                {% include "_activity.html" %}
+            </div>
+        </div>
+    </div>
+</div>
+</div>
+{% include "_drawer.html" %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='vendor/chartjs/chart.umd.min.js') }}"></script>
+<script src="{{ url_for('static', filename='scripts/charts.js') }}"></script>
+<script src="{{ url_for('static', filename='scripts/dashboard.js') }}"></script>
+<script src="{{ url_for('static', filename='scripts/drawer.js') }}"></script>
 {% endblock %}

@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import support
 from boxwatchr import database, notes, rules
@@ -325,6 +326,81 @@ class ListFlagTests(unittest.TestCase):
         flags = rules.build_list_flags("acct", "x@bad.example")
         self.assertTrue(flags["sender_domain_in_allowlist"])
         self.assertTrue(flags["sender_domain_in_blocklist"])
+
+
+class DetectFieldTests(unittest.TestCase):
+    def tearDown(self):
+        rules._detect_fields = None
+        with rules._rules_lock:
+            rules._rules.clear()
+
+    def rule(self, field, operator, value, shadow=False):
+        rule = rules.validate_rule({"name": field, "conditions": [{"field": field, "operator": operator, "value": value}],
+                                    "actions": [{"type": "flag"}]})
+        if rule is not None:
+            rule["shadow"] = shadow
+        return rule
+
+    def test_fields_are_registered_by_kind(self):
+        fields = rules.detect_fields()
+        self.assertEqual(fields["sender_is_new"][0], "bool")
+        self.assertEqual(fields["domain_age_days"][0], "number")
+        self.assertEqual(fields["auth_dmarc"][0], "text")
+        self.assertIsNotNone(self.rule("sender_is_new", "equals", True))
+        self.assertIsNone(self.rule("sender_is_new", "contains", "true"))
+        self.assertIsNotNone(self.rule("domain_age_days", "less_than", 30))
+        self.assertIsNone(self.rule("domain_age_days", "equals", "30"))
+        self.assertIsNone(self.rule("domain_age_days", "less_than", "soon"))
+        self.assertIsNotNone(self.rule("auth_dmarc", "contains_any", "fail|none"))
+        self.assertIsNone(self.rule("no_such_field", "equals", "x"))
+
+    def test_fallback_list_without_the_package(self):
+        rules._detect_fields = None
+        from boxwatchr import detect
+        with mock.patch.object(detect, "rule_fields", side_effect=RuntimeError("half done")), \
+                self.assertLogs(rules.logger, "WARNING"):
+            fields = rules.detect_fields()
+        self.assertEqual(set(fields), {name for name, _kind, _label in rules.DETECT_FIELDS_FALLBACK})
+        self.assertEqual(rules._field_map([{"name": "x", "kind": "bool"}, ("y", "nope"), ("z", "text", "Zed")]),
+                         {"x": ("bool", "x"), "z": ("text", "Zed")})
+
+    def test_matching_extra_fields(self):
+        extra = {"sender_is_new": True, "domain_age_days": 3, "sender_first_seen_days": -1,
+                 "auth_dmarc": "FAIL", "qr_code_host": ["a.example", "b.example"]}
+        check = lambda *args: rules.check_rule(self.rule(*args), EMAIL, extra_fields=extra)  # noqa: E731
+        self.assertTrue(check("sender_is_new", "equals", "true"))
+        self.assertFalse(check("domain_is_new", "equals", "true"))
+        self.assertTrue(check("domain_is_new", "equals", "false"))
+        self.assertTrue(check("domain_age_days", "less_than", "30"))
+        self.assertFalse(check("domain_age_days", "greater_than", "30"))
+        # -1 is unknown, missing is unknown: neither matches a number.
+        self.assertFalse(check("sender_first_seen_days", "less_than", "5"))
+        self.assertFalse(check("sender_message_count", "less_than", "5"))
+        self.assertTrue(check("auth_dmarc", "equals", "fail"))
+        self.assertTrue(check("auth_spf", "is_empty", "true"))
+        self.assertTrue(check("qr_code_host", "equals", "b.example"))
+        self.assertFalse(check("qr_code_host", "not_contains", "b.ex"))
+        self.assertFalse(rules.check_rule(self.rule("sender_is_new", "equals", "true"), EMAIL))
+
+    def test_shadow_rules_are_skipped_on_request(self):
+        shadow = make_rule("Shadow", SUBJECT_HELLO, [{"type": "move", "destination": "Junk"}])
+        shadow["shadow"] = True
+        live = make_rule("Live", SUBJECT_HELLO, [{"type": "flag"}])
+        rules._rules["acct"] = [shadow, live]
+        self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Shadow"])
+        self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct", skip_shadow=True)], ["Live"])
+
+    def test_load_rules_reads_shadow(self):
+        support.fresh_db()
+        support.add_account("acct")
+        conditions = json.dumps([{"field": "sender_is_new", "operator": "equals", "value": "true"}])
+        rule_id = database.insert_rule("acct", "New", "all", conditions, json.dumps([{"type": "flag"}]), shadow=1)
+        [rule] = rules.load_rules("acct")
+        self.assertTrue(rule["shadow"])
+        database.update_rule(rule_id, "New", "all", conditions, json.dumps([{"type": "flag"}]))
+        self.assertTrue(rules.load_rules("acct")[0]["shadow"])
+        database.update_rule(rule_id, "New", "all", conditions, json.dumps([{"type": "flag"}]), shadow=False)
+        self.assertFalse(rules.load_rules("acct")[0]["shadow"])
 
 
 class HeaderTests(unittest.TestCase):

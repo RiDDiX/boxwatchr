@@ -1,0 +1,23 @@
+{% if activity %}
+<ul class="activity">
+    {% for a in activity %}
+    <li>
+        <span class="a-icon {{ a.tone }}"><i class="bi {{ a.icon }}"></i></span>
+        <div class="a-text">
+            {% if a.kind == "audit" %}
+            <div><span class="fw-semibold">{{ a.title|replace("_", " ") }}</span>{% if a.detail %} <span class="text-secondary">{{ a.detail }}</span>{% endif %}</div>
+            {% else %}
+            <div>{{ a.detail }}</div>
+            {% endif %}
+            <div class="a-meta">
+                {{ a.t | localtime }}
+                {% if a.kind == "audit" %} &middot; by {{ a.actor or "system" }}{% else %} &middot; {{ a.kind }} in {{ a.title }}{% endif %}
+                {% if a.email_id %} &middot; <a href="/emails/{{ a.email_id }}" data-drawer data-drawer-title="Email">email</a>{% endif %}
+            </div>
+        </div>
+    </li>
+    {% endfor %}
+</ul>
+{% else %}
+<div class="empty"><i class="bi bi-activity"></i>Nothing has happened yet.</div>
+{% endif %}

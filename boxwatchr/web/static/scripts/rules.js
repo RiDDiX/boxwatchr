@@ -94,3 +94,78 @@ document.addEventListener("DOMContentLoaded", function() {
         });
     }
 });
+
+// Drag ordering: grab a rule by its handle, drop it above or below another.
+document.addEventListener("DOMContentLoaded", function() {
+    var list = document.getElementById("rule-list");
+    var form = document.getElementById("reorder-form");
+    if (!list || !form) return;
+    var dragged = null;
+
+    function cards() {
+        return Array.prototype.slice.call(list.querySelectorAll(".rule-row"));
+    }
+
+    function clearMarks() {
+        cards().forEach(function(card) { card.classList.remove("drop-before", "drop-after"); });
+    }
+
+    function save() {
+        var data = new FormData(form);
+        cards().forEach(function(card) { data.append("rule_id", card.dataset.ruleId); });
+        fetch(form.action, {
+            method: "POST",
+            body: data,
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+        }).then(function(r) {
+            if (!r.ok) throw new Error(String(r.status));
+            if (window.bwToast) window.bwToast("Rule order saved.", "success");
+            // Numbers and the up/down buttons follow the new order after a reload.
+            setTimeout(function() { window.location.reload(); }, 600);
+        }).catch(function() {
+            if (window.bwToast) window.bwToast("Could not save the new order. Reload the page and try again.", "danger");
+        });
+    }
+
+    list.addEventListener("mousedown", function(e) {
+        var handle = e.target.closest(".drag-handle");
+        if (handle) handle.closest(".rule-row").setAttribute("draggable", "true");
+    });
+
+    list.addEventListener("dragstart", function(e) {
+        dragged = e.target.closest(".rule-row");
+        if (!dragged) return;
+        dragged.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", dragged.dataset.ruleId);
+    });
+
+    list.addEventListener("dragover", function(e) {
+        var over = e.target.closest(".rule-row");
+        if (!dragged || !over || over === dragged) return;
+        e.preventDefault();
+        clearMarks();
+        var box = over.getBoundingClientRect();
+        over.classList.add(e.clientY < box.top + box.height / 2 ? "drop-before" : "drop-after");
+    });
+
+    list.addEventListener("drop", function(e) {
+        var over = e.target.closest(".rule-row");
+        if (!dragged || !over || over === dragged) return;
+        e.preventDefault();
+        var before = over.classList.contains("drop-before");
+        clearMarks();
+        list.insertBefore(dragged, before ? over : over.nextSibling);
+        save();
+    });
+
+    list.addEventListener("dragend", function() {
+        if (dragged) {
+            dragged.classList.remove("dragging");
+            dragged.removeAttribute("draggable");
+        }
+        dragged = null;
+        clearMarks();
+    });
+});

@@ -5,6 +5,8 @@ Adds two entries to the message list's context menu in Thunderbird 115 and later
 - **boxwatchr: report as spam**
 - **boxwatchr: report as not spam**
 
+You don't need this add-on to report. When you mark a message as junk or not junk in Thunderbird or any other mail client, boxwatchr picks it up from the `$Junk` and `$NotJunk` keywords the client sets and from messages moved out of the spam folder back to the inbox (on Gmail, from moves into and out of Spam), and reports it the same way, except that such reports never change the block and allow lists. Not junk only counts for mail that was junk before. Each account has a setting for this, on for new accounts and off for accounts from before 2.4.0. The add-on is still handy for a client that does neither, or to report a message without marking or moving it.
+
 Each selected message is sent as-is to boxwatchr's `/api/report` with your API token. boxwatchr trains rspamd with it, adds the sender to the account's block or allow list (if the account has "Add reported senders to lists" on) and moves the message on the server when it finds it by its Message-ID: reported spam from the watched folder to the spam folder, reported not-spam from the spam folder back to the watched folder. Thunderbird itself doesn't move anything; the move shows up on the next folder sync. A notification says how many messages were reported and why any failed.
 
 ## Install

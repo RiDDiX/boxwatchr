@@ -1,0 +1,131 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Newsletters{% endblock %}
+{% block page_header %}Newsletters{% endblock %}
+
+{% block content %}
+<p class="text-secondary small mb-3">
+    Mail with List-Id, List-Unsubscribe or bulk headers, grouped by list and sender. Unsubscribe uses the one-click
+    link (RFC 8058) when the sender offers it, otherwise it mails the unsubscribe address through the SMTP settings.
+</p>
+
+<div class="d-flex flex-wrap gap-2 align-items-end mb-3">
+    <form method="get" class="d-flex flex-wrap gap-2 align-items-end">
+        <div>
+            <label class="form-label small" for="nl-q">Search</label>
+            <input type="search" id="nl-q" name="q" value="{{ q }}" class="form-control form-control-sm">
+        </div>
+        <div>
+            <label class="form-label small" for="nl-status">Status</label>
+            <select id="nl-status" name="status" class="form-select form-select-sm">
+                <option value="">All</option>
+                {% for s, n in counts.items() %}<option value="{{ s }}"{% if s == status %} selected{% endif %}>{{ s }} ({{ n }})</option>{% endfor %}
+            </select>
+        </div>
+        <button type="submit" class="btn btn-sm btn-outline-secondary">Filter</button>
+    </form>
+</div>
+
+{% if preview %}
+<div class="card mb-3 border-warning">
+    <div class="card-body">
+        <h2 class="card-subtitle">Cleanup preview</h2>
+        <p class="small mb-2">{{ preview.matched }} message(s), {{ '%.1f' % (preview.bytes / 1048576) }} MB, would move to <code>{{ preview.trash_folder }}</code>. Nothing has been moved yet.</p>
+        {% if preview.newsletters %}
+        <div class="table-responsive mb-3">
+            <table class="table table-sm mb-0">
+                <thead class="text-secondary small"><tr><th>Sender</th><th>List</th><th class="text-end">Messages</th><th class="text-end">MB</th></tr></thead>
+                <tbody>
+                    {% for n in preview.newsletters %}<tr><td class="small text-break">{{ n.sender }}</td><td class="small text-break">{{ n.list_id }}</td><td class="text-end">{{ n.count }}</td><td class="text-end">{{ '%.1f' % (n.bytes / 1048576) }}</td></tr>{% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+        {% if preview.matched %}
+        <form method="post" action="/newsletters/cleanup" class="d-flex flex-wrap gap-3 align-items-center">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+            <input type="hidden" name="mode" value="apply">
+            <input type="hidden" name="older_than_days" value="{{ params.older_than_days }}">
+            <input type="hidden" name="keep_latest_n" value="{{ params.keep_latest_n }}">
+            {% for list_id, sender in params.only %}<input type="hidden" name="only" value="{{ list_id }}&#9;{{ sender }}">{% endfor %}
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="confirm" value="1" id="nl-confirm">
+                <label class="form-check-label small" for="nl-confirm">Move these {{ preview.matched }} message(s) to Trash</label>
+            </div>
+            <button type="submit" class="btn btn-sm btn-warning">Run cleanup</button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+<form method="post" action="/newsletters/cleanup" id="cleanup-form">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+    <input type="hidden" name="mode" value="preview">
+    <div class="card mb-3">
+        <div class="card-body d-flex flex-wrap gap-2 align-items-end">
+            <h2 class="card-subtitle w-100 mb-1">Clean up old issues</h2>
+            <div>
+                <label class="form-label small" for="nl-older">Older than (days)</label>
+                <input type="number" id="nl-older" name="older_than_days" value="{{ params.older_than_days }}" min="0" class="form-control form-control-sm">
+            </div>
+            <div>
+                <label class="form-label small" for="nl-keep">Keep the newest per newsletter</label>
+                <input type="number" id="nl-keep" name="keep_latest_n" value="{{ params.keep_latest_n }}" min="0" class="form-control form-control-sm">
+            </div>
+            <button type="submit" class="btn btn-sm btn-outline-primary">Preview</button>
+            <span class="small text-secondary">Only the newsletters ticked below, or all of them when none is ticked. Messages go to Trash, nothing is expunged.</span>
+        </div>
+    </div>
+</form>
+
+    {% if rows %}
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead class="text-secondary small">
+                <tr>
+                    <th><input type="checkbox" class="form-check-input" data-select-all aria-label="Select all"></th>
+                    <th>Sender</th>
+                    <th>List</th>
+                    <th class="text-end">Messages</th>
+                    <th class="text-end">Unread</th>
+                    <th>Last seen</th>
+                    <th>Status</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in rows %}
+                <tr>
+                    <td><input type="checkbox" class="form-check-input" name="only" form="cleanup-form" value="{{ r.list_id }}&#9;{{ r.sender }}" data-row-check aria-label="Select"></td>
+                    <td class="text-break"><div>{{ r.name or r.sender }}</div>{% if r.name %}<div class="small text-secondary">{{ r.sender }}</div>{% endif %}</td>
+                    <td class="small text-break">{{ r.list_id }}</td>
+                    <td class="text-end">{{ r.count }}</td>
+                    <td class="text-end">{{ r.unread }}</td>
+                    <td class="small text-nowrap">{{ r.last_seen | localtime }}</td>
+                    <td><span class="badge text-bg-{{ {'unsubscribed': 'success', 'requested': 'info', 'blocked': 'dark', 'failed': 'danger'}.get(r.status, 'secondary') }}">{{ r.status }}</span>
+                        {% if r.one_click %}<span class="badge text-bg-light" title="RFC 8058 one-click">1-click</span>{% endif %}</td>
+                    <td class="text-end text-nowrap">
+                        <form method="post" action="/newsletters/unsubscribe" class="d-inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+                            <input type="hidden" name="list_id" value="{{ r.list_id }}">
+                            <input type="hidden" name="sender" value="{{ r.sender }}">
+                            {% if r.unsubscribe_http or r.unsubscribe_mailto %}
+                            <button type="submit" class="btn btn-sm btn-outline-secondary">Unsubscribe</button>
+                            {% endif %}
+                            {% if r.status != 'blocked' %}
+                            <button type="submit" name="block" value="1" class="btn btn-sm btn-outline-danger">{{ 'Unsubscribe + block' if r.unsubscribe_http or r.unsubscribe_mailto else 'Block' }}</button>
+                            {% endif %}
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="text-center text-secondary py-5">No newsletters seen yet{% if q or status %} for these filters{% endif %}.</div>
+    {% endif %}
+{% endblock %}

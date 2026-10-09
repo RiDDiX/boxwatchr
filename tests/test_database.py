@@ -100,8 +100,8 @@ class MigrationTests(unittest.TestCase):
 
         fresh = schema_of(fresh_path)
         migrated = schema_of(migrated_path)
-        self.assertEqual(fresh[3], 8)
-        self.assertEqual(migrated[3], 8)
+        self.assertEqual(fresh[3], 9)
+        self.assertEqual(migrated[3], 9)
         self.assertEqual(fresh[0], migrated[0])
         self.assertEqual(fresh[1], migrated[1])
         self.assertEqual(fresh[2], migrated[2])
@@ -121,6 +121,52 @@ class MigrationTests(unittest.TestCase):
         for column in ("report_spam_folder", "report_ham_folder", "report_blocklist", "api_token_hash", "api_token_hint"):
             self.assertIn(column, fresh[1]["accounts"])
         self.assertEqual(set(fresh[1]["report_state"]), {"account_id", "folder", "uidvalidity", "last_uid"})
+        for column in ("reported_at", "released_at", "quarantined_at", "quarantine_folder", "origin_folder", "shadow",
+                       "enrich", "url_hosts", "attachment_hashes", "list_id", "is_newsletter", "is_spam", "rescanned_at"):
+            self.assertIn(column, fresh[1]["emails"])
+        self.assertIn("shadow", fresh[1]["rules"])
+        for column in ("shadow", "max_moves_per_run", "trash_first", "auth_type", "oauth_provider", "oauth_tokens",
+                       "sent_folder", "trash_folder", "keyword_reports", "own_domains", "authserv_id"):
+            self.assertIn(column, fresh[1]["accounts"])
+        self.assertEqual(fresh[1]["accounts"]["max_moves_per_run"][2], "200")
+        self.assertEqual(fresh[1]["accounts"]["auth_type"][2], "'password'")
+        self.assertEqual(fresh[1]["accounts"]["keyword_reports"][2], "1")
+        # New accounts learn from junk keywords; accounts from before 2.4.0 opt in.
+        conn = sqlite3.connect(migrated_path)
+        try:
+            self.assertEqual(conn.execute("SELECT keyword_reports FROM accounts WHERE id = 'a1'").fetchone()[0], 0)
+        finally:
+            conn.close()
+        database.DB_PATH = fresh_path
+        support.add_account("new")
+        self.assertEqual(database.get_account("new")["keyword_reports"], 1)
+        database.DB_PATH = migrated_path
+        expected = {
+            "audit": {"id", "at", "account_id", "email_id", "actor", "action", "reason", "details"},
+            "senders": {"account_id", "address", "domain", "display_names", "first_seen", "last_seen", "count",
+                        "spam_count", "last_ip"},
+            "trusted_senders": {"account_id", "address", "domain", "display_name", "source", "added_at"},
+            "sent_index": {"account_id", "message_id", "sent_at", "recipients"},
+            "domain_age": {"domain", "registered_at", "checked_at", "source", "error"},
+            "hash_lookups": {"sha256", "verdict", "source", "detail", "checked_at"},
+            "jobs": {"id", "kind", "account_id", "params", "status", "progress", "total", "result", "error",
+                     "created_at", "started_at", "finished_at"},
+            "notifications": {"id", "kind", "name", "config", "events", "enabled", "last_sent_at", "last_error"},
+            "sessions": {"id", "created_at", "last_seen_at", "ip", "user_agent", "revoked"},
+            "api_tokens": {"id", "account_id", "name", "scope", "token_hash", "hint", "created_at", "last_used_at",
+                           "revoked"},
+            "newsletter_senders": {"account_id", "list_id", "sender", "name", "count", "unread", "last_seen",
+                                   "unsubscribe_http", "unsubscribe_mailto", "one_click", "status"},
+            "keyword_state": {"account_id", "folder", "uid", "keywords"},
+        }
+        for table, columns in expected.items():
+            self.assertEqual(set(fresh[1][table]), columns, table)
+        self.assertEqual(fresh[2]["idx_emails_processed_at"], ["processed_at"])
+        self.assertEqual(fresh[2]["idx_emails_account_processed_at"], ["account_id", "processed_at"])
+        self.assertEqual(fresh[2]["idx_emails_quarantined"], ["account_id", "quarantined_at"])
+        self.assertEqual(fresh[2]["idx_emails_list_id"], ["account_id", "list_id"])
+        self.assertEqual(fresh[2]["idx_audit_account_at"], ["account_id", "at"])
+        self.assertEqual(fresh[2]["idx_senders_domain"], ["account_id", "domain"])
 
         def builtin_rows(path):
             conn = sqlite3.connect(path)
@@ -228,6 +274,30 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(database.baseline_done("a2", "INBOX"))
         database.mark_baseline_done("a2", "INBOX")
         self.assertTrue(database.baseline_done("a2", "INBOX"))
+
+    def test_v9_moves_report_tokens_into_api_tokens(self):
+        path = self.make_v1()
+        database.DB_PATH = path
+        with database._db() as conn:
+            for version, migrate in database._MIGRATIONS:
+                if version <= 8:
+                    with database._transaction(conn):
+                        migrate(conn)
+                        database._set_version(conn, version)
+            conn.execute("UPDATE accounts SET api_token_hash = ?, api_token_hint = 'abcd' WHERE id = 'a1'",
+                         (database._token_hash("old-token-abcd"),))
+            conn.commit()
+        database.initialize()
+        with database._db() as conn:
+            rows = conn.execute("SELECT * FROM api_tokens").fetchall()
+            # A second run adds nothing.
+            with database._transaction(conn):
+                self.assertEqual(database._migrate_api_tokens(conn), 0)
+                database._apply_v9(conn)
+        [row] = rows
+        self.assertEqual((row["account_id"], row["scope"], row["hint"], row["revoked"]), ("a1", "report", "abcd", 0))
+        self.assertEqual(database.find_account_by_token("old-token-abcd")["id"], "a1")
+        self.assertEqual(len(database.get_api_tokens()), 1)
 
     def test_failed_step_rolls_back(self):
         path = self.make_v1()
@@ -547,8 +617,22 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(database.find_account_by_token("secret-token-1234")["id"], "acct")
         self.assertIsNone(database.find_account_by_token("secret-token-123"))
         self.assertIsNone(database.find_account_by_token(""))
+        # A report token made on the security page survives a new one from the account page.
+        other_id = database.add_api_token("thunderbird-token-5678", scope="report", name="Thunderbird",
+                                          account_id="acct")
         database.set_api_token("acct", None)
         self.assertIsNone(database.find_account_by_token("secret-token-1234"))
+        self.assertIsNone(database.get_account("acct")["api_token_hint"])
+        self.assertEqual(database.find_api_token("thunderbird-token-5678", scope="report")["id"], other_id)
+        database.revoke_api_token(other_id)
+
+        # Other scopes never pass as a report token.
+        token_id = database.add_api_token("read-token-9999", scope="read", name="Stats")
+        self.assertIsNone(database.find_account_by_token("read-token-9999"))
+        self.assertEqual(database.find_api_token("read-token-9999", scope="read")["id"], token_id)
+        self.assertIsNotNone(database.find_api_token("read-token-9999")["last_used_at"])
+        database.revoke_api_token(token_id)
+        self.assertIsNone(database.find_api_token("read-token-9999"))
 
         self.assertIsNone(config.account_dict(database.get_account("acct"))["report_spam_folder"] or None)
         database.set_account_report_settings("acct", "Report", "", False)
@@ -562,6 +646,47 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(database.get_report_state("acct", "Report"), (5, 12))
         database.delete_account("acct")
         self.assertIsNone(database.get_report_state("acct", "Report"))
+
+    def test_v9_helpers(self):
+        email_id = queue_email("acct", 1, sender="Bob@Bad.example", subject="Win a prize", enrich={"sender_is_new": True},
+                               url_hosts=["evil.example"], attachment_hashes=["ab" * 32], list_id="news.example",
+                               is_newsletter=1, quarantined_at=support.now(), quarantine_folder="Junk",
+                               origin_folder="INBOX", shadow=1)
+        database._flush()
+        row = database.get_email(email_id)
+        self.assertEqual(json.loads(row["enrich"]), {"sender_is_new": True})
+        self.assertEqual((row["list_id"], row["is_newsletter"], row["shadow"]), ("news.example", 1, 1))
+        self.assertEqual([r["id"] for r in database.get_quarantined("acct", query="PRIZE")], [email_id])
+        self.assertEqual(database.get_quarantined("acct", folder="Spam"), [])
+        for criteria in ({"domain": "bad.example"}, {"domain": "@BAD.example"}, {"url_host": "evil.example"},
+                         {"sha256": "AB" * 32}, {"subject": "prize", "sender": "bob@bad.example"}):
+            self.assertEqual([r["id"] for r in database.find_campaign_emails(**criteria)], [email_id], criteria)
+        self.assertEqual(database.find_campaign_emails(domain="ad.example"), [])
+        self.assertEqual(database.find_campaign_emails(), [])
+
+        database.update_email_fields(email_id, quarantined_at=None, released_at="2026-01-01 00:00:00",
+                                     history=[{"action": "release"}])
+        row = database.get_email(email_id)
+        self.assertIsNone(row["quarantined_at"])
+        self.assertEqual(json.loads(row["history"]), [{"action": "release"}])
+        with self.assertRaises(ValueError):
+            database.update_email_fields(email_id, sender="x")
+
+        database.set_keyword_state("acct", "INBOX", {0: "7 10", 3: "$Junk"})
+        database.set_keyword_state("acct", "INBOX", {3: "", 4: "$NotJunk"})
+        self.assertEqual(database.get_keyword_state("acct", "INBOX"), {0: "7 10", 4: "$NotJunk"})
+        database.set_keyword_state("acct", "INBOX", {0: "8 1"}, replace=True)
+        self.assertEqual(database.get_keyword_state("acct", "INBOX"), {0: "8 1"})
+
+        job_id = database.insert_job("rescan", "acct", {"mode": "dry_run"})
+        database.update_job(job_id, status="running", result={"would": []})
+        self.assertEqual(database.requeue_interrupted_jobs(), 1)
+        self.assertEqual(database.get_job(job_id)["status"], "queued")
+        self.assertEqual([j["id"] for j in database.get_jobs(statuses=["queued"])], [job_id])
+
+        database.delete_account("acct")
+        self.assertEqual(database.get_keyword_state("acct", "INBOX"), {})
+        self.assertIsNone(database.get_job(job_id))
 
     def test_delete_account_clears_folder_state(self):
         database.record_uidvalidity("acct", "INBOX", 42)
@@ -602,6 +727,38 @@ class CryptoTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.crypto._KEY_PATH))
         with self.assertRaises(RuntimeError):
             self.crypto.encrypt_password("new")
+
+    def test_any_stored_secret_keeps_the_key(self):
+        from boxwatchr import config
+
+        def execute(sql, params):
+            with database.db_connection() as conn:
+                conn.execute(sql, params)
+                conn.commit()
+
+        def oauth(token):
+            support.add_account("o")
+            execute("UPDATE accounts SET oauth_tokens = ? WHERE id = 'o'", (token,))
+
+        cases = {
+            "setting": lambda token: database.set_config("smtp_password", token),
+            "oauth": oauth,
+            "channel": lambda token: execute("INSERT INTO notifications (id, kind, config) VALUES ('n', 'ntfy', ?)",
+                                             (json.dumps({"token": token}),)),
+            "job": lambda token: database.insert_job("carddav_import", "acct", {"password": token}),
+        }
+        for label, store in cases.items():
+            with self.subTest(label):
+                support.fresh_db()
+                self.crypto._fernet = None
+                store(self.crypto.encrypt_password("hunter2"))
+                os.remove(self.crypto._KEY_PATH)
+                self.crypto._fernet = None
+                with self.assertRaises(RuntimeError):
+                    self.crypto.encrypt_password("new")
+                self.assertFalse(os.path.exists(self.crypto._KEY_PATH))
+                self.crypto._key_missing = False
+        self.assertEqual(config.get("smtp_password"), "")
 
     def test_token_from_another_key_is_not_used_as_password(self):
         token = self.crypto.encrypt_password("hunter2")

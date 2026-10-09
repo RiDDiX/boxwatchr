@@ -3,13 +3,14 @@ start, stop and restart them while the process runs.
 
 The mail pipeline itself (scan, reprocess, process) lives in main.py and
 is handed over with set_pipeline() so this module does not import main.
+The background jobs (rescan.py) start and stop with the watchers.
 """
 
 import imaplib
 import threading
 import time
 from datetime import datetime, timezone
-from boxwatchr import config, crypto, database, imap, presets, reports, rules
+from boxwatchr import audit, config, crypto, database, imap, presets, reports, rescan, rules
 from boxwatchr.imap import FatalImapError
 from boxwatchr.logger import get_logger
 
@@ -25,7 +26,7 @@ SYNC_JOIN_TIMEOUT = 60.0  # a replacement never starts while the old thread stil
 _CONNECTION_ERRORS = (imaplib.IMAP4.error, OSError)
 
 # Changing any of these needs a new connection.
-_RESTART_KEYS = ("host", "port", "username", "password", "folder", "tls_mode", "poll_interval")
+_RESTART_KEYS = ("host", "port", "username", "password", "folder", "tls_mode", "poll_interval", "auth_type")
 
 _lock = threading.Lock()  # guards _watchers and every watcher's status fields
 _ops_lock = threading.Lock()  # serializes start/stop/sync so joins don't race each other
@@ -73,6 +74,9 @@ class AccountWatcher:
 
     def _fail(self, state, message, config_error=False):
         self._set(state=state, last_error=message, last_error_at=_now(), config_error=config_error)
+        if state in ("auth_failed", "stopped"):
+            audit.notify("watcher_auth_failed" if state == "auth_failed" else "watcher_down", self.account_id,
+                         {"message": "[%s] %s" % (self.account_name, message), "account": self.account_name})
 
     def start(self):
         self._thread = threading.Thread(
@@ -129,6 +133,23 @@ class AccountWatcher:
             logger.info("[%s] All rule destination folders exist again", self.account_name)
         self.missing_destinations = missing
 
+    def _remember_trash(self, client):
+        # quarantine, trash_first and the keyword reports need the Trash folder
+        # without a server connection of their own.
+        trash = imap.special_use_folders(client).get("\\Trash")
+        key = database.ACCOUNT_TRASH_FOLDER_KEY % self.account_id
+        if trash and database.get_config(key) != trash:
+            database.set_config(key, trash)
+
+    def _flags_changed(self, client, uids, uidvalidity):
+        try:
+            reports.keyword_changes(client, self.account, uids, uidvalidity)
+        except _CONNECTION_ERRORS:
+            raise
+        except Exception as e:
+            logger.warning("[%s] Could not check the keywords of UID(s) %s: %s",
+                           self.account_name, ", ".join(map(str, sorted(uids))), e)
+
     def _preset_folders(self, client, folder_names):
         try:
             return presets.ensure_preset_folders(self.account_id, client, folder_names)
@@ -174,6 +195,10 @@ class AccountWatcher:
                     presets.check_spam_folder(account, client, folder_names)
                 except Exception as e:
                     logger.warning("[%s] Could not check the spam folder for the presets: %s", self.account_name, e)
+                try:
+                    self._remember_trash(client)
+                except Exception as e:
+                    logger.warning("[%s] Could not look up the Trash folder: %s", self.account_name, e)
                 folder_names = self._preset_folders(client, folder_names)
                 if folder not in folder_names:
                     logger.error("[%s] Watched folder %r does not exist on the server. Watcher stopping.", self.account_name, folder)
@@ -212,6 +237,7 @@ class AccountWatcher:
                     account,
                     self._stop_event,
                     rescan_callback=lambda c, uv=uidvalidity: self._rescan(scan, reprocess, c, uv),
+                    flags_callback=lambda c, uids, uv=uidvalidity: self._flags_changed(c, uids, uv),
                 )
 
             except FatalImapError as e:
@@ -269,8 +295,9 @@ def _stop(watchers, timeout):
 
 
 def start_all():
-    """Start a watcher for every enabled account that doesn't have one yet.
-    Returns the started account ids."""
+    """Start a watcher for every enabled account that doesn't have one yet,
+    and the job workers. Returns the started account ids."""
+    rescan.start_workers()
     started = []
     with _ops_lock:
         current = _snapshot()
@@ -314,8 +341,11 @@ def _start_unless_running(old, account):
 
 
 def sync():
-    """Reconcile the running watchers with the accounts in the database.
-    Returns {"started": [...], "stopped": [...], "restarted": [...]}."""
+    """Reconcile the running watchers with the accounts in the database, and
+    start the job workers if they are not running yet (after the first-run
+    setup they are not). Returns {"started": [...], "stopped": [...],
+    "restarted": [...]}."""
+    rescan.start_workers()
     actions = {"started": [], "stopped": [], "restarted": []}
     with _ops_lock:
         accounts = _enabled_accounts()
@@ -381,11 +411,14 @@ def restart(account_id):
 
 
 def stop_all(timeout=10.0):
+    deadline = time.monotonic() + timeout
+    rescan.stop_workers()
     with _ops_lock:
         with _lock:
             current = list(_watchers.values())
             _watchers.clear()
         _stop(current, timeout)
+    rescan.join_workers(max(0.0, deadline - time.monotonic()))
 
 
 def ensure_alive():

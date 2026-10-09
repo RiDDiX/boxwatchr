@@ -3,7 +3,7 @@ import threading
 import time
 from flask import jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
-from boxwatchr import database, reports
+from boxwatchr import database, reports, sessions
 from boxwatchr.web.app import app, logger
 
 MAX_REPORT_BYTES = 25 * 1024 * 1024
@@ -38,9 +38,14 @@ def _rate_limited(token):
 @app.route("/api/report", methods=["POST"])
 def api_report():
     token = _bearer_token()
-    account = database.find_account_by_token(token) if token else None
-    if account is None:
+    row = sessions.check(token, "report") if token else None
+    if row is None:
         return jsonify({"ok": False, "error": "Missing or invalid API token."}), 401
+    # A report token belongs to one account; an admin token names it.
+    account_id = row["account_id"] or request.args.get("account", "")
+    account = database.get_account(account_id) if account_id else None
+    if account is None:
+        return jsonify({"ok": False, "error": "Unknown account. Pass ?account=<id> with an admin token."}), 400
     if not account["enabled"]:
         return jsonify({"ok": False, "error": "This account is disabled."}), 403
     if _rate_limited(token):

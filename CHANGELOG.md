@@ -9,6 +9,73 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-10-08
+
+### Added
+- 30 detection fields for the rules, worked out for every message and stored with it (`emails.enrich`): sender history (`sender_first_seen_days`, `sender_message_count`, `sender_is_new`), trusted contacts (`sender_in_contacts`), lookalikes of contacts and own domains (`sender_lookalike_of_contact`, `display_name_impersonates_contact`, `display_name_impersonates_own`, `domain_lookalike_of_own`, confusable letters plus similarity or edit distance), `auth_spf`/`auth_dkim`/`auth_dmarc` from the account's trusted Authentication-Results or rspamd's symbols, `own_domain_unauthenticated`, domain age from RDAP (`domain_age_days`, `domain_is_new`), sending country and AS from Team Cymru DNS (`sending_country`, `sending_asn`), `language`, `html_smuggling`, QR code links in images (`qr_code_url`, `qr_code_host`), encrypted zip/7z/rar archives with a password in the text (`encrypted_archive`, `archive_password_in_body`, `archive_scan_result` through ClamAV), attachment hash lookups at CIRCL hashlookup, MalwareBazaar and VirusTotal (`attachment_hash_verdict`), `is_bounce`, `backscatter`, `thread_hijack`, OCR of image-only mail (`ocr_text_hit`) and a second opinion from a local Ollama model (`llm_verdict`, `llm_reason`). Every check that contacts an outside service is off until switched on under Settings > Processing (`nrd_enabled`, `geo_enabled`, `hash_lookup_enabled`, `ocr_enabled`, `llm_enabled`, with `llm_url`, `llm_model`, `hash_vt_key`, `hash_mb_key`). Number fields take the number operators, yes/no fields equals.
+- Reports from the mail client's junk buttons: `$Junk`, `Junk` or `$Phishing` set on a message in the watched folder that boxwatchr processed without it, or on a message the user moved to the spam folder, reports spam; `$NotJunk` or `NonJunk` reports not spam only on the way back from spam (the message carried a spam keyword, boxwatchr moved it as spam, or it is in the spam folder), so a client's own junk filter marking untouched mail NonJunk is no report. Moving a message boxwatchr filed as spam back to the watched folder reports not spam. Keywords a message arrives with are remembered and never count. Keyword reports teach rspamd and move the message but never change the block and allow lists. Moves to the Trash folder never count. Gmail accounts use the spam folder instead. Per account ("Learn from the junk buttons of mail clients"): on for new accounts, off for accounts upgraded from 2.3. The watcher passes keyword changes it sees while idling; the report thread searches both folders every poll.
+- Shadow mode per rule, per account and for everything (`shadow_mode_global`): rules are evaluated and recorded with "Shadow: would have ..." notes and audit entries, nothing runs. Shown as a pill in the top bar, a filter on the Emails page and a separate count on the dashboard.
+- Moves per run per account (default 200), enforced in the watcher's scans and retries, rescans, retro-scans, campaigns and bulk actions; reaching it stops the run with an audit entry and the `move_limit` notification.
+- "Send rule moves to the Trash folder instead of the spam folder" per account: a rule's move to the spam folder goes to the Trash folder when one is known.
+- Audit trail of every move, flag, learn, report, release, quarantine, shadow decision and job, with an explanation sentence on each email's page and an Activity page.
+- Quarantine page: every move by a rule, report or campaign with its origin folder; release, release and allow the sender, learn as spam or ham, delete to Trash, undo a move of the last 10 minutes, bulk actions, and a safe preview in a sandboxed frame.
+- Background jobs (two workers, one job per account at a time, kept in the `jobs` table and resumed after a restart): rescans of whole folders as a dry run or applied, optionally since a date (Trash, Sent, Drafts, All Mail, Important and Flagged/Starred are left out unless named); retro-scans of the last `retro_scan_days` (default 7) after a feed download that changed entries, or on demand. A rescan of mail boxwatchr already processed runs only new decisions (an action already recorded, such as a move, mark read, flag or learn, is not repeated), keeps `processed_at` and sets `rescanned_at`; campaign search across all accounts by sender, domain, link host, attachment SHA-256 or subject, with "Quarantine all" for the same 500 matches the page shows, leaving mail the user released or reported as not spam where it is; bulk actions from the Emails page; newsletter cleanup; Sent folder scan; CardDAV import.
+- Newsletters page: grouped by list and sender with counts and unread (recounted from the server at most every 5 minutes when the page is opened, and after a cleanup), RFC 8058 one-click unsubscribe or a mailto unsubscribe through SMTP, unsubscribe and block, cleanup of old issues to Trash with a preview. The cleanup follows shadow mode, moves the emails rows along and records each move in the audit trail.
+- Senders page: sender history, trusted contacts from the Sent folder, a CardDAV address book or by hand, and lookalike warnings.
+- Notifications to webhooks (JSON), ntfy, Telegram, Matrix (through apprise) and e-mail (SMTP settings), for the events `watcher_down`, `watcher_auth_failed`, `feed_failed`, `bayes_low`, `high_score_kept`, `move_limit`, `quarantined`, `job_done` and `digest`, with rate limits, retries and a test button. Daily or weekly digest.
+- OAuth2 sign-in for IMAP accounts at Microsoft 365 / Outlook.com and Gmail: authorization-code flow with PKCE, client id and secret per account or once for all under Settings > Security (with the Microsoft tenant, `oauth_microsoft_tenant`, default `common`), tokens encrypted, refreshed before they expire, XOAUTH2 login.
+- Two-factor login with TOTP (QR code, 10 single-use recovery codes, replay protection), single sign-on through OpenID Connect with a list of allowed addresses and domains, server-side sessions that can be signed out one by one, and API tokens with the scopes `report`, `read` and `admin`.
+- `GET /api/stats?range=24h|7d|30d|90d&account=` and `GET /api/search?q=` for a session or a `read` token.
+- Backup and restore under Settings > Maintenance: database (SQLite backup API), Bayes data, rspamd files, optionally the encryption key, and a manifest. A restore is checked before anything changes, keeps `.pre-restore` copies, and stages the Bayes data in `data/restore/` for the entrypoint to swap in at the next container start. Also VACUUM, log levels per module, update check and a restart button.
+- New dashboard: sidebar navigation, account switcher, global search, dark and light theme, keyboard shortcuts, toasts. The Dashboard has KPI tiles with trends and the change against the previous period, mail volume and action charts (Chart.js 4.5.1, bundled), the score distribution, top rules, symbols and domains, service status and recent activity, for 24 hours, 7, 30 or 90 days.
+- Emails page with filters (spam, kept, pending, in quarantine, shadow, reported, released, matched a rule, newsletters), keyset paging, a detail drawer and bulk actions (move to spam, release, learn, block, allow, run rules again).
+- Rule builder with templates, detection fields with hints, a "Try it" dry run against the last 50 to 1000 stored messages (`POST /rules/test`), drag and drop ordering, matches of the last 7 days per rule and a shadow switch.
+- Account settings: Sent folder, Trash folder (both picked from the server's folder list, or detected), own domains, trusted Authentication-Results (authserv-id), moves per run, keyword reports, trash first, shadow mode, sign-in type.
+- `docker-compose.yml`: optional `ollama` service behind the `llm` profile. Dockerfile: `libzbar0t64` for QR codes, and tesseract (English, German) behind the build argument `WITH_OCR=true`.
+- New logo, an eye in an envelope, with a favicon.
+
+### Changed
+- Database schema v9, migrated automatically: new columns on emails (quarantine, release, report and shadow state, spam flag `is_spam`, `rescanned_at`, detection results, link hosts, attachment hashes, list id), rules (shadow) and accounts (shadow, moves per run, trash first, sign-in type and OAuth2 tokens, Sent and Trash folder, keyword reports, own domains, authserv-id), new tables `audit`, `senders`, `trusted_senders`, `sent_index`, `domain_age`, `hash_lookups`, `jobs`, `notifications`, `sessions`, `api_tokens`, `newsletter_senders` and `keyword_state`, and indexes for the dashboard queries.
+- The per-account report token of 2.3 is now a `report` token in `api_tokens`; it keeps working. Creating a new one on the account page revokes only the previous token of the account page, not report tokens made under Settings > Security.
+- The Config page is replaced by Settings (`/settings/general`, `processing`, `protection`, `notifications`, `security`, `maintenance`, `about`). `GET /config` redirects to `/settings/general`, and the old `POST /config` form still works. The web password moved to Settings > Security.
+- The Blocklists page is called Feeds in the navigation.
+- Dashboard sessions are stored on the server, so every 2.3 session has to sign in once more.
+- The report thread of an account also runs without report folders when keyword reports are on.
+- Email history retention also removes quarantine entries; Log retention also removes audit entries.
+- Every rule move records the quarantine folder and the origin folder, so it can be released or undone.
+- Spam on the dashboard and the Emails page's Spam filter: moved to the spam folder or the Trash, learned as spam, or rspamd's reject, add header or rewrite subject. Sorting moves (Newsletters, Archive) are not spam.
+- Detection checks that use the network skip a service for 30 minutes after 3 failures in a row, remember failed hash and Team Cymru lookups for an hour, and stop starting lookups 10 seconds into a message (the remaining fields stay unknown).
+- Lookalike checks leave big mailbox providers (gmail.com, outlook.com, gmx.de, web.de, posteo.de and others) and the same name under another TLD alone.
+- The sender history keeps the first public IP of the Received headers (`senders.last_ip`).
+- Run Rule uses the stored detection fields, and a shadowed rule or account only notes what it would do (`[SHADOW]`).
+- README rewritten for the new pages; the Thunderbird add-on README says reporting works without it.
+
+### Fixed
+- A rule's move to the folder the message is already in (for example the watched folder itself) is skipped instead of sent to the server as a move.
+- The job workers start right after the first-run setup, not only after a restart, and a job that fails or cannot be written back no longer ends a worker.
+- A CardDAV import that waits to resume after a restart keeps its encrypted password until it has run.
+- A message quarantined again after a release is no longer listed as released.
+- A mailto unsubscribe whose subject carries a line break fails with a message instead of an error page.
+- Expired dashboard sessions are removed once an hour.
+- A transient rspamd failure (connection refused, timeout) is logged as a warning while the message waits for its retry; only a permanent one is an error.
+
+### Security
+- Server-side sessions: signing out, a password change or revoking a session on the security page ends it on the server, not just in the browser. The table keeps only the SHA-256 of each session id.
+- Backups leave out the sessions, the session secret and the setup token, so an archive signs nobody in. A restore starts a new session secret, checks the unpacked size (at most 2 GB) and accepts only the files a backup has, before anything is written.
+- When the stored TOTP secret cannot be decrypted (the encryption key changed), codes from the app are refused and only recovery codes work, with a warning on the security page. A new encryption key is only created when no password, token or secret encrypted with the old one is stored.
+- OIDC: an `@domain` entry needs `email_verified` true from the provider, discovery redirects must lead to public addresses, at most 200 sign-ins wait at once, and starting a sign-in counts against the login rate limit.
+- TOTP codes are accepted once (the last used time step is stored), recovery codes are stored as hashes and work once, and the second-factor step expires after 5 minutes. Wrong codes count against the login rate limit, like wrong current passwords on the security page.
+- OAuth2 and OIDC callbacks accept only a single-use state of 10 minutes and use PKCE. The OIDC issuer must be `https://`.
+- API tokens are stored as SHA-256 with a 4-character hint, scoped, and a token bound to an account never sees another account's stats or search results.
+- OAuth2 tokens, SMTP password, notification tokens, the OIDC client secret, the TOTP secret and the hash lookup keys are stored Fernet-encrypted with the IMAP password key and never shown again.
+- The quarantine preview is a sandboxed frame with its own Content-Security-Policy and an allowlist HTML cleaner: no scripts, no remote images, no fonts.
+- Webhook, ntfy, Matrix and CardDAV URLs are refused when they point at the container itself, loopback or link-local addresses, and notifications follow no redirects. One-click unsubscribe links come from mail, so every hop, redirects included, must resolve to public addresses only; a mailto unsubscribe goes to exactly one recipient with a one-line subject. Archive extraction is limited to 50 MB with a compression ratio guard. Backups are extracted with tarfile's `data` filter.
+- Restore and campaign quarantine need a typed confirmation (`RESTORE`, `QUARANTINE`).
+
+### Removed
+- The Config page template and the old stylesheet (`static/styles/main.css`); the new shell uses `tokens.css`, `shell.css`, `components.css` and `pages.css`.
+- The Adobe Illustrator logo sources (`images/logo/vector.ai`, `vector_with_bg.ai`); the logo is an SVG now.
+
 ## [2.3.0] - 2026-10-08
 
 ### Added

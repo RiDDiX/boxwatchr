@@ -1,8 +1,7 @@
 {% extends "app.html" %}
 {% block title %}boxwatchr / {{ page_title }}{% endblock %}
+{% block page_header %}{{ page_title }}{% endblock %}
 
 {% block content %}
-<h1 class="h4 fw-semibold mb-4 page-title"><i class="bi {{ page_icon }} page-title-icon"></i>{{ page_title }}</h1>
-
 {% include "_account_chooser.html" %}
 {% endblock %}

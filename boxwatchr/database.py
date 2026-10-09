@@ -17,10 +17,14 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 8
+CURRENT_VERSION = 9
 
 # config key that remembers an account's detected spam folder for the presets.
 ACCOUNT_SPAM_FOLDER_KEY = "spam_folder:%s"
+# The same for the server's \\Trash folder, remembered by the watcher.
+ACCOUNT_TRASH_FOLDER_KEY = "trash_folder:%s"
+# Changes whenever a blocklist feed download changed the entries; the retro scan waits for it.
+BLOCKLIST_CHANGE_KEY = "blocklist_change_mark"
 
 _log_queue = collections.deque()
 _email_queue = collections.deque()
@@ -108,6 +112,9 @@ def _add_column(conn, table, column, declaration):
     cols = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
     if column not in cols:
         conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, declaration))
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 def compute_content_hash(sender, subject, date_received, recipients):
     parts = "|".join([
@@ -344,6 +351,223 @@ def _migrate_v7_to_v8(conn):
             conn.execute("UPDATE presets SET rules = ? WHERE id = ?", (json.dumps(converted), row["id"]))
     logger.info("Migration v7 to v8 complete")
 
+# Columns and tables of v9, shared by _create_schema and the v8 -> v9
+# migration so both end up with the same shape.
+_V9_COLUMNS = [
+    ("emails", "reported_at", "TEXT"),
+    ("emails", "released_at", "TEXT"),
+    ("emails", "quarantined_at", "TEXT"),
+    ("emails", "quarantine_folder", "TEXT"),
+    ("emails", "origin_folder", "TEXT"),
+    ("emails", "shadow", "INTEGER NOT NULL DEFAULT 0"),
+    ("emails", "enrich", "TEXT"),
+    ("emails", "url_hosts", "TEXT"),
+    ("emails", "attachment_hashes", "TEXT"),
+    ("emails", "list_id", "TEXT"),
+    ("emails", "is_newsletter", "INTEGER NOT NULL DEFAULT 0"),
+    ("emails", "is_spam", "INTEGER"),
+    ("emails", "rescanned_at", "TEXT"),
+    ("rules", "shadow", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "shadow", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "max_moves_per_run", "INTEGER NOT NULL DEFAULT 200"),
+    ("accounts", "trash_first", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "auth_type", "TEXT NOT NULL DEFAULT 'password'"),
+    ("accounts", "oauth_provider", "TEXT"),
+    ("accounts", "oauth_tokens", "TEXT"),
+    ("accounts", "sent_folder", "TEXT"),
+    ("accounts", "trash_folder", "TEXT"),
+    ("accounts", "keyword_reports", "INTEGER NOT NULL DEFAULT 1"),
+    ("accounts", "own_domains", "TEXT"),
+    ("accounts", "authserv_id", "TEXT"),
+]
+
+_V9_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS idx_emails_processed_at ON emails (processed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_emails_account_processed_at ON emails (account_id, processed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_emails_quarantined ON emails (account_id, quarantined_at)",
+    "CREATE INDEX IF NOT EXISTS idx_emails_list_id ON emails (account_id, list_id)",
+    """
+    CREATE TABLE IF NOT EXISTS audit (
+        id         INTEGER PRIMARY KEY,
+        at         TEXT NOT NULL,
+        account_id TEXT,
+        email_id   TEXT,
+        actor      TEXT NOT NULL,
+        action     TEXT NOT NULL,
+        reason     TEXT,
+        details    TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_audit_account_at ON audit (account_id, at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_email ON audit (email_id)",
+    """
+    CREATE TABLE IF NOT EXISTS senders (
+        account_id    TEXT NOT NULL,
+        address       TEXT NOT NULL,
+        domain        TEXT,
+        display_names TEXT NOT NULL DEFAULT '[]',
+        first_seen    TEXT,
+        last_seen     TEXT,
+        count         INTEGER NOT NULL DEFAULT 0,
+        spam_count    INTEGER NOT NULL DEFAULT 0,
+        last_ip       TEXT,
+        PRIMARY KEY (account_id, address)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_senders_domain ON senders (account_id, domain)",
+    """
+    CREATE TABLE IF NOT EXISTS trusted_senders (
+        account_id   TEXT NOT NULL,
+        address      TEXT NOT NULL,
+        domain       TEXT,
+        display_name TEXT,
+        source       TEXT NOT NULL CHECK(source IN ('sent','carddav','manual')),
+        added_at     TEXT,
+        PRIMARY KEY (account_id, address)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sent_index (
+        account_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sent_at    TEXT,
+        recipients TEXT,
+        PRIMARY KEY (account_id, message_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS domain_age (
+        domain        TEXT PRIMARY KEY,
+        registered_at TEXT,
+        checked_at    TEXT,
+        source        TEXT,
+        error         TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hash_lookups (
+        sha256     TEXT PRIMARY KEY,
+        verdict    TEXT,
+        source     TEXT,
+        detail     TEXT,
+        checked_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS jobs (
+        id          TEXT PRIMARY KEY,
+        kind        TEXT NOT NULL,
+        account_id  TEXT,
+        params      TEXT NOT NULL DEFAULT '{}',
+        status      TEXT NOT NULL DEFAULT 'queued',
+        progress    INTEGER NOT NULL DEFAULT 0,
+        total       INTEGER NOT NULL DEFAULT 0,
+        result      TEXT,
+        error       TEXT,
+        created_at  TEXT NOT NULL,
+        started_at  TEXT,
+        finished_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS notifications (
+        id           TEXT PRIMARY KEY,
+        kind         TEXT NOT NULL CHECK(kind IN ('webhook','ntfy','telegram','matrix','email')),
+        name         TEXT NOT NULL DEFAULT '',
+        config       TEXT NOT NULL DEFAULT '{}',
+        events       TEXT NOT NULL DEFAULT '[]',
+        enabled      INTEGER NOT NULL DEFAULT 1,
+        last_sent_at TEXT,
+        last_error   TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        id           TEXT PRIMARY KEY,
+        created_at   TEXT NOT NULL,
+        last_seen_at TEXT,
+        ip           TEXT,
+        user_agent   TEXT,
+        revoked      INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS api_tokens (
+        id           TEXT PRIMARY KEY,
+        account_id   TEXT,
+        name         TEXT NOT NULL DEFAULT '',
+        scope        TEXT NOT NULL CHECK(scope IN ('report','read','admin')),
+        token_hash   TEXT NOT NULL,
+        hint         TEXT,
+        created_at   TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked      INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_api_tokens_account ON api_tokens (account_id)",
+    """
+    CREATE TABLE IF NOT EXISTS newsletter_senders (
+        account_id         TEXT NOT NULL,
+        list_id            TEXT NOT NULL DEFAULT '',
+        sender             TEXT NOT NULL,
+        name               TEXT,
+        count              INTEGER NOT NULL DEFAULT 0,
+        unread             INTEGER NOT NULL DEFAULT 0,
+        last_seen          TEXT,
+        unsubscribe_http   TEXT,
+        unsubscribe_mailto TEXT,
+        one_click          INTEGER NOT NULL DEFAULT 0,
+        status             TEXT,
+        PRIMARY KEY (account_id, list_id, sender)
+    )
+    """,
+    # uid 0 holds "<uidvalidity> <highest uid>" of the last full check.
+    """
+    CREATE TABLE IF NOT EXISTS keyword_state (
+        account_id TEXT NOT NULL,
+        folder     TEXT NOT NULL,
+        uid        INTEGER NOT NULL,
+        keywords   TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (account_id, folder, uid)
+    )
+    """,
+]
+
+# Tables that hold one account's data; delete_account clears them.
+_V9_ACCOUNT_TABLES = ("keyword_state", "senders", "trusted_senders", "sent_index", "newsletter_senders",
+                      "api_tokens", "jobs")
+
+def _apply_v9(conn):
+    for table, column, declaration in _V9_COLUMNS:
+        _add_column(conn, table, column, declaration)
+    for statement in _V9_STATEMENTS:
+        conn.execute(statement)
+    _migrate_api_tokens(conn)
+
+def _migrate_api_tokens(conn):
+    # The one token per account of v8 becomes a report token. The account
+    # columns stay and keep the hint for the account page.
+    rows = conn.execute(
+        "SELECT id, api_token_hash, api_token_hint FROM accounts WHERE api_token_hash IS NOT NULL"
+        " AND api_token_hash NOT IN (SELECT token_hash FROM api_tokens)"
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            "INSERT INTO api_tokens (id, account_id, name, scope, token_hash, hint, created_at)"
+            " VALUES (?, ?, 'Report token', 'report', ?, ?, ?)",
+            (uuid.uuid4().hex, row[0], row[1], row[2], _now())
+        )
+    return len(rows)
+
+def _migrate_v8_to_v9(conn):
+    logger.info("Migrating database schema from v8 to v9 (quarantine, shadow mode, audit, jobs, sender history,"
+                " notifications, sessions, scoped API tokens)")
+    _apply_v9(conn)
+    # New accounts learn from the junk keywords; upgraded ones opt in on the account page.
+    conn.execute("UPDATE accounts SET keyword_reports = 0")
+    logger.info("Migration v8 to v9 complete")
+
 _MIGRATIONS = [
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
@@ -352,6 +576,7 @@ _MIGRATIONS = [
     (6, _migrate_v5_to_v6),
     (7, _migrate_v6_to_v7),
     (8, _migrate_v7_to_v8),
+    (9, _migrate_v8_to_v9),
 ]
 
 def _create_schema(conn):
@@ -487,7 +712,8 @@ def _create_schema(conn):
     _apply_v6(conn)
     _apply_v7(conn)
     _apply_v8(conn)
-    logger.debug("Folder state, blocklist and report tables created")
+    _apply_v9(conn)
+    logger.debug("Folder state, blocklist, report, audit and job tables created")
 
     from boxwatchr.presets import seed_presets
     seed_presets(conn)
@@ -619,7 +845,8 @@ def get_rule(rule_id):
         logger.error("Failed to fetch rule %s: %s", rule_id, e)
         return None
 
-def insert_rule(account_id, name, match, conditions_json, actions_json, continue_processing=0, enabled=1, preset_id=None):
+def insert_rule(account_id, name, match, conditions_json, actions_json, continue_processing=0, enabled=1, preset_id=None,
+                shadow=0):
     rule_id = str(uuid.uuid4())
     try:
         with _db() as conn:
@@ -629,22 +856,27 @@ def insert_rule(account_id, name, match, conditions_json, actions_json, continue
             ).fetchone()
             position = row["next_pos"]
             conn.execute("""
-                INSERT INTO rules (id, account_id, position, name, match, conditions, actions, continue_processing, enabled, preset_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (rule_id, account_id, position, name, match, conditions_json, actions_json, int(continue_processing), int(enabled), preset_id))
+                INSERT INTO rules (id, account_id, position, name, match, conditions, actions, continue_processing, enabled, preset_id,
+                                   shadow)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (rule_id, account_id, position, name, match, conditions_json, actions_json, int(continue_processing), int(enabled), preset_id,
+                  int(bool(shadow))))
             conn.commit()
     except sqlite3.Error as e:
         logger.error("Failed to insert rule: %s", e)
         raise
     return rule_id
 
-def update_rule(rule_id, name, match, conditions_json, actions_json, continue_processing=0, enabled=1):
+def update_rule(rule_id, name, match, conditions_json, actions_json, continue_processing=0, enabled=1, shadow=None):
+    # shadow=None keeps the rule's shadow setting.
     try:
         with _db() as conn:
             conn.execute("""
-                UPDATE rules SET name = ?, match = ?, conditions = ?, actions = ?, continue_processing = ?, enabled = ?
+                UPDATE rules SET name = ?, match = ?, conditions = ?, actions = ?, continue_processing = ?, enabled = ?,
+                    shadow = COALESCE(?, shadow)
                 WHERE id = ?
-            """, (name, match, conditions_json, actions_json, int(continue_processing), int(enabled), rule_id))
+            """, (name, match, conditions_json, actions_json, int(continue_processing), int(enabled),
+                  None if shadow is None else int(bool(shadow)), rule_id))
             conn.commit()
     except sqlite3.Error as e:
         logger.error("Failed to update rule %s: %s", rule_id, e)
@@ -780,6 +1012,11 @@ def _maybe_prune():
                 ], (_cutoff(log_days),))
                 if count:
                     pruned.append("%s log entries older than %s days" % (count, log_days))
+                count = _delete_in_batches(conn, [
+                    "DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE at < ? LIMIT ?)",
+                ], (_cutoff(log_days),))
+                if count:
+                    pruned.append("%s audit entries older than %s days" % (count, log_days))
             if email_days > 0:
                 # Same rowid-ordered selection in both statements, so the logs
                 # of exactly the emails about to be deleted go first.
@@ -801,12 +1038,14 @@ _INSERT_EMAIL_SQL = """
         id, account_id, uid, folder, sender, recipients, subject, date_received, message_size,
         spam_score, rspamd_action, rspamd_symbols, rule_matched, actions, history, raw_headers, attachments,
         processed, processed_at, processed_notes, message_id, rspamd_learned, content_hash,
-        uidvalidity, retry_count
+        uidvalidity, retry_count, shadow, enrich, url_hosts, attachment_hashes, list_id, is_newsletter,
+        quarantined_at, quarantine_folder, origin_folder, is_spam
     ) VALUES (
         :id, :account_id, :uid, :folder, :sender, :recipients, :subject, :date_received, :message_size,
         :spam_score, :rspamd_action, :rspamd_symbols, :rule_matched, :actions, :history, :raw_headers, :attachments,
         :processed, :processed_at, :processed_notes, :message_id, :rspamd_learned, :content_hash,
-        :uidvalidity, :retry_count
+        :uidvalidity, :retry_count, :shadow, :enrich, :url_hosts, :attachment_hashes, :list_id, :is_newsletter,
+        :quarantined_at, :quarantine_folder, :origin_folder, :is_spam
     )
     ON CONFLICT(uid, folder, account_id) DO UPDATE SET
         sender = excluded.sender,
@@ -829,7 +1068,17 @@ _INSERT_EMAIL_SQL = """
         rspamd_learned = excluded.rspamd_learned,
         content_hash = excluded.content_hash,
         uidvalidity = excluded.uidvalidity,
-        retry_count = excluded.retry_count
+        retry_count = excluded.retry_count,
+        shadow = excluded.shadow,
+        enrich = excluded.enrich,
+        url_hosts = excluded.url_hosts,
+        attachment_hashes = excluded.attachment_hashes,
+        list_id = excluded.list_id,
+        is_newsletter = excluded.is_newsletter,
+        quarantined_at = excluded.quarantined_at,
+        quarantine_folder = excluded.quarantine_folder,
+        origin_folder = excluded.origin_folder,
+        is_spam = excluded.is_spam
 """
 
 # history and the rspamd / retry fields are optional: COALESCE keeps the
@@ -846,7 +1095,18 @@ _UPDATE_EMAIL_SQL = """
         spam_score = COALESCE(:spam_score, spam_score),
         rspamd_action = COALESCE(:rspamd_action, rspamd_action),
         rspamd_symbols = COALESCE(:rspamd_symbols, rspamd_symbols),
-        retry_count = COALESCE(:retry_count, retry_count)
+        retry_count = COALESCE(:retry_count, retry_count),
+        shadow = COALESCE(:shadow, shadow),
+        enrich = COALESCE(:enrich, enrich),
+        url_hosts = COALESCE(:url_hosts, url_hosts),
+        attachment_hashes = COALESCE(:attachment_hashes, attachment_hashes),
+        list_id = COALESCE(:list_id, list_id),
+        is_newsletter = COALESCE(:is_newsletter, is_newsletter),
+        quarantined_at = COALESCE(:quarantined_at, quarantined_at),
+        quarantine_folder = COALESCE(:quarantine_folder, quarantine_folder),
+        origin_folder = COALESCE(:origin_folder, origin_folder),
+        is_spam = COALESCE(:is_spam, is_spam),
+        rescanned_at = COALESCE(:rescanned_at, rescanned_at)
     WHERE id = :id
 """
 
@@ -1089,11 +1349,18 @@ def update_email_uid(email_id, uid, account_id=None, folder=None, uidvalidity=No
         logger.error("Failed to update UID for email %s: %s", email_id, e)
         raise
 
+def _json_or_none(value):
+    if value is None or isinstance(value, str):
+        return value
+    return json.dumps(value)
+
 def enqueue_email(uid, folder, sender, recipients, subject, date_received, message_size,
                   spam_score, rule_matched, actions, raw_headers, attachments, processed,
                   processed_at, processed_notes, email_id=None, history=None,
                   message_id=None, rspamd_learned=None, account_id=None, content_hash=None,
-                  rspamd_action=None, rspamd_symbols=None, uidvalidity=None, retry_count=0):
+                  rspamd_action=None, rspamd_symbols=None, uidvalidity=None, retry_count=0,
+                  shadow=0, enrich=None, url_hosts=None, attachment_hashes=None, list_id=None, is_newsletter=0,
+                  quarantined_at=None, quarantine_folder=None, origin_folder=None, is_spam=None):
     with _queue_lock:
         _email_queue.append({
             "id": email_id,
@@ -1121,6 +1388,16 @@ def enqueue_email(uid, folder, sender, recipients, subject, date_received, messa
             "content_hash": content_hash,
             "uidvalidity": uidvalidity,
             "retry_count": retry_count,
+            "shadow": int(bool(shadow)),
+            "enrich": _json_or_none(enrich),
+            "url_hosts": _json_or_none(url_hosts),
+            "attachment_hashes": _json_or_none(attachment_hashes),
+            "list_id": list_id,
+            "is_newsletter": int(bool(is_newsletter)),
+            "quarantined_at": quarantined_at,
+            "quarantine_folder": quarantine_folder,
+            "origin_folder": origin_folder,
+            "is_spam": is_spam,
         })
         queue_size = len(_email_queue)
     logger.debug("Enqueued email uid=%s id=%s (email queue size: %s)", uid, email_id, queue_size)
@@ -1128,7 +1405,9 @@ def enqueue_email(uid, folder, sender, recipients, subject, date_received, messa
 
 def enqueue_email_update(email_id, rule_matched, actions, processed, processed_at, processed_notes,
                          history=None, rspamd_learned=None, spam_score=None, rspamd_action=None,
-                         rspamd_symbols=None, retry_count=None):
+                         rspamd_symbols=None, retry_count=None, shadow=None, enrich=None, url_hosts=None,
+                         attachment_hashes=None, list_id=None, is_newsletter=None, quarantined_at=None,
+                         quarantine_folder=None, origin_folder=None, is_spam=None, rescanned_at=None):
     with _queue_lock:
         _email_update_queue.append({
             "id": email_id,
@@ -1143,6 +1422,17 @@ def enqueue_email_update(email_id, rule_matched, actions, processed, processed_a
             "rspamd_action": rspamd_action,
             "rspamd_symbols": json.dumps(rspamd_symbols) if rspamd_symbols is not None else None,
             "retry_count": retry_count,
+            "shadow": None if shadow is None else int(bool(shadow)),
+            "enrich": _json_or_none(enrich),
+            "url_hosts": _json_or_none(url_hosts),
+            "attachment_hashes": _json_or_none(attachment_hashes),
+            "list_id": list_id,
+            "is_newsletter": None if is_newsletter is None else int(bool(is_newsletter)),
+            "quarantined_at": quarantined_at,
+            "quarantine_folder": quarantine_folder,
+            "origin_folder": origin_folder,
+            "is_spam": is_spam,
+            "rescanned_at": rescanned_at,
         })
         queue_size = len(_email_update_queue)
     logger.debug("Enqueued email update id=%s processed=%s (update queue size: %s)", email_id, processed, queue_size)
@@ -1161,6 +1451,8 @@ def verify():
             expected_tables = {
                 "accounts", "rules", "emails", "logs", "config", "presets", "account_presets",
                 "account_lists", "folder_state", "blocklist_sources", "blocklist_entries", "report_state",
+                "audit", "senders", "trusted_senders", "sent_index", "domain_age", "hash_lookups", "jobs",
+                "notifications", "sessions", "api_tokens", "newsletter_senders", "keyword_state",
             }
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             found_tables = {row["name"] for row in rows}
@@ -1218,9 +1510,17 @@ def get_unprocessed_emails(account_id=None, folder=None):
         raise
 
 def count_encrypted_passwords(prefix):
+    """Stored values encrypted with the key: IMAP passwords, OAuth2 tokens,
+    secret settings (SMTP, OIDC, TOTP, OAuth2 apps, lookup API keys),
+    notification channel secrets and the passwords of queued jobs."""
+    start, inside = prefix + "%", "%" + prefix + "%"
     with _db() as conn:
         return conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE password LIKE ?", (prefix + "%",)
+            "SELECT (SELECT COUNT(*) FROM accounts WHERE password LIKE ? OR oauth_tokens LIKE ?)"
+            " + (SELECT COUNT(*) FROM config WHERE value LIKE ?)"
+            " + (SELECT COUNT(*) FROM notifications WHERE config LIKE ?)"
+            " + (SELECT COUNT(*) FROM jobs WHERE params LIKE ?)",
+            (start, start, start, inside, inside)
         ).fetchone()[0]
 
 def baseline_done(account_id, folder):
@@ -1342,6 +1642,8 @@ def replace_blocklist_entries(source_id, values, fetched_at, status="ok", etag=N
     the successful fetch."""
     with _db() as conn:
         with _transaction(conn):
+            old = {row[0] for row in conn.execute("SELECT value FROM blocklist_entries WHERE source_id = ?",
+                                                  (source_id,))}
             conn.execute("DELETE FROM blocklist_entries WHERE source_id = ?", (source_id,))
             conn.executemany(
                 "INSERT OR IGNORE INTO blocklist_entries (source_id, value) VALUES (?, ?)",
@@ -1355,6 +1657,11 @@ def replace_blocklist_entries(source_id, values, fetched_at, status="ok", etag=N
                 " last_error = NULL, etag = ?, last_modified = ? WHERE id = ?",
                 (count, fetched_at, status, etag, last_modified, source_id)
             )
+            if old != set(values):
+                conn.execute(
+                    "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (BLOCKLIST_CHANGE_KEY, uuid.uuid4().hex)
+                )
     return count
 
 def record_blocklist_not_modified(source_id, fetched_at):
@@ -1424,6 +1731,20 @@ def get_account(account_id):
         logger.error("Failed to fetch account %s: %s", account_id, e)
         return None
 
+# v9 account settings and their defaults, for code that only has an account
+# dict that may predate them.
+ACCOUNT_OPTION_DEFAULTS = {
+    "shadow": 0, "max_moves_per_run": 200, "trash_first": 0, "auth_type": "password", "oauth_provider": None,
+    "oauth_tokens": None, "sent_folder": None, "trash_folder": None, "keyword_reports": 1, "own_domains": None,
+    "authserv_id": None,
+}
+
+def account_options(account_id):
+    """The v9 settings of an account, read fresh from its row; the defaults
+    when there is no such row."""
+    row = get_account(account_id) if account_id else None
+    return {key: (row[key] if row is not None else default) for key, default in ACCOUNT_OPTION_DEFAULTS.items()}
+
 def update_account_enabled(account_id, enabled):
     try:
         with _db() as conn:
@@ -1450,7 +1771,10 @@ def delete_account(account_id):
             conn.execute("DELETE FROM account_lists WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM folder_state WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM report_state WHERE account_id = ?", (account_id,))
-            conn.execute("DELETE FROM config WHERE key = ?", (ACCOUNT_SPAM_FOLDER_KEY % account_id,))
+            conn.execute("DELETE FROM config WHERE key IN (?, ?)",
+                         (ACCOUNT_SPAM_FOLDER_KEY % account_id, ACCOUNT_TRASH_FOLDER_KEY % account_id))
+            for table in _V9_ACCOUNT_TABLES:
+                conn.execute("DELETE FROM %s WHERE account_id = ?" % table, (account_id,))  # noqa: S608 - fixed table names
             conn.execute("DELETE FROM account_presets WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM rules WHERE account_id = ?", (account_id,))
             conn.execute("UPDATE logs SET email_id = NULL WHERE email_id IN (SELECT id FROM emails WHERE account_id = ?)", (account_id,))
@@ -1802,28 +2126,74 @@ update_account_report_settings = set_account_report_settings
 def _token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-def set_api_token(account_id, token):
-    """Store the SHA-256 of an API token and its last four characters.
-    None revokes the token. The token itself is never stored."""
+def add_api_token(token, scope="report", account_id=None, name=""):
+    """Store a new API token (its SHA-256 and last four characters). Returns its id."""
+    token_id = uuid.uuid4().hex
     with _db() as conn:
         conn.execute(
-            "UPDATE accounts SET api_token_hash = ?, api_token_hint = ? WHERE id = ?",
-            (_token_hash(token) if token else None, token[-4:] if token else None, account_id)
+            "INSERT INTO api_tokens (id, account_id, name, scope, token_hash, hint, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token_id, account_id, name or "", scope, _token_hash(token), token[-4:], _now())
         )
         conn.commit()
+    return token_id
 
-def find_account_by_token(token):
-    """The account row an API token belongs to, or None."""
+def revoke_api_token(token_id):
+    with _db() as conn:
+        conn.execute("UPDATE api_tokens SET revoked = 1 WHERE id = ?", (token_id,))
+        conn.commit()
+
+def get_api_tokens(account_id=None):
+    with _db() as conn:
+        return conn.execute(
+            "SELECT * FROM api_tokens WHERE (? IS NULL OR account_id = ?) ORDER BY created_at DESC",
+            (account_id, account_id)
+        ).fetchall()
+
+def find_api_token(token, scope=None):
+    """The api_tokens row of a token that is not revoked (and has the scope,
+    when given), or None. Marks it used."""
     if not token:
         return None
     wanted = _token_hash(token)
     with _db() as conn:
-        rows = conn.execute("SELECT * FROM accounts WHERE api_token_hash IS NOT NULL").fetchall()
-    found = None
-    for row in rows:
-        if hmac.compare_digest(row["api_token_hash"], wanted):
-            found = row
+        rows = conn.execute(
+            "SELECT * FROM api_tokens WHERE revoked = 0 AND (? IS NULL OR scope = ?)", (scope, scope)
+        ).fetchall()
+        found = None
+        for row in rows:
+            if hmac.compare_digest(row["token_hash"], wanted):
+                found = row
+        if found is not None:
+            conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (_now(), found["id"]))
+            conn.commit()
     return found
+
+def set_api_token(account_id, token):
+    """Replace the account's report token. Only the SHA-256 of a token and
+    its last four characters are stored; None revokes the token."""
+    with _db() as conn:
+        with _transaction(conn):
+            # Only the token of the account page; report tokens made on the security page stay.
+            conn.execute("UPDATE api_tokens SET revoked = 1 WHERE account_id = ? AND scope = 'report'"
+                         " AND name = 'Report token'", (account_id,))
+            if token:
+                conn.execute(
+                    "INSERT INTO api_tokens (id, account_id, name, scope, token_hash, hint, created_at)"
+                    " VALUES (?, ?, 'Report token', 'report', ?, ?, ?)",
+                    (uuid.uuid4().hex, account_id, _token_hash(token), token[-4:], _now())
+                )
+            conn.execute(
+                "UPDATE accounts SET api_token_hash = ?, api_token_hint = ? WHERE id = ?",
+                (_token_hash(token) if token else None, token[-4:] if token else None, account_id)
+            )
+
+def find_account_by_token(token):
+    """The account row a report token belongs to, or None."""
+    found = find_api_token(token, scope="report")
+    if found is None or not found["account_id"]:
+        return None
+    return get_account(found["account_id"])
 
 def get_report_state(account_id, folder):
     """(uidvalidity, last_uid) of a report folder, or None before the first poll."""
@@ -1843,3 +2213,178 @@ def set_report_state(account_id, folder, uidvalidity, last_uid):
             (account_id, folder, uidvalidity, last_uid)
         )
         conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# v9: e-mail fields, keyword state, audit, jobs, senders
+# ---------------------------------------------------------------------------
+
+_EMAIL_FIELDS = {
+    "reported_at", "released_at", "quarantined_at", "quarantine_folder", "origin_folder", "shadow",
+    "processed_notes", "history", "folder", "uid", "rspamd_learned", "processed_at", "is_spam", "rescanned_at",
+}
+
+def get_email(email_id):
+    with _db() as conn:
+        return conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
+
+def update_email_fields(email_id, **fields):
+    """Write some columns of one emails row right away. None clears a column;
+    lists and dicts are stored as JSON."""
+    unknown = set(fields) - _EMAIL_FIELDS
+    if unknown:
+        raise ValueError("unknown emails column(s): %s" % ", ".join(sorted(unknown)))
+    if not fields:
+        return
+    names = sorted(fields)
+    values = [json.dumps(fields[n]) if isinstance(fields[n], (list, dict)) else fields[n] for n in names]
+    with _db() as conn:
+        conn.execute(
+            "UPDATE emails SET %s WHERE id = ?" % ", ".join("%s = ?" % n for n in names),  # noqa: S608 - whitelisted names
+            values + [email_id]
+        )
+        conn.commit()
+
+def get_quarantined(account_id=None, folder=None, sender=None, query=None, since=None, limit=100, before=None):
+    """Quarantined mail, newest first. before is the quarantined_at of the
+    last row of the previous page."""
+    sql = ["SELECT * FROM emails WHERE quarantined_at IS NOT NULL"]
+    params = []
+    for clause, value in (("account_id = ?", account_id), ("quarantine_folder = ?", folder),
+                          ("sender = ?", (sender or "").lower() or None), ("quarantined_at >= ?", since),
+                          ("quarantined_at < ?", before)):
+        if value:
+            sql.append("AND " + clause)
+            params.append(value)
+    if query:
+        sql.append("AND (instr(lower(subject), ?) > 0 OR instr(sender, ?) > 0)")
+        params += [query.lower(), query.lower()]
+    sql.append("ORDER BY quarantined_at DESC, rowid DESC LIMIT ?")
+    params.append(int(limit))
+    with _db() as conn:
+        return conn.execute(" ".join(sql), params).fetchall()
+
+def find_campaign_emails(sender=None, domain=None, url_host=None, sha256=None, subject=None, account_id=None,
+                         limit=1000):
+    """Mail of all accounts (or one) matching every criterion given. domain
+    covers subdomains; subject is a substring."""
+    sql = ["SELECT * FROM emails WHERE 1 = 1"]
+    params = []
+    if account_id:
+        sql.append("AND account_id = ?")
+        params.append(account_id)
+    if sender:
+        sql.append("AND sender = ?")
+        params.append(sender.strip().lower())
+    if domain:
+        domain = domain.strip().lower().lstrip("@")
+        # Ends in @domain or .domain, so a subdomain counts and notdomain does not.
+        sql.append("AND (substr(sender, -length(?)) = ? OR substr(sender, -length(?)) = ?)")
+        params += ["@" + domain, "@" + domain, "." + domain, "." + domain]
+    if url_host:
+        sql.append("AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(url_hosts) THEN url_hosts ELSE '[]' END)"
+                   " WHERE value = ?)")
+        params.append(url_host.strip().lower())
+    if sha256:
+        sql.append("AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(attachment_hashes)"
+                   " THEN attachment_hashes ELSE '[]' END) WHERE value = ?)")
+        params.append(sha256.strip().lower())
+    if subject:
+        sql.append("AND instr(lower(subject), ?) > 0")
+        params.append(subject.lower())
+    if len(params) == (1 if account_id else 0):
+        return []
+    sql.append("ORDER BY processed_at DESC LIMIT ?")
+    params.append(int(limit))
+    with _db() as conn:
+        return conn.execute(" ".join(sql), params).fetchall()
+
+def get_keyword_state(account_id, folder):
+    """{uid: keywords} of a folder, uid 0 included."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT uid, keywords FROM keyword_state WHERE account_id = ? AND folder = ?", (account_id, folder)
+        ).fetchall()
+    return {row["uid"]: row["keywords"] for row in rows}
+
+def set_keyword_state(account_id, folder, changes, replace=False):
+    """Write {uid: keywords}; "" removes a uid. replace drops the folder's
+    other rows first."""
+    with _db() as conn:
+        with _transaction(conn):
+            if replace:
+                conn.execute("DELETE FROM keyword_state WHERE account_id = ? AND folder = ?", (account_id, folder))
+            for uid, keywords in changes.items():
+                if keywords:
+                    conn.execute(
+                        "INSERT INTO keyword_state (account_id, folder, uid, keywords) VALUES (?, ?, ?, ?)"
+                        " ON CONFLICT(account_id, folder, uid) DO UPDATE SET keywords = excluded.keywords",
+                        (account_id, folder, int(uid), keywords)
+                    )
+                else:
+                    conn.execute("DELETE FROM keyword_state WHERE account_id = ? AND folder = ? AND uid = ?",
+                                 (account_id, folder, int(uid)))
+
+def insert_audit(account_id, email_id, actor, action, reason="", details=None, at=None):
+    with _db() as conn:
+        cur = conn.execute(
+            "INSERT INTO audit (at, account_id, email_id, actor, action, reason, details) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (at or _now(), account_id, email_id, actor, action, reason or "", json.dumps(details or {}))
+        )
+        conn.commit()
+        return cur.lastrowid
+
+def get_audit(email_id=None, account_id=None, since=None, limit=200):
+    """Audit entries, oldest first."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM audit WHERE (? IS NULL OR email_id = ?) AND (? IS NULL OR account_id = ?)"
+            " AND (? IS NULL OR at >= ?) ORDER BY id DESC LIMIT ?",
+            (email_id, email_id, account_id, account_id, since, since, int(limit))
+        ).fetchall()
+    return rows[::-1]
+
+_JOB_FIELDS = {"status", "progress", "total", "result", "error", "started_at", "finished_at", "params"}
+
+def insert_job(kind, account_id=None, params=None):
+    job_id = uuid.uuid4().hex[:16]
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO jobs (id, kind, account_id, params, created_at) VALUES (?, ?, ?, ?, ?)",
+            (job_id, kind, account_id, json.dumps(params or {}), _now())
+        )
+        conn.commit()
+    return job_id
+
+def update_job(job_id, **fields):
+    unknown = set(fields) - _JOB_FIELDS
+    if unknown:
+        raise ValueError("unknown jobs column(s): %s" % ", ".join(sorted(unknown)))
+    names = sorted(fields)
+    values = [json.dumps(fields[n]) if isinstance(fields[n], (list, dict)) else fields[n] for n in names]
+    with _db() as conn:
+        conn.execute("UPDATE jobs SET %s WHERE id = ?" % ", ".join("%s = ?" % n for n in names),  # noqa: S608 - whitelisted names
+                     values + [job_id])
+        conn.commit()
+
+def get_job(job_id):
+    with _db() as conn:
+        return conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+
+def get_jobs(limit=50, account_id=None, kind=None, statuses=None):
+    """Newest first."""
+    sql = "SELECT * FROM jobs WHERE (? IS NULL OR account_id = ?) AND (? IS NULL OR kind = ?)"
+    params = [account_id, account_id, kind, kind]
+    if statuses:
+        sql += " AND status IN (%s)" % ",".join("?" * len(statuses))
+        params += list(statuses)
+    with _db() as conn:
+        return conn.execute(sql + " ORDER BY created_at DESC, rowid DESC LIMIT ?", params + [int(limit)]).fetchall()
+
+def requeue_interrupted_jobs():
+    """Jobs that were running when the process stopped go back in the queue."""
+    with _db() as conn:
+        count = conn.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'").rowcount
+        conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE status = 'cancelling'", (_now(),))
+        conn.commit()
+    return count

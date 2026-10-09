@@ -3,9 +3,10 @@ import sqlite3
 import threading
 import unittest
 from datetime import datetime
+from unittest import mock
 
 import support
-from boxwatchr import config, database, health, imap, rules, spam, watchers
+from boxwatchr import audit, config, database, detect, health, imap, reports, rules, spam, watchers
 from imapclient.response_types import Address, Envelope
 
 import main
@@ -591,6 +592,225 @@ class ScanTests(PipelineTestCase):
 
 
 
+RICH = (
+    b"From: Alice <alice@example.com>\r\nTo: me@example.org\r\nSubject: Hello\r\nMessage-ID: <rich@x>\r\n"
+    b"List-Id: Deals <deals.shop.example>\r\nMIME-Version: 1.0\r\n"
+    b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+    b"--b\r\nContent-Type: text/html\r\n\r\n<a href=\"https://User@Evil.Example:8443/x?y\">x</a> "
+    b"http://second.example/ https://evil.example/again\r\n"
+    b"--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\n"
+    b"Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n"
+)
+
+
+def rich_message(uid):
+    message = make_message(uid, message_id="<rich@x>")
+    message[uid][b"BODY[]"] = RICH
+    return message
+
+
+class EnrichTests(PipelineTestCase):
+    def setUp(self):
+        super().setUp()
+        main._warned.clear()
+
+    def test_body_details_are_stored_and_enrich_reaches_the_rules(self):
+        database.insert_rule("acct", "New domain", "all", json.dumps([
+            {"field": "domain_is_new", "operator": "equals", "value": "true"},
+            {"field": "domain_age_days", "operator": "less_than", "value": "30"},
+            {"field": "language", "operator": "equals", "value": "de"},
+        ]), json.dumps([{"type": "flag"}]))
+        rules.load_rules("acct")
+        seen = {}
+
+        def enrich(ctx):
+            seen.update(ctx)
+            return {"domain_is_new": True, "domain_age_days": 3, "language": "DE"}
+
+        client = FakeClient(uids=[10])
+        with mock.patch.object(detect, "enrich", enrich):
+            main.process_email(client, 10, rich_message(10), account=ACCOUNT)
+        [row] = self.rows()
+        self.assertIn("add_flags", client.calls)
+        self.assertEqual(json.loads(row["enrich"]), {"domain_is_new": True, "domain_age_days": 3, "language": "DE"})
+        self.assertEqual(json.loads(row["url_hosts"]), ["evil.example", "second.example"])
+        self.assertEqual(json.loads(row["attachment_hashes"]),
+                         ["2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"])
+        self.assertEqual((row["list_id"], row["is_newsletter"]), ("deals.shop.example", 1))
+        self.assertEqual(json.loads(row["attachments"]),
+                         [{"name": "a.pdf", "extension": "pdf", "content_type": "application/pdf"}])
+        self.assertEqual(seen["attachments"][0]["payload"], b"hello")
+        self.assertEqual(seen["account"]["max_moves_per_run"], 200)
+        self.assertNotIn("password", seen["account"])
+        self.assertEqual((seen["sender"], seen["spam_score"], seen["rspamd_symbols"]),
+                         ("alice@example.com", 1.5, ["MIME_GOOD"]))
+        with database._db() as conn:
+            sender = conn.execute("SELECT * FROM senders WHERE address = 'alice@example.com'").fetchone()
+        self.assertEqual((sender["count"], sender["spam_count"]), (1, 0))
+        with database._db() as conn:
+            newsletter = conn.execute("SELECT * FROM newsletter_senders").fetchone()
+        self.assertEqual((newsletter["list_id"], newsletter["count"]), ("deals.shop.example", 1))
+
+    def test_failing_detection_is_logged_once_and_skipped(self):
+        self.add_rule([{"type": "flag"}])
+        client = FakeClient(uids=[10, 11])
+        with mock.patch.object(detect, "enrich", side_effect=RuntimeError("broken")), \
+                self.assertLogs(main.logger, "WARNING") as logs:
+            main.process_email(client, 10, make_message(10, message_id="<a@x>"), account=ACCOUNT)
+            main.process_email(client, 11, make_message(11, message_id="<b@x>"), account=ACCOUNT)
+        self.assertEqual(sum("Detection is not available" in m for m in logs.output), 1)
+        self.assertEqual([json.loads(r["enrich"]) for r in self.rows()], [{}, {}])
+        self.assertEqual(client.calls.count("add_flags"), 2)
+
+
+class ShadowTests(PipelineTestCase):
+    def test_shadow_rule_only_takes_notes(self):
+        database.insert_rule("acct", "Try junk", "all",
+                             json.dumps([{"field": "subject", "operator": "contains", "value": "hello"}]),
+                             json.dumps([{"type": "move", "destination": "Junk"}]), shadow=1)
+        self.add_rule([{"type": "flag"}], name="Flag it")
+        client = FakeClient(uids=[10])
+        main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        [row] = self.rows()
+        self.assertEqual(client.calls, ["add_flags"])
+        self.assertEqual(row["shadow"], 1)
+        self.assertEqual(json.loads(row["actions"]), [{"type": "flag"}])
+        self.assertIn("Flagged. Shadow: would have moved to Junk.", row["processed_notes"])
+        self.assertEqual(json.loads(row["rule_matched"])["name"], "Flag it")
+        self.assertIsNone(row["quarantined_at"])
+        [shadow] = [e for e in audit.entries(email_id=row["id"]) if e["action"] == "shadow"]
+        self.assertEqual((shadow["details"]["rule"], shadow["details"]["actions"]),
+                         ("Try junk", [{"type": "move", "destination": "Junk"}]))
+
+    def test_account_and_global_shadow_run_nothing(self):
+        self.add_rule([{"type": "flag"}, {"type": "move", "destination": "Junk"}])
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET shadow = 1")
+            conn.commit()
+        client = FakeClient(uids=[10, 11])
+        main.process_email(client, 10, make_message(10, message_id="<a@x>"), account=ACCOUNT)
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET shadow = 0")
+            conn.commit()
+        database.set_config("shadow_mode_global", "true")
+        main.process_email(client, 11, make_message(11, message_id="<b@x>"), account=ACCOUNT)
+        self.assertEqual(client.calls, [])
+        for row in self.rows():
+            self.assertEqual((row["shadow"], row["processed"], json.loads(row["actions"])), (1, 1, []))
+            self.assertIn("No action taken. Shadow: would have flagged. Shadow: would have moved to Junk.",
+                          row["processed_notes"])
+            self.assertTrue(json.loads(row["rule_matched"])["shadow"])
+
+
+class MoveTests(PipelineTestCase):
+    def test_move_sets_quarantine_and_audit(self):
+        self.add_rule([{"type": "flag"}, {"type": "move", "destination": "Junk"}])
+        client = FakeClient(uids=[10])
+        main.process_email(client, 10, make_message(10), account=ACCOUNT)
+        [row] = self.rows()
+        self.assertEqual((row["quarantine_folder"], row["origin_folder"]), ("Junk", "INBOX"))
+        self.assertEqual(row["quarantined_at"], row["processed_at"])
+        log = audit.entries(email_id=row["id"])
+        self.assertEqual([(e["actor"], e["action"]) for e in log], [("rule", "flag"), ("rule", "move")])
+        self.assertEqual(log[1]["details"]["conditions"], ["subject"])
+        self.assertEqual(log[1]["details"]["destination"], "Junk")
+        self.assertEqual(log[1]["reason"], "rule 'Move it'")
+
+    def test_only_spam_and_trash_moves_count_as_spam(self):
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET trash_folder = 'Trash'")
+            conn.commit()
+        for subject, folder in (("hello junk", "Junk"), ("hello trash", "Trash"), ("hello news", "Newsletters")):
+            database.insert_rule("acct", folder, "all",
+                                 json.dumps([{"field": "subject", "operator": "equals", "value": subject}]),
+                                 json.dumps([{"type": "move", "destination": folder}]))
+        rules.load_rules("acct")
+        client = FakeClient(uids=[10, 11, 12, 13])
+        for uid, subject in ((10, "hello junk"), (11, "hello trash"), (12, "hello news"), (13, "kept")):
+            main.process_email(client, uid, make_message(uid, subject=subject, message_id="<%s@x>" % uid),
+                               account=ACCOUNT)
+        self.assertEqual([r["is_spam"] for r in self.rows()], [1, 1, 0, None])
+
+    def test_sender_history_keeps_the_sending_ip(self):
+        message = make_message(10)
+        message[10][b"BODY[]"] = (b"Received: from mx.example.net (mx.example.net [192.168.1.5]) by mx.local\r\n"
+                                  b"Received: from out.sender.example (out.sender.example [93.184.215.7]) by mx\r\n"
+                                  + message[10][b"BODY[]"])
+        main.process_email(FakeClient(uids=[10]), 10, message, account=ACCOUNT)
+        with database._db() as conn:
+            row = conn.execute("SELECT last_ip FROM senders WHERE address = 'alice@example.com'").fetchone()
+        self.assertEqual(row["last_ip"], "93.184.215.7")
+
+    def test_move_limit_stops_the_scan(self):
+        database.mark_baseline_done("acct", "INBOX")
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET max_moves_per_run = 2")
+            conn.commit()
+        self.add_rule([{"type": "move", "destination": "Junk"}])
+        messages = {}
+        for uid in range(1, 6):
+            messages.update(make_message(uid, message_id="<%s@x>" % uid))
+        client = FakeClient(uids=messages, messages=messages)
+        events = []
+        with mock.patch.object(audit, "notify", lambda *args: events.append(args)):
+            main.startup_scan(client, ACCOUNT)
+            self.assertEqual(client.calls.count("move"), 2)
+            self.assertEqual(len(self.rows()), 2)
+            self.assertEqual(client.uids, {1, 2, 3})
+            main.startup_scan(client, ACCOUNT)
+            main.startup_scan(client, ACCOUNT)
+        self.assertEqual(client.calls.count("move"), 5)
+        self.assertEqual(client.uids, set())
+        self.assertEqual([e[0] for e in events if e[0] == "move_limit"], ["move_limit", "move_limit"])
+        limits = [e for e in audit.entries(account_id="acct") if e["action"] == "move_limit"]
+        self.assertEqual([(e["actor"], e["details"]["limit"]) for e in limits], [("system", 2), ("system", 2)])
+
+    def test_trash_first_sends_spam_folder_moves_to_trash(self):
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET trash_first = 1, trash_folder = 'Trash'")
+            conn.commit()
+        self.add_rule([{"type": "move", "destination": "Junk"}])
+        database.insert_rule("acct", "Archive", "all",
+                             json.dumps([{"field": "subject", "operator": "contains", "value": "other"}]),
+                             json.dumps([{"type": "move", "destination": "Archive"}]))
+        rules.load_rules("acct")
+        client = FakeClient(uids=[10, 11])
+        main.process_email(client, 10, make_message(10, message_id="<a@x>"), account=ACCOUNT)
+        main.process_email(client, 11, make_message(11, subject="other", message_id="<b@x>"), account=ACCOUNT)
+        self.assertEqual([json.loads(r["actions"]) for r in self.rows()],
+                         [[{"type": "move", "destination": "Trash"}], [{"type": "move", "destination": "Archive"}]])
+
+    def test_moved_back_from_junk_is_reported_as_not_spam(self):
+        learned = []
+        self.add_rule([{"type": "move", "destination": "Junk"}])
+        client = FakeClient(uids=[6], folders={"Junk": set()})
+        main.process_email(client, 6, make_message(6), account=ACCOUNT)
+        self.rows()
+        client.uids = {8}
+        with mock.patch.object(spam, "learn_ham", lambda raw, email_id=None: learned.append(raw) or "learned"):
+            main.process_email(client, 8, make_message(8), account=ACCOUNT, current_uids={8})
+        [row] = self.rows()
+        self.assertEqual(len(learned), 1)
+        self.assertEqual(row["uid"], "8")
+        self.assertIsNone(row["quarantined_at"])
+        # Learned, but a keyword-type report never puts the sender on a list.
+        self.assertEqual(database.get_account_lists("acct")["allow_sender"], [])
+        self.assertEqual(reports.row_history(row)[-1]["action"], "report_ham")
+
+
+class AnalyzeTests(unittest.TestCase):
+    def test_url_hosts(self):
+        text = ('<a href="HTTPS://a.Example./p">x</a> https://u:p@b.example:8080 http://[2001:db8::1]/ '
+                'https://c.example&amp;x https://a.example')
+        self.assertEqual(main.url_hosts(text), ["a.example", "b.example", "2001:db8::1", "c.example"])
+        self.assertEqual(main.url_hosts(None), [])
+
+    def test_unparsable_body_gives_empty_details(self):
+        self.assertEqual(main.analyze_message(b""), {"attachments": [], "parts": [], "url_hosts": [],
+                                                      "attachment_hashes": []})
+        self.assertEqual(main._parse_attachments(RICH)[0]["name"], "a.pdf")
+
+
 class LockedDatabaseTests(PipelineTestCase):
     def test_locked_database_during_scan_keeps_the_connection(self):
         database.mark_baseline_done("acct", "INBOX")
@@ -609,7 +829,7 @@ class LockedDatabaseTests(PipelineTestCase):
             connects.append(1)
             return client
 
-        def watch(client, known_uids, callback, account, stop_event, rescan_callback=None):
+        def watch(client, known_uids, callback, account, stop_event, rescan_callback=None, flags_callback=None):
             watching.set()
             stop_event.wait(5)
 

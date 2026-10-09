@@ -62,6 +62,72 @@ _HEADER_SHORTCUTS = {
 
 _HEADER_NAME_RE = re.compile(r"^header:[A-Za-z0-9_-]+$")
 
+# The fields boxwatchr.detect adds, used when that package can't be loaded.
+DETECT_FIELDS_FALLBACK = (
+    ("sender_first_seen_days", "number", "Days since the sender was first seen"),
+    ("sender_message_count", "number", "Messages seen from the sender"),
+    ("sender_is_new", "bool", "Sender is new"),
+    ("sender_in_contacts", "bool", "Sender is a contact"),
+    ("sender_lookalike_of_contact", "text", "Sender looks like contact"),
+    ("display_name_impersonates_contact", "text", "Display name impersonates contact"),
+    ("display_name_impersonates_own", "bool", "Display name impersonates you"),
+    ("domain_lookalike_of_own", "bool", "Domain looks like your own"),
+    ("domain_age_days", "number", "Domain age in days"),
+    ("domain_is_new", "bool", "Domain is newly registered"),
+    ("auth_spf", "text", "SPF result"),
+    ("auth_dkim", "text", "DKIM result"),
+    ("auth_dmarc", "text", "DMARC result"),
+    ("own_domain_unauthenticated", "bool", "Own domain without authentication"),
+    ("sending_country", "text", "Sending country"),
+    ("sending_asn", "text", "Sending network (ASN)"),
+    ("language", "text", "Language"),
+    ("html_smuggling", "bool", "HTML smuggling"),
+    ("qr_code_url", "text", "QR code link"),
+    ("qr_code_host", "text", "QR code link host"),
+    ("encrypted_archive", "bool", "Encrypted archive attached"),
+    ("archive_password_in_body", "bool", "Archive password in the body"),
+    ("archive_scan_result", "text", "Archive scan result"),
+    ("attachment_hash_verdict", "text", "Attachment hash verdict"),
+    ("is_bounce", "bool", "Is a bounce"),
+    ("backscatter", "bool", "Is backscatter"),
+    ("thread_hijack", "bool", "Looks like a hijacked thread"),
+    ("ocr_text_hit", "text", "Text found in images"),
+    ("llm_verdict", "text", "LLM verdict"),
+    ("llm_reason", "text", "LLM reason"),
+)
+FIELD_KINDS = ("text", "bool", "number")
+_detect_fields = None
+_detect_lock = threading.Lock()
+
+
+def _field_map(fields):
+    """{name: (kind, label)} from (name, kind, label) tuples or dicts."""
+    result = {}
+    for entry in fields or ():
+        if isinstance(entry, dict):
+            name, kind, label = entry.get("name"), entry.get("kind"), entry.get("label")
+        else:
+            name, kind, label = (tuple(entry) + (None, None))[:3]
+        if isinstance(name, str) and kind in FIELD_KINDS:
+            result[name] = (kind, label or name)
+    return result
+
+
+def detect_fields():
+    """{name: (kind, label)} of the rule fields the detection package fills
+    in. Loaded once; the fallback list when the package is missing or broken."""
+    global _detect_fields
+    with _detect_lock:
+        if _detect_fields is None:
+            fields = None
+            try:
+                from boxwatchr import detect
+                fields = _field_map(detect.rule_fields())
+            except Exception as e:
+                logger.warning("Detection fields not available (%s), using the built-in list", e)
+            _detect_fields = fields or _field_map(DETECT_FIELDS_FALLBACK)
+        return _detect_fields
+
 def _is_header_field(field):
     return field in _HEADER_SHORTCUTS or _HEADER_NAME_RE.match(field) is not None
 
@@ -105,6 +171,7 @@ def load_rules(account_id=None):
         if result:
             result["id"] = row["id"]
             result["preset_id"] = row["preset_id"]
+            result["shadow"] = bool(row["shadow"]) if "shadow" in row.keys() else False
             validated.append(result)
 
     with _rules_lock:
@@ -179,6 +246,10 @@ def validate_rule(rule):
         "sender_in_allowlist", "sender_in_blocklist",
         "sender_domain_in_allowlist", "sender_domain_in_blocklist",
     }
+    extra = detect_fields()
+    valid_fields.update(extra)
+    bool_fields.update(name for name, (kind, _label) in extra.items() if kind == "bool")
+    number_fields = {"rspamd_score"} | {name for name, (kind, _label) in extra.items() if kind == "number"}
 
     valid_actions = {"move", "keep", "mark_read", "mark_unread", "flag", "unflag", "learn_spam", "learn_ham"}
     contradictory_pairs = [{"mark_read", "mark_unread"}, {"flag", "unflag"}, {"learn_spam", "learn_ham"}]
@@ -215,19 +286,19 @@ def validate_rule(rule):
             logger.warning("Rule '%s' condition %s has unknown field '%s' and will be skipped", name, i + 1, field)
             return None
 
-        if field == "rspamd_score":
+        if field in number_fields:
             if operator not in _NUMERIC_OPERATORS:
                 logger.warning(
-                    "Rule '%s' condition %s: rspamd_score requires a numeric operator (got '%s') and will be skipped",
-                    name, i + 1, operator
+                    "Rule '%s' condition %s: %s requires a numeric operator (got '%s') and will be skipped",
+                    name, i + 1, field, operator
                 )
                 return None
             try:
                 float(value)
             except (ValueError, TypeError):
                 logger.warning(
-                    "Rule '%s' condition %s: rspamd_score value must be a number (got %r) and will be skipped",
-                    name, i + 1, value
+                    "Rule '%s' condition %s: %s value must be a number (got %r) and will be skipped",
+                    name, i + 1, field, value
                 )
                 return None
         elif field in bool_fields:
@@ -474,6 +545,9 @@ def _match_condition(condition, fields, rule_name):
         )
         return result
 
+    if field in detect_fields():
+        return _match_extra(condition, detect_fields()[field][0], (fields.get("extra") or {}).get(field), rule_name)
+
     if _is_header_field(field):
         header_name = _header_lookup_name(field)
         header_value = (fields.get("headers") or {}).get(header_name, "")
@@ -497,16 +571,7 @@ def _match_condition(condition, fields, rule_name):
             score_float = float(score)
         except (ValueError, TypeError):
             return False
-        if operator == "greater_than":
-            result = score_float > threshold
-        elif operator == "less_than":
-            result = score_float < threshold
-        elif operator == "greater_than_or_equal":
-            result = score_float >= threshold
-        elif operator == "less_than_or_equal":
-            result = score_float <= threshold
-        else:
-            result = False
+        result = _compare(operator, score_float, threshold)
         logger.debug(
             "Rule '%s': condition field=rspamd_score operator=%s value=%s score=%.2f => %s",
             rule_name, operator, threshold, score_float, result
@@ -563,6 +628,42 @@ def _match_condition(condition, fields, rule_name):
     field_value = fields.get(field, "")
     result = _apply_operator(operator, field_value, value, field, rule_name)
     logger.debug("Rule '%s': condition field=%s operator=%s value=%r field_value=%r => %s", rule_name, field, operator, value, field_value, result)
+    return result
+
+def _compare(operator, number, threshold):
+    if operator == "greater_than":
+        return number > threshold
+    if operator == "less_than":
+        return number < threshold
+    if operator == "greater_than_or_equal":
+        return number >= threshold
+    if operator == "less_than_or_equal":
+        return number <= threshold
+    return False
+
+def _match_extra(condition, kind, found, rule_name):
+    """A condition on a detection field. A missing value never matches a
+    number and counts as false or "" otherwise; negative numbers mean the
+    value is unknown."""
+    field, operator, value = condition["field"], condition["operator"], condition["value"]
+    if kind == "bool":
+        result = (bool(found) and str(found).lower() not in ("false", "0")) == (value.lower() == "true")
+    elif kind == "number":
+        try:
+            number = float(found)
+            result = number >= 0 and _compare(operator, number, float(value))
+        except (TypeError, ValueError):
+            result = False
+    elif isinstance(found, (list, tuple)):
+        items = [str(item).lower() for item in found]
+        check = all if operator in _NEGATED_OPERATORS else any
+        result = check(_apply_operator(operator, item, value.lower(), field, rule_name) for item in items) \
+            if items else _apply_operator(operator, "", value.lower(), field, rule_name)
+    else:
+        text = "" if found is None else str(found).lower()
+        result = _apply_operator(operator, text, value.lower(), field, rule_name)
+    logger.debug("Rule '%s': condition field=%s operator=%s value=%r found=%r => %s",
+                 rule_name, field, operator, value, found, result)
     return result
 
 def _normalize(value):
@@ -625,13 +726,14 @@ def _apply_operator(operator, field_value, value, field_name, rule_name):
     return False
 
 def check_rule(rule, email_data, spam_score=None, rspamd_action=None, rspamd_symbols=None,
-               list_flags=None, email_id=None):
+               list_flags=None, email_id=None, extra_fields=None):
     extra = {"email_id": email_id}
     fields = _extract_fields(email_data)
     fields["rspamd_score"] = spam_score
     fields["rspamd_action"] = rspamd_action
     fields["rspamd_symbols"] = list(rspamd_symbols or [])
     fields["list_flags"] = dict(list_flags or {})
+    fields["extra"] = dict(extra_fields or {})
     conditions = rule["conditions"]
     results = [_match_condition(c, fields, rule["name"]) for c in conditions]
     logger.debug(
@@ -645,9 +747,11 @@ def check_rule(rule, email_data, spam_score=None, rspamd_action=None, rspamd_sym
     return all(results)
 
 def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
-             list_flags=None, email_id=None, account_id=None):
+             list_flags=None, email_id=None, account_id=None, extra_fields=None, skip_shadow=False):
     """Return the matched rules in order. Evaluation stops at the first
-    match without continue_processing. Empty list when nothing matched."""
+    match without continue_processing. Empty list when nothing matched.
+    extra_fields holds the detection fields (detect.enrich); skip_shadow
+    leaves out the rules in shadow mode, as if they did not exist."""
     extra = {"email_id": email_id}
     with _rules_lock:
         if account_id not in _rules:
@@ -661,6 +765,7 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
     fields["rspamd_action"] = rspamd_action
     fields["rspamd_symbols"] = list(rspamd_symbols or [])
     fields["list_flags"] = dict(list_flags or {})
+    fields["extra"] = dict(extra_fields or {})
     logger.debug(
         "Evaluating rules for email from %s (subject=%r)",
         fields.get("sender", "unknown"), email.get("subject", ""),
@@ -670,6 +775,8 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
 
     matched = []
     for rule in rules:
+        if skip_shadow and rule.get("shadow"):
+            continue
         if any(a["type"] == "move" and a["destination"] in missing for a in rule["actions"]):
             logger.debug("Rule '%s' skipped: its move destination is missing on the server", rule["name"], extra=extra)
             continue

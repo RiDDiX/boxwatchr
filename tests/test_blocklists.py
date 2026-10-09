@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import support
-from boxwatchr import blocklists, config, database, netcheck, rspamd_admin
+from boxwatchr import blocklists, config, database, netcheck, notify, rspamd_admin
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -299,8 +299,12 @@ class FetchTests(unittest.TestCase):
         self._local = netcheck.is_local_target
         self._dirs = (config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR)
         config.RSPAMD_LOCAL_D = config.RSPAMD_MAPS_DIR = os.path.join(support.TMP_DIR, "missing")
+        self.events = []
+        self._emit = notify.emit
+        notify.emit = lambda event, account_id=None, payload=None: self.events.append((event, account_id, payload))
 
     def tearDown(self):
+        notify.emit = self._emit
         netcheck.is_local_target = self._local
         config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR = self._dirs
 
@@ -337,6 +341,10 @@ class FetchTests(unittest.TestCase):
         row = database.get_blocklist_source(source_id)
         self.assertEqual((row["last_status"], row["entry_count"]), ("error", 1))
         self.assertIn("no valid domain entries", row["last_error"])
+        [(event, account_id, payload)] = [e for e in self.events if e[0] == "feed_failed"]
+        self.assertIsNone(account_id)
+        self.assertEqual(payload["feed"], "Local")
+        self.assertIn("no valid domain entries", payload["message"])
 
         original = blocklists.MAX_BYTES
         blocklists.MAX_BYTES = 10

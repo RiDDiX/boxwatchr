@@ -1,0 +1,143 @@
+/* Design tokens. Dark is the default; light mode sets data-bs-theme="light"
+   on <html> (theme.js). Every colour in the other files comes from here. */
+
+:root,
+[data-bs-theme=dark] {
+    --fz-xs: 11px;
+    --fz-sm: 12.5px;
+    --fz-base: 14px;
+    --fz-lg: 16px;
+    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", "Source Code Pro", Menlo, Consolas, monospace;
+    --radius: 8px;
+    --radius-sm: 6px;
+    --sidebar-w: 236px;
+    --topbar-h: 56px;
+
+    --bw-bg: #0b0e14;
+    --bw-sidebar: #0e1219;
+    --bw-surface: #121720;
+    --bw-surface-2: #181e29;
+    --bw-surface-3: #1f2633;
+    --bw-border: #232b38;
+    --bw-border-strong: #313b4b;
+    --bw-text: #e6e9ef;
+    --bw-text-muted: #8f98aa;
+    --bw-text-faint: #5d6678;
+    --bw-accent: #5b8def;
+    --bw-accent-hover: #7aa3f3;
+    --bw-accent-soft: rgba(91, 141, 239, 0.14);
+    --bw-accent-text: #b9cffa;
+    --bw-success: #3fbf7f;
+    --bw-success-soft: rgba(63, 191, 127, 0.14);
+    --bw-success-text: #8fe0b6;
+    --bw-warning: #e9b04a;
+    --bw-warning-soft: rgba(233, 176, 74, 0.15);
+    --bw-warning-text: #f3d08f;
+    --bw-danger: #ef5a6f;
+    --bw-danger-soft: rgba(239, 90, 111, 0.15);
+    --bw-danger-text: #f7a6b2;
+    --bw-info: #3bb4e6;
+    --bw-info-soft: rgba(59, 180, 230, 0.14);
+    --bw-info-text: #9bdaf3;
+    --bw-violet: #a184f0;
+    --bw-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 24px rgba(0, 0, 0, 0.25);
+    --bw-overlay: rgba(4, 6, 10, 0.6);
+
+    /* Chart series, in order. charts.js reads these. */
+    --chart-1: #5b8def;
+    --chart-2: #ef5a6f;
+    --chart-3: #3fbf7f;
+    --chart-4: #e9b04a;
+    --chart-5: #a184f0;
+    --chart-6: #3bb4e6;
+    --chart-7: #8f98aa;
+    --chart-grid: rgba(143, 152, 170, 0.14);
+
+    /* old names; pages outside the shell still use them */
+    --c-primary: var(--bw-accent-soft);
+    --c-primary-text: var(--bw-accent-text);
+    --c-primary-ui: var(--bw-accent);
+
+    --bs-body-bg: var(--bw-bg);
+    --bs-body-bg-rgb: 11, 14, 20;
+    --bs-body-color: var(--bw-text);
+    --bs-body-color-rgb: 230, 233, 239;
+    --bs-body-font-family: var(--font-ui);
+    --bs-body-font-size: var(--fz-base);
+    --bs-font-monospace: var(--font-mono);
+    --bs-emphasis-color: #ffffff;
+    --bs-secondary-color: var(--bw-text-muted);
+    --bs-tertiary-color: var(--bw-text-faint);
+    --bs-secondary-bg: var(--bw-surface-2);
+    --bs-tertiary-bg: var(--bw-surface);
+    --bs-border-color: var(--bw-border);
+    --bs-border-color-translucent: var(--bw-border);
+    --bs-border-radius: var(--radius);
+    --bs-primary: var(--bw-accent);
+    --bs-primary-rgb: 91, 141, 239;
+    --bs-link-color: var(--bw-accent-hover);
+    --bs-link-color-rgb: 122, 163, 243;
+    --bs-link-hover-color: #a4c0f7;
+    --bs-link-hover-color-rgb: 164, 192, 247;
+    --bs-code-color: var(--bw-accent-text);
+    --bs-success-text-emphasis: var(--bw-success-text);
+    --bs-warning-text-emphasis: var(--bw-warning-text);
+    --bs-danger-text-emphasis: var(--bw-danger-text);
+    --bs-info-text-emphasis: var(--bw-info-text);
+    --bs-primary-text-emphasis: var(--bw-accent-text);
+    --bs-focus-ring-color: rgba(91, 141, 239, 0.35);
+}
+
+[data-bs-theme=light] {
+    --bw-bg: #f4f6fa;
+    --bw-sidebar: #fbfcfe;
+    --bw-surface: #ffffff;
+    --bw-surface-2: #f2f4f8;
+    --bw-surface-3: #e8ecf3;
+    --bw-border: #e1e5ed;
+    --bw-border-strong: #cdd4e0;
+    --bw-text: #171c26;
+    --bw-text-muted: #5a6477;
+    --bw-text-faint: #8a93a4;
+    --bw-accent: #2f6fe4;
+    --bw-accent-hover: #1f5bc9;
+    --bw-accent-soft: rgba(47, 111, 228, 0.1);
+    --bw-accent-text: #1d4fae;
+    --bw-success: #1f9d5c;
+    --bw-success-soft: rgba(31, 157, 92, 0.12);
+    --bw-success-text: #146c3f;
+    --bw-warning: #c98a12;
+    --bw-warning-soft: rgba(201, 138, 18, 0.14);
+    --bw-warning-text: #7d5508;
+    --bw-danger: #d63a51;
+    --bw-danger-soft: rgba(214, 58, 81, 0.11);
+    --bw-danger-text: #a31f33;
+    --bw-info: #1b8fbf;
+    --bw-info-soft: rgba(27, 143, 191, 0.11);
+    --bw-info-text: #11658a;
+    --bw-violet: #7356d6;
+    --bw-shadow: 0 1px 2px rgba(23, 28, 38, 0.06), 0 4px 16px rgba(23, 28, 38, 0.06);
+    --bw-overlay: rgba(23, 28, 38, 0.35);
+
+    --chart-1: #2f6fe4;
+    --chart-2: #d63a51;
+    --chart-3: #1f9d5c;
+    --chart-4: #c98a12;
+    --chart-5: #7356d6;
+    --chart-6: #1b8fbf;
+    --chart-7: #8a93a4;
+    --chart-grid: rgba(90, 100, 119, 0.14);
+
+    --bs-body-bg: var(--bw-bg);
+    --bs-body-bg-rgb: 244, 246, 250;
+    --bs-body-color: var(--bw-text);
+    --bs-body-color-rgb: 23, 28, 38;
+    --bs-emphasis-color: #000000;
+    --bs-primary-rgb: 47, 111, 228;
+    --bs-link-color: var(--bw-accent);
+    --bs-link-color-rgb: 47, 111, 228;
+    --bs-link-hover-color: var(--bw-accent-hover);
+    --bs-link-hover-color-rgb: 31, 91, 201;
+    --bs-focus-ring-color: rgba(47, 111, 228, 0.25);
+}

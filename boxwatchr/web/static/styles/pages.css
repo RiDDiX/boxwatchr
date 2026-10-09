@@ -1,0 +1,333 @@
+/* Page-specific pieces. */
+
+/* ---------------- Login ---------------- */
+
+.login-page {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    background:
+        radial-gradient(900px 500px at 15% -10%, var(--bw-accent-soft), transparent 60%),
+        radial-gradient(700px 400px at 110% 110%, color-mix(in srgb, var(--bw-violet) 10%, transparent), transparent 60%),
+        var(--bw-bg);
+}
+
+.login-box {
+    width: 400px;
+    max-width: 100%;
+}
+
+.login-box > .card {
+    overflow: hidden;
+}
+
+.login-header {
+    padding: 1.75rem 1.75rem 0.25rem;
+    text-align: center;
+}
+
+.login-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-size: 21px;
+    font-weight: 650;
+    color: var(--bw-text);
+}
+
+.login-brand .brand-mark {
+    width: 36px;
+    height: 36px;
+}
+
+.login-divider {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    color: var(--bw-text-faint);
+    font-size: var(--fz-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin: 1rem 0;
+}
+
+.login-divider::before,
+.login-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background-color: var(--bw-border);
+}
+
+.otp-input {
+    font-family: var(--font-mono);
+    font-size: 22px !important;
+    letter-spacing: 0.35em;
+    text-align: center;
+}
+
+/* ---------------- Dashboard ---------------- */
+
+.chart-box {
+    position: relative;
+    height: 240px;
+}
+
+.chart-box-sm {
+    position: relative;
+    height: 200px;
+}
+
+.chart-fallback {
+    font-size: var(--fz-sm);
+    color: var(--bw-text-muted);
+}
+
+.legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.9rem;
+    font-size: var(--fz-xs);
+    color: var(--bw-text-muted);
+}
+
+.legend i {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    margin-right: 0.3rem;
+    vertical-align: -1px;
+    background-color: var(--sw);
+}
+
+/* ---------------- Emails ---------------- */
+
+.email-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.9rem;
+}
+
+.search-inline {
+    width: 260px;
+    max-width: 100%;
+}
+
+.col-outcome {
+    min-width: 230px;
+}
+
+.rule-chip {
+    display: inline-block;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
+/* ---------------- Email detail ---------------- */
+
+.detail-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+}
+
+.detail-subject {
+    font-size: 18px;
+    font-weight: 650;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.explain {
+    display: flex;
+    gap: 0.6rem;
+    padding: 0.75rem 0.9rem;
+    border-radius: var(--radius);
+    background-color: var(--bw-accent-soft);
+    color: var(--bw-text);
+    font-size: var(--fz-base);
+    margin-bottom: 1rem;
+}
+
+.explain i {
+    color: var(--bw-accent);
+}
+
+.sym-table td {
+    font-size: var(--fz-sm);
+}
+
+.sym-bar {
+    display: inline-block;
+    height: 6px;
+    border-radius: 3px;
+    vertical-align: middle;
+    background-color: var(--bw-danger);
+}
+
+.sym-bar.neg {
+    background-color: var(--bw-success);
+}
+
+.trace-ok {
+    color: var(--bw-success-text);
+}
+
+.trace-no {
+    color: var(--bw-text-faint);
+}
+
+.embed-body {
+    padding: 1rem 1.1rem 2rem;
+}
+
+/* ---------------- Rules ---------------- */
+
+.rule-row[draggable="true"] {
+    cursor: grab;
+}
+
+.rule-row.dragging {
+    opacity: 0.45;
+}
+
+.rule-row.drop-before {
+    box-shadow: inset 0 2px 0 var(--bw-accent);
+}
+
+.rule-row.drop-after {
+    box-shadow: inset 0 -2px 0 var(--bw-accent);
+}
+
+.drag-handle {
+    color: var(--bw-text-faint);
+    cursor: grab;
+}
+
+.rule-conds {
+    font-size: var(--fz-sm);
+    color: var(--bw-text-muted);
+}
+
+.rule-conds code {
+    font-size: 0.95em;
+}
+
+.cond-field {
+    min-width: 220px;
+}
+
+.cond-operator {
+    width: 190px;
+    flex-shrink: 0;
+}
+
+.action-type {
+    width: 220px;
+    flex-shrink: 0;
+}
+
+.builder-row {
+    padding: 0.5rem;
+    border-radius: var(--radius-sm);
+    background-color: var(--bw-surface-2);
+    border: 1px solid var(--bw-border);
+}
+
+.field-hint {
+    font-size: var(--fz-xs);
+    color: var(--bw-text-muted);
+    flex-basis: 100%;
+}
+
+.field-hint:empty {
+    display: none;
+}
+
+.template-list a {
+    display: block;
+    padding: 0.5rem 0.65rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--bw-border);
+    color: var(--bw-text);
+    background-color: var(--bw-surface-2);
+}
+
+.template-list a:hover {
+    border-color: var(--bw-accent);
+    text-decoration: none;
+}
+
+.template-list small {
+    display: block;
+    color: var(--bw-text-muted);
+}
+
+/* ---------------- Training ---------------- */
+
+.training-folder {
+    max-width: 320px;
+}
+
+@media (max-width: 767.98px) {
+    .detail-label {
+        width: auto;
+        white-space: normal;
+    }
+
+    .action-forms {
+        flex-direction: column;
+    }
+
+    .action-forms form,
+    .action-forms .btn {
+        width: 100%;
+    }
+
+    .cond-field,
+    .cond-operator,
+    .action-type {
+        width: 100%;
+        min-width: 0;
+    }
+}
+
+/* ---------------- Dashboard grid ---------------- */
+
+.kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+    gap: 0.75rem;
+}
+
+.legend-swatch {
+    width: 9px;
+    height: 9px;
+    background-color: var(--sw);
+}
+
+.nav-pills {
+    --bs-nav-pills-link-active-bg: var(--bw-accent-soft);
+    --bs-nav-pills-link-active-color: var(--bw-accent-text);
+    --bs-nav-link-color: var(--bw-text-muted);
+    --bs-nav-link-hover-color: var(--bw-text);
+    gap: 0.15rem;
+}
+
+/* ---------------- Account form ---------------- */
+
+.auth-fields:has(#auth_type option[value="password"]:checked) .oauth-only,
+.auth-fields:has(#auth_type option[value="oauth2"]:checked) .password-only {
+    display: none;
+}

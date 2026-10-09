@@ -1,0 +1,54 @@
+{% extends "settings_base.html" %}
+{% block settings %}
+<form method="post" action="/settings/general">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="card-subtitle">Application</h2>
+            <div class="row g-3">
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="log_level">Log level</label>
+                    <select id="log_level" name="log_level" class="form-select">
+                        {% for lvl in levels %}<option value="{{ lvl }}"{% if lvl == log_level %} selected{% endif %}>{{ lvl }}</option>{% endfor %}
+                    </select>
+                    <div class="form-text">Per-module levels are on the <a href="/settings/maintenance">Maintenance</a> page.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="db_prune_days">Log retention (days)</label>
+                    <input type="number" id="db_prune_days" name="db_prune_days" class="form-control" value="{{ db_prune_days }}" min="0">
+                    <div class="form-text">Delete log entries older than this many days. 0 keeps every log entry.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="email_prune_days">Email history retention (days)</label>
+                    <input type="number" id="email_prune_days" name="email_prune_days" class="form-control" value="{{ email_prune_days }}" min="0">
+                    <div class="form-text">Delete email records (and quarantine entries) older than this many days. 0 keeps every email record.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="dry_run">Dry run</label>
+                    <select id="dry_run" name="dry_run" class="form-select">
+                        <option value="true"{% if dry_run %} selected{% endif %}>Enabled (no IMAP actions taken)</option>
+                        <option value="false"{% if not dry_run %} selected{% endif %}>Disabled</option>
+                    </select>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="check_for_updates">Check for updates</label>
+                    <select id="check_for_updates" name="check_for_updates" class="form-select">
+                        <option value="true"{% if check_for_updates %} selected{% endif %}>Enabled</option>
+                        <option value="false"{% if not check_for_updates %} selected{% endif %}>Disabled</option>
+                    </select>
+                    <div class="form-text">Asks GitHub for the latest release once an hour.</div>
+                </div>
+                <div class="col-12 col-md-4">
+                    <label class="form-label" for="baseline_new_accounts">First scan of a new account</label>
+                    <select id="baseline_new_accounts" name="baseline_new_accounts" class="form-select">
+                        <option value="true"{% if baseline_new_accounts %} selected{% endif %}>Record existing mail only</option>
+                        <option value="false"{% if not baseline_new_accounts %} selected{% endif %}>Run the rules on existing mail</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+    <p class="small text-secondary">The web password, two-factor login and API tokens are on the <a href="/settings/security">Security</a> page. IMAP accounts are on the <a href="/accounts">Accounts</a> page.</p>
+    <button type="submit" class="btn btn-primary">Save</button>
+</form>
+{% endblock %}

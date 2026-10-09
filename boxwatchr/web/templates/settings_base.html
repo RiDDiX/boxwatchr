@@ -1,0 +1,12 @@
+{% extends "app.html" %}
+{% block title %}boxwatchr / Settings / {% for key, label, icon in groups if key == group %}{{ label }}{% endfor %}{% endblock %}
+{% block page_header %}Settings{% endblock %}
+
+{% block content %}
+<ul class="nav nav-tabs settings-tabs mb-4 flex-nowrap overflow-auto">
+    {% for key, label, icon in groups %}
+    <li class="nav-item"><a class="nav-link text-nowrap{% if key == group %} active{% endif %}"{% if key == group %} aria-current="page"{% endif %} href="/settings/{{ key }}"><i class="bi {{ icon }} me-1"></i>{{ label }}</a></li>
+    {% endfor %}
+</ul>
+{% block settings %}{% endblock %}
+{% endblock %}

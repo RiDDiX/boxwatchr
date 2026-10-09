@@ -1,12 +1,14 @@
 import sys
 import json
+import re
 import uuid
 import time
+import hashlib
 import signal as _signal
 import threading
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, message_from_string
-from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, netcheck, presets, reports, __version__
+from boxwatchr import config, imap, spam, rules, health, watchers, database, blocklists, rspamd_admin, netcheck, presets, reports, rescan, audit, __version__
 from boxwatchr.notes import action_sentence, failed_action_sentence, skipped_learn_sentence, build_notes_opener
 from boxwatchr.database import set_processing, clear_email_id_from_logs, enqueue_email, enqueue_email_update, get_known_uids, get_unprocessed_emails, get_email_by_content_hash, get_emails_by_message_id, get_email_by_uid, update_email_uid, compute_content_hash, compute_dedup_hash
 from boxwatchr.rules import TERMINAL_ACTIONS
@@ -23,6 +25,11 @@ _BANNER = r"""
 
 _LEARN_ACTIONS = {"learn_spam", "learn_ham"}
 MAX_RETRIES = 5
+MAX_URL_HOSTS = 200
+# rspamd actions that mean the score is over a spam threshold.
+_SPAM_ACTIONS = {"reject", "soft reject", "add header", "rewrite subject"}
+_URL_RE = re.compile(r"""https?://([^\s/?#"'<>\\)\]&;,]+)""", re.IGNORECASE)
+_warned = set()
 
 _decode = rules.decode_header_value
 _parse_headers = rules.parse_headers
@@ -61,33 +68,129 @@ def _message_id(raw_headers):
     # A Message-ID that is unsafe to search for counts as none.
     return imap.clean_message_id(message_from_string(raw_headers).get("Message-ID"))
 
-def _parse_attachments(raw_message):
+def _warn_once(key, message, *args):
+    if key not in _warned:
+        _warned.add(key)
+        logger.warning(message, *args)
+
+def url_hosts(text):
+    """The hosts of the http(s) links in a text, lowercased, in order."""
+    hosts = []
+    for match in _URL_RE.finditer(text or ""):
+        host = match.group(1).rsplit("@", 1)[-1]
+        # An IPv6 literal keeps its colons; anything else loses the port.
+        host = host[1:] if host.startswith("[") else host.split(":", 1)[0]
+        host = host.strip(".").lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+def _part_text(part):
+    payload = part.get_payload(decode=True) or b""
+    try:
+        return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+def analyze_message(raw_message):
+    """What the body tells: the attachments as the rules see them, every
+    part that is not body text with its SHA-256 (for detect) and the link
+    hosts of the text and HTML parts."""
+    result = {"attachments": [], "parts": [], "url_hosts": [], "attachment_hashes": []}
     if not raw_message:
-        return []
-    attachments = []
+        return result
     try:
         if isinstance(raw_message, bytes):
             msg = message_from_bytes(raw_message)
         else:
             msg = message_from_string(raw_message)
+        hosts = []
         for part in msg.walk():
-            if part.get_content_disposition() == "inline":
-                continue
             filename = part.get_filename()
-            if not filename:
+            content_type = (part.get_content_type() or "").lower()
+            ext = filename.rsplit(".", 1)[-1].lower() if filename and "." in filename else ""
+            disposition = part.get_content_disposition()
+            if filename and disposition != "inline":
+                result["attachments"].append({"name": filename, "extension": ext, "content_type": content_type})
+            if part.is_multipart():
                 continue
-            content_type = part.get_content_type() or ""
-            if ";" in content_type:
-                content_type = content_type.split(";")[0].strip()
-            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-            attachments.append({
-                "name": filename,
-                "extension": ext,
-                "content_type": content_type.lower(),
-            })
+            if not filename and disposition != "attachment" and content_type in ("text/plain", "text/html"):
+                hosts.extend(url_hosts(_part_text(part)))
+                continue
+            payload = part.get_payload(decode=True) or b""
+            digest = hashlib.sha256(payload).hexdigest()
+            result["parts"].append({"name": filename or "", "extension": ext, "content_type": content_type,
+                                    "sha256": digest, "size": len(payload), "payload": payload})
+            if digest not in result["attachment_hashes"]:
+                result["attachment_hashes"].append(digest)
+        result["url_hosts"] = list(dict.fromkeys(hosts))[:MAX_URL_HOSTS]
     except Exception as e:
         logger.warning("Could not parse attachments: %s", e)
-    return attachments
+    return result
+
+def _parse_attachments(raw_message):
+    return analyze_message(raw_message)["attachments"]
+
+def list_info(headers):
+    """(list_id, is_newsletter) from the parsed headers."""
+    try:
+        from boxwatchr import newsletters
+        info = newsletters.classify(headers)
+        return info["list_id"][:255] or None, bool(info["is_newsletter"])
+    except Exception as e:
+        _warn_once("newsletters", "Newsletter detection is not available: %s", e)
+        return None, False
+
+def _count_newsletter(row, flags):
+    try:
+        from boxwatchr import newsletters
+        newsletters.upsert(row, flags)
+    except Exception as e:
+        logger.warning("Could not count the newsletter of %s: %s", row.get("sender"), e,
+                       extra={"email_id": row.get("email_id")})
+
+def _sending_ip(raw_headers, authserv_id=""):
+    """The first public IP in the Received headers, as the geo check finds it, or ""."""
+    try:
+        from boxwatchr.detect import geo
+        received = [str(h) for h in message_from_string(raw_headers or "").get_all("Received") or []]
+        ip = geo.sending_ip(received, authserv_id)
+    except Exception:
+        return ""
+    return str(ip) if ip is not None else ""
+
+def _record_sender(account_id, email_data, spam_flag, email_id, authserv_id=""):
+    # After enrich, so sender_is_new described this message.
+    try:
+        from boxwatchr.detect import senders
+        senders.record(account_id, email_data["sender"], email_data["sender_display_name"] or "",
+                       _sending_ip(email_data["raw_headers"], authserv_id), spam_flag)
+    except Exception as e:
+        _warn_once("senders", "Could not update the sender history: %s", e)
+
+def enrich_message(account, raw_message, headers, email_data, analysis, spam_score, rspamd_symbols):
+    """detect.enrich for one message: the detection fields the rules can
+    match. {} when the detection package is missing or fails."""
+    try:
+        from boxwatchr import detect
+        options = database.account_options(account.get("id"))
+        ctx = {
+            "account": {k: v for k, v in dict(options, **account).items() if k != "password"},
+            "raw_message": raw_message if isinstance(raw_message, bytes) else (raw_message or "").encode(),
+            "headers": headers,
+            "sender": email_data["sender"],
+            "sender_display_name": email_data["sender_display_name"],
+            "recipients": list(email_data["recipients"]),
+            "attachments": analysis["parts"],
+            "url_hosts": analysis["url_hosts"],
+            "rspamd_symbols": list(rspamd_symbols or []),
+            "spam_score": spam_score,
+        }
+        result = detect.enrich(ctx)
+        return json.loads(json.dumps(result if isinstance(result, dict) else {}, default=str))
+    except Exception as e:
+        _warn_once("detect", "Detection is not available, continuing without it: %s", e)
+        return {}
 
 def _run_actions(client, uid, actions, raw_message, email_id, account_name):
     """Run the merged actions in order. One failing action does not stop
@@ -179,9 +282,223 @@ def _history_entries(executed, processed_at):
         entries.append(entry)
     return entries
 
-def _rule_matched_json(matched_rules):
+def _rule_matched_json(matched_rules, shadow=False):
     summary = rules.summarize_matches(matched_rules)
+    if summary and shadow:
+        summary["shadow"] = True
     return json.dumps(summary) if summary else None
+
+def _shadow_everything(options):
+    if options["shadow"]:
+        return True
+    try:
+        return database.get_config("shadow_mode_global", "false") == "true"
+    except Exception:
+        return False
+
+def _trash_first(actions, account_id, options):
+    """With trash_first a move to the spam folder goes to the Trash folder
+    instead, when the Trash folder is known."""
+    if not options["trash_first"]:
+        return actions
+    trash = reports.trash_folder_of(account_id, options)
+    spam_folder = reports.spam_folder_of(account_id)
+    if not trash:
+        return actions
+    return [dict(a, destination=trash) if a["type"] == "move" and a["destination"] == spam_folder else a
+            for a in actions]
+
+def _rule_for(action, matched_rules):
+    """The matched rule an action came from: the last one that has it."""
+    for rule in reversed(matched_rules):
+        if any(a["type"] == action["type"] for a in rule["actions"]):
+            return rule
+    return matched_rules[-1] if matched_rules else None
+
+def _rule_details(rule, **extra):
+    if rule is None:
+        return extra
+    return dict(extra, rule=rule["name"], rule_id=rule.get("id"),
+                conditions=[c["field"] for c in rule["conditions"]])
+
+def _shadow_note(would):
+    sentences = []
+    for action in would:
+        text = action_sentence(action, True)
+        sentences.append("Shadow: %s%s" % (text[:1].lower(), text[1:]))
+    return " ".join(sentences)
+
+def _run_message(client, uid, account, folder, email_id, email_data, raw_message, scores, enrich,
+                 budget=None, preview=False, extra_note=None, count_sender=False, done=None):
+    """Evaluate the rules for one message and run their actions. With
+    preview, in shadow mode (account or global) and for rules in shadow mode
+    the actions are only worked out and noted. done lists actions that were
+    already carried out on the message (a rescan): they are not run again.
+    Returns (fields, info): fields are the emails columns that follow from
+    it, info holds what ran ("executed", "all_ok") and what would have
+    ("would")."""
+    spam_score, rspamd_action, rspamd_symbols = scores
+    account_id = account.get("id") or None
+    options = database.account_options(account_id)
+    kwargs = dict(spam_score=spam_score, rspamd_action=rspamd_action, rspamd_symbols=rspamd_symbols,
+                  list_flags=_resolve_list_flags(account_id, email_data["sender"]), email_id=email_id,
+                  account_id=account_id, extra_fields=enrich)
+    matched = rules.evaluate(email_data, **kwargs)
+    if preview or _shadow_everything(options):
+        live = []
+    elif any(r.get("shadow") for r in matched):
+        # As if the shadow rules were not there; they only add notes.
+        live = rules.evaluate(email_data, skip_shadow=True, **kwargs)
+    else:
+        live = matched
+
+    def prepared(matched_rules):
+        merged = _trash_first(rules.merge_actions(matched_rules), account_id, options)
+        # Moving a message to the folder it is in does nothing.
+        return [a for a in merged if not (a["type"] == "move" and a["destination"] == folder)
+                and a not in (done or ())]
+
+    actions = prepared(live)
+    would = [a for a in prepared(matched) if a not in actions] if matched is not live else []
+
+    if budget is not None and not config.DRYRUN and any(a["type"] == "move" for a in actions):
+        budget.take()
+    if raw_message is None and client is not None and not config.DRYRUN and any(a["type"] in _LEARN_ACTIONS for a in actions):
+        message = imap.fetch_message(client, uid)
+        if message is not None:
+            raw_message = message[uid].get(b"BODY[]", b"")
+
+    executed, all_ok, rspamd_learned = _run_actions(client, uid, actions, raw_message, email_id, account.get("name"))
+    processed_at = _now()
+    notes = _build_notes(live or matched, executed, extra_note)
+    if would:
+        notes += " " + _shadow_note(would)
+    fields = {
+        "rule_matched": _rule_matched_json(live or matched, shadow=not live),
+        "actions": actions,
+        "processed_at": processed_at,
+        "processed_notes": notes,
+        "history": _history_entries(executed, processed_at),
+        "rspamd_learned": rspamd_learned,
+        "shadow": 1 if would else 0,
+        "enrich": enrich,
+    }
+    moved = next((a for a, state in executed if a["type"] == "move" and state == "ok"), None)
+    spam_folder = reports.spam_folder_of(account_id)
+    if moved and not config.DRYRUN:
+        # Only the spam folder and the Trash count as spam; sorting moves (Newsletters, Archive) do not.
+        fields.update(quarantined_at=processed_at, quarantine_folder=moved["destination"], origin_folder=folder,
+                      is_spam=int(moved["destination"] in (spam_folder, reports.trash_folder_of(account_id, options))))
+
+    if not preview and not config.DRYRUN:
+        for action, state in executed:
+            if state == "ok" and action["type"] != "keep":
+                rule = _rule_for(action, live)
+                audit.record(account_id, email_id, "rule", action["type"], "rule '%s'" % rule["name"] if rule else "",
+                             _rule_details(rule, destination=action.get("destination"), folder=folder,
+                                           score=spam_score))
+        if would:
+            first = next((a for a in would if a["type"] == "move"), would[0])
+            audit.record(account_id, email_id, "rule", "shadow",
+                         "would: %s" % ", ".join(a["type"] for a in would),
+                         _rule_details(_rule_for(first, matched), actions=would, folder=folder, score=spam_score))
+        payload = {"email_id": email_id, "sender": email_data["sender"], "subject": email_data["subject"],
+                   "score": spam_score, "account": account.get("name")}
+        if moved and moved["destination"] in (spam_folder, reports.trash_folder_of(account_id, options)):
+            audit.notify("quarantined", account_id, dict(payload, folder=moved["destination"]))
+        elif not moved and rspamd_action in _SPAM_ACTIONS:
+            audit.notify("high_score_kept", account_id, dict(payload, action=rspamd_action))
+        if count_sender and account_id:
+            _record_sender(account_id, email_data,
+                           bool(moved and moved["destination"] == spam_folder) or rspamd_learned == "spam", email_id,
+                           options.get("authserv_id") or "")
+    return fields, {"matched": matched, "live": live, "would": would, "executed": executed, "all_ok": all_ok}
+
+def _email_data(sender, subject, recipients, raw_headers, attachments, headers):
+    return {
+        "sender": sender,
+        "sender_display_name": rules.sender_display_name(raw_headers),
+        "subject": subject,
+        "recipients": recipients,
+        "raw_headers": raw_headers,
+        "attachments": attachments,
+        "headers": headers,
+    }
+
+def scan_message(client, uid, msg_data, account, folder, email_id, uidvalidity=None, budget=None, preview=False,
+                 count_sender=False, done=None):
+    """Score, enrich and evaluate one fetched message, then run its actions
+    (preview: only work out what they would be). Returns (row, info): row
+    holds everything enqueue_email takes, info is what _run_message reports
+    plus "pending", set when rspamd was unavailable and nothing ran."""
+    account_name = account.get("name")
+    raw_message = msg_data.get(b"BODY[]", b"")
+    sender, subject, date_received, recipients = _envelope_fields(msg_data.get(b"ENVELOPE"))
+    raw_headers = _header_block(raw_message)
+    message_id = _message_id(raw_headers)
+    analysis = analyze_message(raw_message)
+    logger.debug(
+        "[%s] Email UID %s: %s attachment(s): %s",
+        account_name, uid, len(analysis["attachments"]), [a["name"] for a in analysis["attachments"]],
+        extra={"email_id": email_id}
+    )
+    headers = _parse_headers(raw_headers)
+    email_data = _email_data(sender, subject, recipients, raw_headers, analysis["attachments"], headers)
+    list_id, is_newsletter = list_info(headers)
+    row = {
+        "uid": str(uid),
+        "folder": folder,
+        "sender": sender,
+        "recipients": ",".join(recipients),
+        "subject": subject,
+        "date_received": date_received,
+        "message_size": msg_data.get(b"RFC822.SIZE", 0),
+        "raw_headers": raw_headers,
+        "attachments": analysis["attachments"],
+        "email_id": email_id,
+        "message_id": message_id or None,
+        "account_id": account.get("id") or None,
+        "content_hash": compute_dedup_hash(message_id, sender, subject, date_received, recipients),
+        "uidvalidity": uidvalidity,
+        "url_hosts": analysis["url_hosts"],
+        "attachment_hashes": analysis["attachment_hashes"],
+        "list_id": list_id,
+        "is_newsletter": is_newsletter,
+    }
+
+    rspamd_result = spam.check_message(raw_message, email_id=email_id, sender=sender, recipients=recipients)
+    if rspamd_result is None or rspamd_result.get("error") == "transient":
+        # Keep the row pending; reprocess_pending_emails scores it later.
+        logger.warning(
+            "[%s] rspamd unavailable for UID %s, will retry",
+            account_name, uid, extra={"email_id": email_id}
+        )
+        row.update(spam_score=None, rule_matched=None, actions=[], processed=0, processed_at=_now(),
+                   processed_notes="rspamd unavailable, will retry.", history=[])
+        return row, {"pending": True, "matched": [], "live": [], "would": [], "executed": [], "all_ok": True}
+
+    extra_note = None
+    if "error" in rspamd_result:
+        logger.warning(
+            "[%s] rspamd could not score UID %s (%s), continuing without a score",
+            account_name, uid, rspamd_result.get("detail"), extra={"email_id": email_id}
+        )
+        extra_note = "rspamd could not score this message (%s)." % rspamd_result.get("detail")
+        scores = (None, None, [])
+    else:
+        scores = (rspamd_result["score"], rspamd_result["action"], rspamd_result["symbols"])
+    row.update(spam_score=scores[0], rspamd_action=scores[1], rspamd_symbols=scores[2])
+
+    enrich = enrich_message(account, raw_message, headers, email_data, analysis, scores[0], scores[2])
+    fields, info = _run_message(client, uid, account, folder, email_id, email_data, raw_message, scores, enrich,
+                                budget=budget, preview=preview, extra_note=extra_note, count_sender=count_sender,
+                                done=done)
+    row.update(fields)
+    row["processed"] = 0 if (config.DRYRUN or not info["all_ok"]) else 1
+    if not info["all_ok"] and not config.DRYRUN:
+        row["processed_notes"] += " Will retry."
+    info["pending"] = False
+    return row, info
 
 def _stopping(stop_event):
     return stop_event is not None and stop_event.is_set()
@@ -292,6 +609,7 @@ def startup_scan(client, account, uidvalidity=None, stop_event=None):
 
     logger.info("[%s] Found %s untracked email(s) in %s, processing now", account["name"], len(untracked), folder)
 
+    budget = rescan.MoveBudget(database.account_options(account_id)["max_moves_per_run"])
     for uid in sorted(untracked, reverse=True):
         if _stopping(stop_event):
             logger.info("[%s] Watcher stopping, the rest of the scan runs on the next start", account["name"])
@@ -302,7 +620,11 @@ def startup_scan(client, account, uidvalidity=None, stop_event=None):
             if message is None:
                 logger.info("[%s] UID %s disappeared before it could be fetched, skipping", account["name"], uid)
                 continue
-            process_email(client, uid, message, account=account, current_uids=current_uids, uidvalidity=uidvalidity)
+            process_email(client, uid, message, account=account, current_uids=current_uids, uidvalidity=uidvalidity,
+                          budget=budget)
+        except rescan.MoveLimitReached:
+            rescan.move_limit_reached(account, "scan of %s" % folder, budget)
+            break
         except Exception as e:
             logger.error("[%s] Failed to process email UID %s during startup scan: %s", account["name"], uid, e)
 
@@ -324,11 +646,15 @@ def reprocess_pending_emails(client, current_uids, account, stop_event=None):
 
     logger.info("[%s] Found %s pending email(s) to reprocess", account["name"], len(pending))
 
+    budget = rescan.MoveBudget(database.account_options(account["id"])["max_moves_per_run"])
     for row in pending:
         if _stopping(stop_event):
             break
         try:
-            _reprocess_one(client, current_uids, account, row)
+            _reprocess_one(client, current_uids, account, row, budget)
+        except rescan.MoveLimitReached:
+            rescan.move_limit_reached(account, "retry of pending mail", budget)
+            break
         except Exception as e:
             # One bad row must not keep the watcher from reaching its watch loop.
             logger.error(
@@ -338,8 +664,7 @@ def reprocess_pending_emails(client, current_uids, account, stop_event=None):
 
     logger.debug("[%s] Pending email reprocessing complete", account["name"])
 
-def _reprocess_one(client, current_uids, account, row):
-    account_id = account["id"]
+def _reprocess_one(client, current_uids, account, row, budget=None):
     email_id = row["id"]
     uid = int(row["uid"])
     spam_score = row["spam_score"]
@@ -422,44 +747,38 @@ def _reprocess_one(client, current_uids, account, row):
             rescored = True
 
     headers = _parse_headers(row["raw_headers"] or "")
-    email_data = {
-        "sender": row["sender"] or "",
-        "sender_display_name": rules.sender_display_name(row["raw_headers"] or ""),
-        "subject": row["subject"] or "",
-        "recipients": [r for r in row["recipients"].split(",") if r] if row["recipients"] else [],
-        "raw_headers": row["raw_headers"] or "",
-        "attachments": json.loads(row["attachments"] or "[]"),
-        "headers": headers,
-    }
-
-    matched_rules = rules.evaluate(
-        email_data,
-        spam_score=spam_score,
-        rspamd_action=stored_action,
-        rspamd_symbols=stored_symbols,
-        list_flags=_resolve_list_flags(account_id, row["sender"] or ""),
-        email_id=email_id,
-        account_id=account_id,
+    email_data = _email_data(
+        row["sender"] or "", row["subject"] or "",
+        [r for r in row["recipients"].split(",") if r] if row["recipients"] else [],
+        row["raw_headers"] or "", json.loads(row["attachments"] or "[]"), headers,
     )
-    actions = rules.merge_actions(matched_rules)
-    rule_name = ", ".join(r["name"] for r in matched_rules) or "none"
+    if raw_message is not None:
+        enrich = enrich_message(account, raw_message, headers, email_data, analyze_message(raw_message),
+                                spam_score, stored_symbols)
+    else:
+        try:
+            enrich = json.loads(row["enrich"] or "{}")
+        except (TypeError, ValueError):
+            enrich = {}
+
+    fields, info = _run_message(
+        client, uid, account, account["folder"], email_id, email_data, raw_message,
+        (spam_score, stored_action, stored_symbols), enrich, budget=budget, extra_note=extra_note,
+        # A row without a score was never evaluated, so its sender is not counted yet.
+        count_sender=row["spam_score"] is None,
+    )
+    actions = fields["actions"]
+    rule_name = ", ".join(r["name"] for r in info["live"]) or "none"
     logger.info(
         "[%s] Pending email UID %s re-evaluated: rule=%s, %s action(s): %s",
         account["name"], uid, rule_name, len(actions), [a["type"] for a in actions],
         extra={"email_id": email_id}
     )
-
-    if raw_message is None and not config.DRYRUN and any(a["type"] in _LEARN_ACTIONS for a in actions):
-        message = imap.fetch_message(client, uid)
-        if message is not None:
-            raw_message = message[uid].get(b"BODY[]", b"")
-
-    executed, all_ok, rspamd_learned = _run_actions(client, uid, actions, raw_message, email_id, account["name"])
-    processed_notes = _build_notes(matched_rules, executed, extra_note)
+    processed_notes = fields["processed_notes"]
 
     if config.DRYRUN:
         processed = 0
-    elif all_ok:
+    elif info["all_ok"]:
         processed = 1
     else:
         processed, retry_count, processed_notes = _retry_or_give_up(retry_count, processed_notes)
@@ -467,17 +786,23 @@ def _reprocess_one(client, current_uids, account, row):
     current_history = json.loads(row["history"] or "[]")
     enqueue_email_update(
         email_id,
-        _rule_matched_json(matched_rules),
+        fields["rule_matched"],
         actions,
         processed=processed,
-        processed_at=processed_at,
+        processed_at=fields["processed_at"],
         processed_notes=processed_notes,
-        history=current_history + _history_entries(executed, processed_at),
-        rspamd_learned=rspamd_learned,
+        history=current_history + fields["history"],
+        rspamd_learned=fields["rspamd_learned"],
         spam_score=spam_score if rescored else None,
         rspamd_action=stored_action if rescored else None,
         rspamd_symbols=stored_symbols if rescored else None,
         retry_count=retry_count,
+        shadow=fields["shadow"],
+        enrich=enrich if raw_message is not None else None,
+        quarantined_at=fields.get("quarantined_at"),
+        quarantine_folder=fields.get("quarantine_folder"),
+        origin_folder=fields.get("origin_folder"),
+        is_spam=fields.get("is_spam"),
     )
     logger.debug("[%s] Enqueued update for pending email %s", account["name"], email_id, extra={"email_id": email_id})
 
@@ -540,6 +865,8 @@ def _is_separate_copy(client, existing, folder, current_uids, message_id):
     history = reports.row_history(existing)
     if history and history[-1].get("action") == "report_ham":
         return False, "reported as not spam and moved back"
+    if history and history[-1].get("action") in ("release", "undo"):
+        return False, "released from quarantine and moved back"
     if existing["folder"] != folder:
         return False, "tracked in %s" % existing["folder"]
     try:
@@ -563,16 +890,16 @@ def _is_separate_copy(client, existing, folder, current_uids, message_id):
         return True, "UID %s was moved to %s and is still there" % (existing_uid, destination)
     return False, "UID %s was moved to %s and is no longer there, so it was moved back" % (existing_uid, destination)
 
-def process_email(client, uid, message, account=None, current_uids=None, uidvalidity=None):
+def process_email(client, uid, message, account=None, current_uids=None, uidvalidity=None, budget=None):
     # Use account dict if provided, fall back to config globals
-    account_id = account["id"] if account else config.ACCOUNT_ID
-    account_name = account["name"] if account else config.ACCOUNT_NAME
-    folder = account["folder"] if account else config.IMAP_FOLDER
+    if account is None:
+        account = {"id": config.ACCOUNT_ID, "name": config.ACCOUNT_NAME, "folder": config.IMAP_FOLDER}
+    account_name = account["name"]
+    folder = account["folder"]
 
     # An empty string would still get inserted into emails.account_id and
     # then hit the FK as soon as the flusher runs. Treat it as missing.
-    if not account_id:
-        account_id = None
+    account_id = account["id"] or None
 
     if not message or not message.get(uid):
         logger.info("[%s] UID %s was not returned by the server, skipping", account_name, uid)
@@ -630,122 +957,50 @@ def process_email(client, uid, message, account=None, current_uids=None, uidvali
                 email_id = existing["id"]
                 update_email_uid(email_id, str(uid), account_id=account_id, folder=folder, uidvalidity=uidvalidity)
                 email_enqueued = True
+                if account_id:
+                    try:
+                        reports.moved_back(account, existing, raw_message)
+                    except Exception as e:
+                        logger.error("[%s] Could not report UID %s as not spam after it was moved back: %s",
+                                     account_name, uid, e, extra={"email_id": email_id})
                 return
 
-        attachments = _parse_attachments(raw_message)
-        logger.debug(
-            "[%s] Email UID %s: %s attachment(s): %s",
-            account_name, uid, len(attachments), [a["name"] for a in attachments],
-            extra={"email_id": email_id}
-        )
-
-        headers = _parse_headers(raw_headers)
-        email_data = {
-            "sender": sender,
-            "sender_display_name": rules.sender_display_name(raw_headers),
-            "subject": subject,
-            "recipients": recipients,
-            "raw_headers": raw_headers,
-            "attachments": attachments,
-            "headers": headers,
-        }
-        row = {
-            "uid": str(uid),
-            "folder": folder,
-            "sender": sender,
-            "recipients": ",".join(recipients),
-            "subject": subject,
-            "date_received": date_received,
-            "message_size": message_size,
-            "raw_headers": raw_headers,
-            "attachments": attachments,
-            "email_id": email_id,
-            "message_id": message_id or None,
-            "account_id": account_id,
-            "content_hash": content_hash,
-            "uidvalidity": uidvalidity,
-        }
-
         logger.info("[%s] Processing email UID %s from %s", account_name, uid, sender, extra={"email_id": email_id})
+        if account_id:
+            try:
+                reports.remember_keywords(account_id, folder, uid, msg_data.get(b"FLAGS"))
+            except Exception as e:
+                logger.warning("[%s] Could not note the keywords of UID %s: %s", account_name, uid, e,
+                               extra={"email_id": email_id})
 
-        rspamd_result = spam.check_message(raw_message, email_id=email_id, sender=sender, recipients=recipients)
-        if rspamd_result is None or rspamd_result.get("error") == "transient":
-            # Keep the row pending; reprocess_pending_emails scores it later.
-            logger.warning(
-                "[%s] rspamd unavailable for UID %s, will retry",
-                account_name, uid, extra={"email_id": email_id}
-            )
-            enqueue_email(
-                spam_score=None, rule_matched=None, actions=[], processed=0,
-                processed_at=_now(), processed_notes="rspamd unavailable, will retry.",
-                history=[], **row
-            )
-            email_enqueued = True
+        row, info = scan_message(client, uid, msg_data, account, folder, email_id, uidvalidity=uidvalidity,
+                                 budget=budget, count_sender=True)
+        enqueue_email(**row)
+        email_enqueued = True
+        if row["is_newsletter"] and account_id:
+            _count_newsletter(row, msg_data.get(b"FLAGS"))
+        if info["pending"]:
             return
 
-        extra_note = None
-        if "error" in rspamd_result:
-            logger.warning(
-                "[%s] rspamd could not score UID %s (%s), continuing without a score",
-                account_name, uid, rspamd_result.get("detail"), extra={"email_id": email_id}
-            )
-            extra_note = "rspamd could not score this message (%s)." % rspamd_result.get("detail")
-            spam_score = None
-            rspamd_action = None
-            rspamd_symbols = []
-        else:
-            spam_score = rspamd_result["score"]
-            rspamd_action = rspamd_result["action"]
-            rspamd_symbols = rspamd_result["symbols"]
-
-        matched_rules = rules.evaluate(
-            email_data,
-            spam_score=spam_score,
-            rspamd_action=rspamd_action,
-            rspamd_symbols=rspamd_symbols,
-            list_flags=_resolve_list_flags(account_id, sender),
-            email_id=email_id,
-            account_id=account_id,
-        )
-        actions = rules.merge_actions(matched_rules)
-        rule_name = ", ".join(r["name"] for r in matched_rules) or "none"
-
+        actions = row["actions"]
+        rule_name = ", ".join(r["name"] for r in info["live"]) or "none"
         logger.debug(
             "[%s] Email UID %s: spam_score=%s, rule=%s, %s action(s): %s",
-            account_name, uid, spam_score, rule_name, len(actions), [a["type"] for a in actions],
+            account_name, uid, row["spam_score"], rule_name, len(actions), [a["type"] for a in actions],
             extra={"email_id": email_id}
         )
-
-        executed, all_ok, rspamd_learned = _run_actions(client, uid, actions, raw_message, email_id, account_name)
-        processed_at = _now()
-        processed_notes = _build_notes(matched_rules, executed, extra_note)
-        if not all_ok and not config.DRYRUN:
-            processed_notes += " Will retry."
-
-        enqueue_email(
-            spam_score=spam_score,
-            rule_matched=_rule_matched_json(matched_rules),
-            actions=actions,
-            processed=0 if (config.DRYRUN or not all_ok) else 1,
-            processed_at=processed_at,
-            processed_notes=processed_notes,
-            history=_history_entries(executed, processed_at),
-            rspamd_learned=rspamd_learned,
-            rspamd_action=rspamd_action,
-            rspamd_symbols=rspamd_symbols,
-            **row
-        )
-
-        email_enqueued = True
         logger.info(
-            "[%s] Email UID %s processed: actions=[%s], rule=%s, spam_score=%s%s",
-            account_name, uid, ", ".join(a["type"] for a in actions) if actions else "none", rule_name, spam_score,
-            "" if all_ok else " (some actions failed, will retry)",
+            "[%s] Email UID %s processed: actions=[%s], rule=%s, spam_score=%s%s%s",
+            account_name, uid, ", ".join(a["type"] for a in actions) if actions else "none", rule_name,
+            row["spam_score"], "" if info["all_ok"] else " (some actions failed, will retry)",
+            " (shadow: %s)" % ", ".join(a["type"] for a in info["would"]) if info["would"] else "",
             extra={"email_id": email_id}
         )
 
+    except rescan.MoveLimitReached:
+        raise
     except Exception as e:
-        logger.error("[%s] Failed to process email UID %s: %s", account_name if account else "default", uid, e)
+        logger.error("[%s] Failed to process email UID %s: %s", account_name, uid, e)
         raise
     finally:
         if email_id is not None and not email_enqueued:
@@ -753,6 +1008,14 @@ def process_email(client, uid, message, account=None, current_uids=None, uidvali
         set_processing(False)
 
 watchers.set_pipeline(startup_scan, reprocess_pending_emails, process_email)
+rescan.set_pipeline(scan_message)
+
+def _notify(call):
+    try:
+        from boxwatchr import notify
+        getattr(notify, call)()
+    except Exception as e:
+        logger.error("Could not %s the notifications: %s", call, e)
 
 def _wait_for_shutdown():
     # Polls instead of Event.wait() so the SIGTERM handler never contends
@@ -794,6 +1057,7 @@ def _start():
     rspamd_admin.restore_managed_files()
     health.start_monitor()
     blocklists.start_refresher()
+    _notify("start")
 
     if not config.SETUP_COMPLETE:
         logger.info("First-run setup required. Open the web dashboard to complete setup; monitoring starts as soon as it is saved.")
@@ -831,6 +1095,7 @@ def main():
         logger.info("Shutting down")
     finally:
         blocklists.stop_refresher()
+        _notify("stop")
         reports.stop_all()
         # Write what is queued before the watchers get up to 15 s to stop.
         database.flush()
