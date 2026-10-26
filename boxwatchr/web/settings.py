@@ -37,7 +37,7 @@ PROCESSING_FLAGS = (
 )
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,100}$")
 # Optional API keys for the attachment hash lookups: (config key, label).
-LOOKUP_KEYS = (("hash_vt_key", "VirusTotal API key"), ("hash_mb_key", "MalwareBazaar Auth-Key"))
+LOOKUP_KEYS = (("hash_vt_key", "VirusTotal API key"), ("hash_mb_key", "abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)"))
 
 
 def settings_page(group, template, **context):

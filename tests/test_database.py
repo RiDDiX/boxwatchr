@@ -100,8 +100,8 @@ class MigrationTests(unittest.TestCase):
 
         fresh = schema_of(fresh_path)
         migrated = schema_of(migrated_path)
-        self.assertEqual(fresh[3], 9)
-        self.assertEqual(migrated[3], 9)
+        self.assertEqual(fresh[3], 10)
+        self.assertEqual(migrated[3], 10)
         self.assertEqual(fresh[0], migrated[0])
         self.assertEqual(fresh[1], migrated[1])
         self.assertEqual(fresh[2], migrated[2])
@@ -209,6 +209,24 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(row["enabled"], 0)
         self.assertEqual(len(database.get_blocklist_sources()), 9)
 
+    def test_v10_adds_feed_auth_columns(self):
+        support.fresh_db()
+        database.set_blocklist_source_auth("builtin-urlhaus", "Auth-Key", "secret")
+        with database._db() as conn:
+            with database._transaction(conn):
+                database._migrate_v9_to_v10(conn)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(blocklist_sources)")}
+        self.assertTrue({"auth_header", "auth_key"} <= columns)
+        row = database.get_blocklist_source("builtin-urlhaus")
+        from boxwatchr import crypto
+        self.assertEqual(crypto.decrypt_password(row["auth_key"]), "secret")
+        self.assertEqual(database.get_blocklist_source("builtin-disposable")["auth_header"], "Auth-Key")
+        database.set_blocklist_source_auth("builtin-urlhaus", "X-Key")
+        row = database.get_blocklist_source("builtin-urlhaus")
+        self.assertEqual((row["auth_header"], crypto.decrypt_password(row["auth_key"])), ("X-Key", "secret"))
+        database.set_blocklist_source_auth("builtin-urlhaus", "X-Key", "")
+        self.assertIsNone(database.get_blocklist_source("builtin-urlhaus")["auth_key"])
+
     def test_v8_takes_link_host_feeds_and_keeps_entries(self):
         support.fresh_db()
         with database._db() as conn:
@@ -229,6 +247,7 @@ class MigrationTests(unittest.TestCase):
             with database._transaction(conn):
                 database._migrate_v7_to_v8(conn)
                 database._migrate_v7_to_v8(conn)
+                database._apply_v10(conn)
         row = database.get_blocklist_source("builtin-disposable")
         self.assertEqual((row["enabled"], row["etag"]), (0, "e1"))
         self.assertEqual(database.count_entries("builtin-disposable"), 1)
@@ -746,6 +765,8 @@ class CryptoTests(unittest.TestCase):
             "channel": lambda token: execute("INSERT INTO notifications (id, kind, config) VALUES ('n', 'ntfy', ?)",
                                              (json.dumps({"token": token}),)),
             "job": lambda token: database.insert_job("carddav_import", "acct", {"password": token}),
+            "feed": lambda token: execute("UPDATE blocklist_sources SET auth_key = ? WHERE id = 'builtin-urlhaus'",
+                                          (token,)),
         }
         for label, store in cases.items():
             with self.subTest(label):

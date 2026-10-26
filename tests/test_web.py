@@ -639,6 +639,35 @@ class BlocklistLabelTests(WebTestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("link hosts", r.get_data(as_text=True))
 
+    def test_feed_auth_key_is_encrypted_and_never_shown(self):
+        r = self.post("/blocklists/add", name="Keyed", url="https://example.org/keyed.txt", kind="domain",
+                      refresh_hours="6", auth_key="feed-secret-1")
+        self.assertEqual(r.status_code, 302)
+        [row] = [s for s in database.get_blocklist_sources() if s["name"] == "Keyed"]
+        self.assertNotEqual(row["auth_key"], "feed-secret-1")
+        self.assertEqual(crypto.decrypt_password(row["auth_key"]), "feed-secret-1")
+        self.assertEqual(row["auth_header"], "Auth-Key")
+        r = self.post("/blocklists/add", name="Bad", url="https://example.org/bad.txt", kind="domain",
+                      refresh_hours="6", auth_header="Bad Header")
+        self.assertEqual(r.status_code, 400)
+
+        path = "/blocklists/%s/auth" % row["id"]
+        self.assertEqual(self.post(path, auth_header="X-Key", auth_key="").status_code, 302)
+        row = database.get_blocklist_source(row["id"])
+        self.assertEqual((row["auth_header"], crypto.decrypt_password(row["auth_key"])), ("X-Key", "feed-secret-1"))
+        self.post("/blocklists/builtin-urlhaus/auth", auth_header="Auth-Key", auth_key="abuse-secret-2")
+        self.assertEqual(crypto.decrypt_password(database.get_blocklist_source("builtin-urlhaus")["auth_key"]),
+                         "abuse-secret-2")
+        html = self.c.get("/blocklists").get_data(as_text=True)
+        self.assertIn("auth key set", html)
+        for page in (html, self.c.get("/blocklists/status.json").get_data(as_text=True)):
+            for secret in ("feed-secret-1", "abuse-secret-2", row["auth_key"]):
+                self.assertNotIn(secret, page)
+
+        self.post(path, auth_header="X-Key", clear_auth_key="1")
+        self.assertIsNone(database.get_blocklist_source(row["id"])["auth_key"])
+        self.assertEqual(self.post("/blocklists/nope/auth", auth_key="x").status_code, 404)
+
 
 def _rules(*actions_list):
     return json.dumps([

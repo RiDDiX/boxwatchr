@@ -13,9 +13,11 @@ from boxwatchr import blocklists, config, database, netcheck, notify, rspamd_adm
 class Handler(http.server.BaseHTTPRequestHandler):
     files = {}
     requests = []
+    auth = []
 
     def do_GET(self):
         Handler.requests.append((self.path, self.headers.get("If-None-Match")))
+        Handler.auth.append((self.path, self.headers.get("Auth-Key")))
         if self.path == "/drip":
             # Never finishes, but each piece comes well within the read timeout.
             self.send_response(200)
@@ -32,6 +34,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/list.txt")
+            self.end_headers()
+            return
+        if self.path == "/away":
+            self.send_response(302)
+            self.send_header("Location", "http://localhost:%s/list.txt" % self.server.server_address[1])
             self.end_headers()
             return
         body = Handler.files.get(self.path)
@@ -296,6 +303,7 @@ class FetchTests(unittest.TestCase):
         Handler.files = {"/list.txt": b"# feed\nspam.example\n0.0.0.0 ads.example\nnot valid\n",
                          "/empty.txt": b"<html>oops</html>\n"}
         Handler.requests = []
+        Handler.auth = []
         self._local = netcheck.is_local_target
         self._dirs = (config.RSPAMD_LOCAL_D, config.RSPAMD_MAPS_DIR)
         config.RSPAMD_LOCAL_D = config.RSPAMD_MAPS_DIR = os.path.join(support.TMP_DIR, "missing")
@@ -332,6 +340,35 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(database.get_blocklist_source(source_id)["last_status"], "not modified")
         self.assertEqual(Handler.requests[-1], ("/list.txt", row["etag"]))
         self.assertEqual(database.count_entries(source_id), 2)
+
+    def test_auth_header_stays_on_the_feed_host(self):
+        self.allow_loopback()
+        key = {"Auth-Key": "secret"}
+        blocklists.fetch(self.base + "/redirect", headers=key)
+        self.assertEqual(Handler.auth, [("/redirect", "secret"), ("/list.txt", "secret")])
+        Handler.auth = []
+        blocklists.fetch(self.base + "/away", headers=key)
+        self.assertEqual(Handler.auth, [("/away", "secret"), ("/list.txt", None)])
+
+    def test_refresh_source_sends_the_feed_key(self):
+        sent = []
+        original = blocklists.fetch
+        blocklists.fetch = lambda url, etag=None, last_modified=None, headers=None: sent.append(headers)
+        try:
+            own = database.add_blocklist_source("Own", "https://feeds.example/x", "domain",
+                                                auth_header="X-Key", auth_key="feedkey")
+            abuse = database.add_blocklist_source("URLhaus", "https://urlhaus.abuse.ch/downloads/hostfile/", "url_host")
+            plain = database.add_blocklist_source("Plain", "https://feeds.example/y", "domain")
+            for source_id in (own, abuse, plain):
+                blocklists.refresh_source(database.get_blocklist_source(source_id))
+            self.assertEqual(sent, [{"X-Key": "feedkey"}, {}, {}])
+            config.save({"hash_mb_key": "mbkey"})
+            sent.clear()
+            for source_id in (own, abuse, plain):
+                blocklists.refresh_source(database.get_blocklist_source(source_id))
+            self.assertEqual(sent, [{"X-Key": "feedkey"}, {"Auth-Key": "mbkey"}, {}])
+        finally:
+            blocklists.fetch = original
 
     def test_bad_downloads_keep_old_entries(self):
         self.allow_loopback()

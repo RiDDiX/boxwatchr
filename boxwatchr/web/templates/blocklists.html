@@ -77,8 +77,23 @@
                     {% for s in sources %}
                     <tr>
                         <td>
-                            <div class="fw-medium">{{ s.name }}{% if s.built_in %} <span class="badge text-bg-secondary fw-normal">built-in</span>{% endif %}{% if not s.enabled %} <span class="badge text-bg-dark fw-normal">disabled</span>{% endif %}</div>
+                            <div class="fw-medium">{{ s.name }}{% if s.built_in %} <span class="badge text-bg-secondary fw-normal">built-in</span>{% endif %}{% if not s.enabled %} <span class="badge text-bg-dark fw-normal">disabled</span>{% endif %}{% if s.auth_key %} <span class="badge text-bg-info fw-normal">auth key set</span>{% endif %}</div>
                             <div class="small text-secondary text-break">{{ s.url }}</div>
+                            <details class="small mt-1">
+                                <summary class="text-secondary">Auth key</summary>
+                                <form method="post" action="/blocklists/{{ s.id }}/auth" class="d-flex flex-wrap align-items-center gap-1 mt-1">
+                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                    <input type="text" name="auth_header" value="{{ s.auth_header }}" maxlength="64" class="form-control form-control-sm w-auto" aria-label="Header name" placeholder="Auth-Key">
+                                    <input type="password" name="auth_key" maxlength="512" autocomplete="off" class="form-control form-control-sm w-auto" aria-label="Key" placeholder="{% if s.auth_key %}saved, blank keeps it{% else %}key{% endif %}">
+                                    {% if s.auth_key %}
+                                    <div class="form-check mb-0">
+                                        <input class="form-check-input" type="checkbox" name="clear_auth_key" value="1" id="clear-{{ s.id }}">
+                                        <label class="form-check-label" for="clear-{{ s.id }}">Remove</label>
+                                    </div>
+                                    {% endif %}
+                                    <button type="submit" class="btn btn-outline-secondary btn-sm">Save</button>
+                                </form>
+                            </details>
                             {% if s.id == "builtin-phishing-army" %}<div class="small text-warning">Licensed CC BY-NC 4.0: free for personal and non-commercial use only. Check the license at phishing.army before enabling it for a business.</div>{% endif %}
                         </td>
                         <td class="small">{{ {"domain": "sender domain", "sender": "sender address", "url_host": "link host"}.get(s.kind, s.kind) }}</td>
@@ -176,6 +191,12 @@
                             <input type="number" name="refresh_hours" value="{{ form.refresh_hours }}" min="1" max="168" class="form-control" required>
                             <span class="input-group-text">hours</span>
                         </div>
+                    </div>
+                    <div class="col-6">
+                        <input type="text" name="auth_header" value="{{ form.auth_header }}" maxlength="64" class="form-control form-control-sm" placeholder="Auth-Key" aria-label="Auth header name">
+                    </div>
+                    <div class="col-6">
+                        <input type="password" name="auth_key" maxlength="512" autocomplete="off" class="form-control form-control-sm" placeholder="Auth key (optional)" aria-label="Auth key">
                     </div>
                     <div class="col-12 d-flex align-items-center gap-2">
                         <button type="submit" class="btn btn-primary btn-sm">Add</button>

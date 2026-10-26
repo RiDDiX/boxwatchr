@@ -17,7 +17,7 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 9
+CURRENT_VERSION = 10
 
 # config key that remembers an account's detected spam folder for the presets.
 ACCOUNT_SPAM_FOLDER_KEY = "spam_folder:%s"
@@ -571,6 +571,16 @@ def _migrate_v8_to_v9(conn):
     conn.execute("UPDATE accounts SET keyword_reports = 0")
     logger.info("Migration v8 to v9 complete")
 
+def _apply_v10(conn):
+    # auth_key is stored encrypted; NULL or empty means no key.
+    _add_column(conn, "blocklist_sources", "auth_header", "TEXT NOT NULL DEFAULT 'Auth-Key'")
+    _add_column(conn, "blocklist_sources", "auth_key", "TEXT")
+
+def _migrate_v9_to_v10(conn):
+    logger.info("Migrating database schema from v9 to v10 (blocklist feed auth keys)")
+    _apply_v10(conn)
+    logger.info("Migration v9 to v10 complete")
+
 _MIGRATIONS = [
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
@@ -580,6 +590,7 @@ _MIGRATIONS = [
     (7, _migrate_v6_to_v7),
     (8, _migrate_v7_to_v8),
     (9, _migrate_v8_to_v9),
+    (10, _migrate_v9_to_v10),
 ]
 
 def _create_schema(conn):
@@ -716,6 +727,7 @@ def _create_schema(conn):
     _apply_v7(conn)
     _apply_v8(conn)
     _apply_v9(conn)
+    _apply_v10(conn)
     logger.debug("Folder state, blocklist, report, audit and job tables created")
 
     from boxwatchr.presets import seed_presets
@@ -1515,15 +1527,17 @@ def get_unprocessed_emails(account_id=None, folder=None):
 def count_encrypted_passwords(prefix):
     """Stored values encrypted with the key: IMAP passwords, OAuth2 tokens,
     secret settings (SMTP, OIDC, TOTP, OAuth2 apps, lookup API keys),
-    notification channel secrets and the passwords of queued jobs."""
+    notification channel secrets, the passwords of queued jobs and feed
+    auth keys."""
     start, inside = prefix + "%", "%" + prefix + "%"
     with _db() as conn:
         return conn.execute(
             "SELECT (SELECT COUNT(*) FROM accounts WHERE password LIKE ? OR oauth_tokens LIKE ?)"
             " + (SELECT COUNT(*) FROM config WHERE value LIKE ?)"
             " + (SELECT COUNT(*) FROM notifications WHERE config LIKE ?)"
-            " + (SELECT COUNT(*) FROM jobs WHERE params LIKE ?)",
-            (start, start, start, inside, inside)
+            " + (SELECT COUNT(*) FROM jobs WHERE params LIKE ?)"
+            " + (SELECT COUNT(*) FROM blocklist_sources WHERE auth_key LIKE ?)",
+            (start, start, start, inside, inside, start)
         ).fetchone()[0]
 
 def baseline_done(account_id, folder):
@@ -1618,13 +1632,19 @@ def get_blocklist_source(source_id):
     with _db() as conn:
         return conn.execute("SELECT * FROM blocklist_sources WHERE id = ?", (source_id,)).fetchone()
 
-def add_blocklist_source(name, url, kind, refresh_hours=24, fmt="auto", enabled=True):
+def _encrypt(plaintext):
+    from boxwatchr.crypto import encrypt_password
+    return encrypt_password(plaintext)
+
+def add_blocklist_source(name, url, kind, refresh_hours=24, fmt="auto", enabled=True,
+                         auth_header="Auth-Key", auth_key=None):
     source_id = str(uuid.uuid4())
     with _db() as conn:
         conn.execute(
-            "INSERT INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-            (source_id, name, url, kind, fmt, int(enabled), int(refresh_hours))
+            "INSERT INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in,"
+            " auth_header, auth_key) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            (source_id, name, url, kind, fmt, int(enabled), int(refresh_hours),
+             auth_header or "Auth-Key", _encrypt(auth_key) if auth_key else None)
         )
         conn.commit()
     return source_id
@@ -1632,6 +1652,15 @@ def add_blocklist_source(name, url, kind, refresh_hours=24, fmt="auto", enabled=
 def set_blocklist_source_enabled(source_id, enabled):
     with _db() as conn:
         conn.execute("UPDATE blocklist_sources SET enabled = ? WHERE id = ?", (int(enabled), source_id))
+        conn.commit()
+
+def set_blocklist_source_auth(source_id, auth_header, auth_key=None):
+    """auth_key None keeps the saved key, "" clears it."""
+    with _db() as conn:
+        conn.execute("UPDATE blocklist_sources SET auth_header = ? WHERE id = ?", (auth_header or "Auth-Key", source_id))
+        if auth_key is not None:
+            conn.execute("UPDATE blocklist_sources SET auth_key = ? WHERE id = ?",
+                         (_encrypt(auth_key) if auth_key else None, source_id))
         conn.commit()
 
 def delete_blocklist_source(source_id):

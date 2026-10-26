@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 import urllib3
 
-from boxwatchr import __version__, config, database, netcheck, rspamd_admin, rules
+from boxwatchr import __version__, config, crypto, database, netcheck, rspamd_admin, rules
 from boxwatchr.logger import get_logger
 from boxwatchr.rspamd_admin import MANAGED_HEADER, write_atomic
 
@@ -253,9 +253,18 @@ def check_url(url, public=False):
     return None
 
 
-def fetch(url, etag=None, last_modified=None):
+def _origin(url):
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def fetch(url, etag=None, last_modified=None, headers=None):
     """Download a feed. Returns (text, etag, last_modified), or None when the
-    server answers 304 Not Modified. Raises FetchError or a requests error."""
+    server answers 304 Not Modified. Raises FetchError or a requests error.
+    headers (an auth key) are only sent to the origin of the feed URL, never
+    to another host a redirect points at."""
+    extra = dict(headers or {})
+    origin = _origin(url)
     headers = {"User-Agent": "boxwatchr/%s" % __version__}
     if etag:
         headers["If-None-Match"] = etag
@@ -271,7 +280,8 @@ def fetch(url, etag=None, last_modified=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise FetchError(too_slow)
-        with requests.get(url, headers=headers, timeout=remaining, stream=True, allow_redirects=False) as response:
+        sent = dict(headers, **extra) if _origin(url) == origin else headers
+        with requests.get(url, headers=sent, timeout=remaining, stream=True, allow_redirects=False) as response:
             if response.is_redirect:
                 url = urljoin(url, response.headers.get("Location", ""))
                 continue
@@ -318,6 +328,18 @@ def _record_failure(row, error):
         logger.debug("Could not queue the feed_failed notification: %s", e)
 
 
+def _auth_headers(row):
+    try:
+        key = crypto.decrypt_password(row["auth_key"] or "")
+    except Exception:
+        key = ""
+    host = urlsplit(row["url"]).hostname or ""
+    if not key and (host == "abuse.ch" or host.endswith(".abuse.ch")):
+        # abuse.ch takes the same Auth-Key for all its services.
+        key = config.get("hash_mb_key") or ""
+    return {row["auth_header"] or "Auth-Key": key} if key else {}
+
+
 def refresh_source(row):
     """Fetch, parse and store one source. Returns True when its entries were
     replaced. Never raises; failures end up in last_error."""
@@ -326,7 +348,7 @@ def refresh_source(row):
         _running.add(source_id)
     try:
         try:
-            result = fetch(row["url"], row["etag"], row["last_modified"])
+            result = fetch(row["url"], row["etag"], row["last_modified"], _auth_headers(row))
         except (FetchError, requests.exceptions.RequestException) as e:
             _record_failure(row, str(e) or e.__class__.__name__)
             return False

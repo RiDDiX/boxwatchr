@@ -496,7 +496,7 @@ Checks that ask a service on the internet skip it for 30 minutes after 3 failure
 | Text in images (OCR) | `ocr_enabled` | Nothing; tesseract runs in the container. Needs an image built with `WITH_OCR=true`, see [OCR and a local LLM](#ocr-and-a-local-llm). |
 | Second opinion from a local LLM | `llm_enabled` | From, Reply-To, To, Subject, Date and the first 2000 characters of the text, to the **LLM URL** you enter (an Ollama server). |
 
-Under **Lookups and models** are the **LLM URL** (an Ollama server, `http://ollama:11434` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **MalwareBazaar Auth-Key** (`hash_mb_key`, from abuse.ch; their API may refuse lookups without one). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
+Under **Lookups and models** are the **LLM URL** (an Ollama server, `http://ollama:11434` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)** (`hash_mb_key`; MalwareBazaar may refuse lookups without one, and the abuse.ch blocklist feeds use it when they have no key of their own). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
 
 ---
 
@@ -666,6 +666,8 @@ Nine feeds are built in:
 | ThreatFox malware link hosts (abuse.ch) | link host | off |
 
 The Phishing Army list is licensed CC BY-NC 4.0: free for non-commercial use only. Switch it on only if your use of boxwatchr is non-commercial.
+
+abuse.ch (URLhaus, ThreatFox) only serves its downloads with an `Auth-Key` header; get a key with a free abuse.ch account. Each feed, built-in ones included, takes an optional auth key under **Auth key** below its URL, and a feed you add can get one right away. The header name is `Auth-Key` unless you change it. Keys are stored encrypted, never shown again, and only sent to the feed's own host, not to one a redirect points at. An abuse.ch feed without its own key uses the abuse.ch Auth-Key under **Settings > Processing**.
 
 Built-in feeds can be switched off but not deleted. You can add your own feed by URL. Tell boxwatchr which kind it is and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
 
@@ -1217,7 +1219,7 @@ Add, edit, enable, disable, delete and restart account watchers. An account's ed
 | Group | What's there |
 |---|---|
 | **General** | Log level, log retention, email history retention, dry run, check for updates, and whether a new account's first scan is a baseline |
-| **Processing** | Shadow mode for every account, the detection switches, the retro-scan window, the LLM URL and model, the VirusTotal and MalwareBazaar keys |
+| **Processing** | Shadow mode for every account, the detection switches, the retro-scan window, the LLM URL and model, the VirusTotal and abuse.ch keys |
 | **Protection** | Links to Presets, Lists, Feeds and rspamd |
 | **Notifications** | Channels, digest, SMTP |
 | **Security** | Web password, two-factor login, single sign-on, sessions, API tokens |
@@ -1404,7 +1406,7 @@ sqlite3 data/boxwatchr.db "UPDATE accounts SET password = ''"
 
 Then start the container and enter each account's password again on the Accounts page. A new key is created when the first one is saved.
 
-The other secrets encrypted with the old key can't be read with the new one either. Enter them again: **Connect again** on each OAuth2 account (and its client secret), the SMTP password and the channel tokens under **Settings > Notifications**, the VirusTotal and MalwareBazaar keys under **Settings > Processing**, and the OIDC client secret under **Settings > Security**. Two-factor login stops accepting codes; sign in with a recovery code, then turn it off and set it up again.
+The other secrets encrypted with the old key can't be read with the new one either. Enter them again: **Connect again** on each OAuth2 account (and its client secret), the SMTP password and the channel tokens under **Settings > Notifications**, the VirusTotal and abuse.ch keys under **Settings > Processing**, the feed auth keys on the Blocklists page, and the OIDC client secret under **Settings > Security**. Two-factor login stops accepting codes; sign in with a recovery code, then turn it off and set it up again.
 
 **I lost my authenticator app**
 
