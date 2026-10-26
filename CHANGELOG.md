@@ -12,6 +12,9 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 ### Added
 - Auth keys for blocklist feeds. abuse.ch now wants an `Auth-Key` header on the URLhaus and ThreatFox downloads, so every feed, built-in ones included, takes an optional header name (`Auth-Key` by default) and key on the Blocklists page, when adding a feed or later under **Auth key**. Keys are stored encrypted, never shown again, and dropped when a redirect leads to another host. abuse.ch feeds without a key of their own use the abuse.ch Auth-Key from Settings > Processing (the former MalwareBazaar Auth-Key). Database schema v10.
 
+### Security
+- Dependency updates for the vulnerabilities pip-audit reports: certifi 2026.10.19, filelock 4.2.1, pillow 13.0.0, brotli 1.2.1.
+
 ## [2.4.1] - 2026-10-09
 
 ### Added

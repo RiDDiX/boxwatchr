@@ -13,7 +13,7 @@ Werkzeug==3.1.9             # WSGI toolkit (Flask dependency)
 
 # requests and its dependencies
 requests==2.34.2            # HTTP client for rspamd API
-certifi==2026.2.25          # TLS certificate bundle (requests dependency)
+certifi==2026.10.19         # TLS certificate bundle (requests dependency)
 charset-normalizer==3.4.6   # HTTP charset detection (requests dependency)
 idna==3.20                  # Internationalized domain names (requests dependency)
 urllib3==2.8.0              # HTTP connection pooling (requests dependency)
@@ -23,7 +23,7 @@ cryptography==50.0.2         # Fernet symmetric encryption for stored IMAP passw
 
 # tldextract and its dependencies
 tldextract==5.3.1           # Extract domain/TLD from email addresses
-filelock==3.25.2            # File locking (tldextract dependency)
+filelock==4.2.1             # File locking (tldextract dependency)
 requests-file==3.0.1        # file:// URL support (tldextract dependency)
 
 # apprise and its dependencies
@@ -39,7 +39,7 @@ joserfc==1.7.5              # JWT and JWK handling (Authlib dependency)
 
 # QR codes and images
 qrcode==8.2                 # TOTP setup QR code as SVG
-pillow==12.3.0              # Image decoding for QR code detection
+pillow==13.0.0              # Image decoding for QR code detection
 pyzbar==0.1.9               # QR code decoding (needs libzbar0)
 
 # Archive inspection
@@ -47,7 +47,7 @@ pyzipper==0.4.0             # Encrypted (AES) zip attachments
 pycryptodomex==3.24.0       # AES (pyzipper and py7zr dependency)
 py7zr==1.1.3                # 7z attachments
 backports.zstd==1.7.0; python_version < "3.14"  # zstd codec (py7zr dependency)
-brotli==1.2.0               # Brotli codec (py7zr dependency)
+brotli==1.2.1               # Brotli codec (py7zr dependency)
 inflate64==1.0.4            # Deflate64 codec (py7zr dependency)
 multivolumefile==0.2.3      # Split archives (py7zr dependency)
 psutil==7.2.2               # Memory checks (py7zr dependency)
