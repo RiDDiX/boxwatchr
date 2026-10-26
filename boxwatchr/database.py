@@ -17,7 +17,7 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 10
+CURRENT_VERSION = 11
 
 # config key that remembers an account's detected spam folder for the presets.
 ACCOUNT_SPAM_FOLDER_KEY = "spam_folder:%s"
@@ -581,6 +581,27 @@ def _migrate_v9_to_v10(conn):
     _apply_v10(conn)
     logger.info("Migration v9 to v10 complete")
 
+# abuse.ch retired the keyless downloads (HTTP 410); the exports take the key in the path.
+_V11_URLS = (
+    ("builtin-urlhaus", "https://urlhaus.abuse.ch/downloads/hostfile/",
+     "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt"),
+    ("builtin-threatfox", "https://threatfox.abuse.ch/downloads/hostfile/",
+     "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt"),
+)
+
+def _apply_v11(conn):
+    for source_id, old, new in _V11_URLS:
+        conn.execute(
+            "UPDATE blocklist_sources SET url = ?, etag = NULL, last_modified = NULL, last_error = NULL"
+            " WHERE id = ? AND url = ?",
+            (new, source_id, old)
+        )
+
+def _migrate_v10_to_v11(conn):
+    logger.info("Migrating database schema from v10 to v11 (new abuse.ch feed URLs)")
+    _apply_v11(conn)
+    logger.info("Migration v10 to v11 complete")
+
 _MIGRATIONS = [
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
@@ -591,6 +612,7 @@ _MIGRATIONS = [
     (8, _migrate_v7_to_v8),
     (9, _migrate_v8_to_v9),
     (10, _migrate_v9_to_v10),
+    (11, _migrate_v10_to_v11),
 ]
 
 def _create_schema(conn):
@@ -728,6 +750,7 @@ def _create_schema(conn):
     _apply_v8(conn)
     _apply_v9(conn)
     _apply_v10(conn)
+    _apply_v11(conn)
     logger.debug("Folder state, blocklist, report, audit and job tables created")
 
     from boxwatchr.presets import seed_presets
@@ -1654,10 +1677,14 @@ def set_blocklist_source_enabled(source_id, enabled):
         conn.execute("UPDATE blocklist_sources SET enabled = ? WHERE id = ?", (int(enabled), source_id))
         conn.commit()
 
-def set_blocklist_source_auth(source_id, auth_header, auth_key=None):
-    """auth_key None keeps the saved key, "" clears it."""
+def set_blocklist_source_auth(source_id, auth_header, auth_key=None, url=None):
+    """auth_key None keeps the saved key, "" clears it. url None keeps the
+    URL; a new one drops the cache headers and the last error."""
     with _db() as conn:
         conn.execute("UPDATE blocklist_sources SET auth_header = ? WHERE id = ?", (auth_header or "Auth-Key", source_id))
+        if url is not None:
+            conn.execute("UPDATE blocklist_sources SET url = ?, etag = NULL, last_modified = NULL, last_error = NULL"
+                         " WHERE id = ? AND url != ?", (url, source_id, url))
         if auth_key is not None:
             conn.execute("UPDATE blocklist_sources SET auth_key = ? WHERE id = ?",
                          (_encrypt(auth_key) if auth_key else None, source_id))

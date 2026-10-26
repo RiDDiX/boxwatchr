@@ -668,6 +668,30 @@ class BlocklistLabelTests(WebTestCase):
         self.assertIsNone(database.get_blocklist_source(row["id"])["auth_key"])
         self.assertEqual(self.post("/blocklists/nope/auth", auth_key="x").status_code, 404)
 
+    def test_feed_url_with_auth_key_placeholder(self):
+        export = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt"
+        self.assertEqual(database.get_blocklist_source("builtin-urlhaus")["url"], export)
+        self.assertIn("needs an auth key", self.c.get("/blocklists").get_data(as_text=True))
+
+        path = "/blocklists/builtin-urlhaus/auth"
+        recent = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv"
+        with database._db() as conn:
+            conn.execute("UPDATE blocklist_sources SET etag = 'e', last_error = 'HTTP status 410'"
+                         " WHERE id = 'builtin-urlhaus'")
+            conn.commit()
+        self.assertEqual(self.post(path, url=recent, auth_key="abuse-secret-3").status_code, 302)
+        row = database.get_blocklist_source("builtin-urlhaus")
+        self.assertEqual((row["url"], row["etag"], row["last_error"]), (recent, None, None))
+        for bad in ("ftp://example.org/x", "https://example.org/" + "x" * 2048,
+                    database.get_blocklist_source("builtin-disposable")["url"]):
+            self.post(path, url=bad)
+            self.assertEqual(database.get_blocklist_source("builtin-urlhaus")["url"], recent)
+
+        html = self.c.get("/blocklists").get_data(as_text=True)
+        self.assertIn("exports/{auth_key}/recent.csv", html)
+        self.assertNotIn("abuse-secret-3", html)
+        self.assertNotIn("needs an auth key", html.split("builtin-urlhaus/auth")[1].split("</tr>")[0])
+
 
 def _rules(*actions_list):
     return json.dumps([

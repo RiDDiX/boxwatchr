@@ -102,6 +102,8 @@ class ParseTests(unittest.TestCase):
             "1.2.3.44": None,
             "not a domain": None,
             "-bad-.example": None,
+            '"123","2026-10-26 10:00:00","http://Evil.example/x.exe","online","malware_download"': "evil.example",
+            '"id","dateadded","url","url_status","threat"': None,
             "": None,
         }
         for line, expected in cases.items():
@@ -369,6 +371,39 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(sent, [{"X-Key": "feedkey"}, {"Auth-Key": "mbkey"}, {}])
         finally:
             blocklists.fetch = original
+
+    def test_auth_key_placeholder_in_the_url(self):
+        self.allow_loopback()
+        Handler.files["/exports/k%2Fy/list.txt"] = Handler.files["/list.txt"]
+        source_id = database.add_blocklist_source("Export", self.base + "/exports/{auth_key}/list.txt", "domain",
+                                                  auth_key="k/y")
+        self.assertEqual(blocklists.refresh_now(source_id), 1)
+        self.assertEqual(Handler.auth, [("/exports/k%2Fy/list.txt", "k/y")])
+        self.assertEqual(database.get_blocklist_source(source_id)["url"], self.base + "/exports/{auth_key}/list.txt")
+
+    def test_auth_key_placeholder_without_a_key(self):
+        self.allow_loopback()
+        source_id = database.add_blocklist_source("Export", self.base + "/exports/{auth_key}/list.txt", "domain")
+        self.assertEqual(blocklists.refresh_now(source_id), 0)
+        self.assertEqual(Handler.requests, [])
+        self.assertIn("needs an auth key", database.get_blocklist_source(source_id)["last_error"])
+
+    def test_auth_key_is_masked_in_errors(self):
+        original = blocklists.fetch
+
+        def fail(url, etag=None, last_modified=None, headers=None):
+            raise blocklists.requests.exceptions.ConnectionError("Max retries exceeded with url: %s" % url)
+        blocklists.fetch = fail
+        try:
+            source_id = database.add_blocklist_source(
+                "Export", "https://feeds.example/exports/{auth_key}/list.txt", "domain", auth_key="topsecret")
+            blocklists.refresh_source(database.get_blocklist_source(source_id))
+        finally:
+            blocklists.fetch = original
+        error = database.get_blocklist_source(source_id)["last_error"]
+        self.assertIn("/exports/***/list.txt", error)
+        self.assertNotIn("topsecret", error)
+        self.assertNotIn("topsecret", self.events[-1][2]["message"])
 
     def test_bad_downloads_keep_old_entries(self):
         self.allow_loopback()

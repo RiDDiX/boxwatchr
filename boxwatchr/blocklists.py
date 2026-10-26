@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 import urllib3
@@ -62,12 +62,12 @@ BUILT_IN_SOURCES = (
     _builtin("builtin-blp-scam", "Block List Project scam domains",
              "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt", enabled=0),
     _builtin("builtin-urlhaus", "URLhaus malware link hosts (abuse.ch)",
-             "https://urlhaus.abuse.ch/downloads/hostfile/", kind="url_host", refresh_hours=6),
+             "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host", refresh_hours=6),
     _builtin("builtin-phishing-army", "Phishing Army link hosts",
              "https://phishing.army/download/phishing_army_blocklist.txt", kind="url_host", enabled=0,
              note="Licensed CC BY-NC 4.0: free for non-commercial use only."),
     _builtin("builtin-threatfox", "ThreatFox malware link hosts (abuse.ch)",
-             "https://threatfox.abuse.ch/downloads/hostfile/", kind="url_host", enabled=0),
+             "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host", enabled=0),
 )
 BUILTIN_SOURCES = BUILT_IN_SOURCES
 
@@ -117,6 +117,7 @@ BW_BLOCKLIST_SENDER {
 _DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?=[a-z0-9-]*[a-z])[a-z0-9-]{2,63}$")
 _LOCAL_RE = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}$")
 _ADBLOCK_END_RE = re.compile(r"[\^/$|]")
+_URL_RE = re.compile(r"https?://[^\s\"',]+")
 
 _refresh_lock = threading.Lock()  # one refresh run at a time
 _maps_lock = threading.Lock()
@@ -182,8 +183,10 @@ def parse_line(line):
     if line.startswith("||"):
         value = _ADBLOCK_END_RE.split(line[2:], maxsplit=1)[0]
     elif "://" in line:
+        # Also finds the URL in a quoted CSV line such as URLhaus recent.csv.
+        match = _URL_RE.search(line)
         try:
-            value = urlsplit(line.split()[0]).hostname or ""
+            value = urlsplit(match.group(0) if match else line.split()[0]).hostname or ""
         except ValueError:
             return None
     else:
@@ -328,7 +331,13 @@ def _record_failure(row, error):
         logger.debug("Could not queue the feed_failed notification: %s", e)
 
 
-def _auth_headers(row):
+NEEDS_KEY = ("the feed needs an auth key (Auth key below the feed, or the abuse.ch Auth-Key under"
+             " Settings > Processing)")
+
+
+def feed_auth(row):
+    """The key of a feed (its own, else the abuse.ch one for abuse.ch hosts)
+    and the headers that carry it."""
     try:
         key = crypto.decrypt_password(row["auth_key"] or "")
     except Exception:
@@ -337,20 +346,28 @@ def _auth_headers(row):
     if not key and (host == "abuse.ch" or host.endswith(".abuse.ch")):
         # abuse.ch takes the same Auth-Key for all its services.
         key = config.get("hash_mb_key") or ""
-    return {row["auth_header"] or "Auth-Key": key} if key else {}
+    return key, ({row["auth_header"] or "Auth-Key": key} if key else {})
 
 
 def refresh_source(row):
     """Fetch, parse and store one source. Returns True when its entries were
     replaced. Never raises; failures end up in last_error."""
     source_id = row["id"]
+    key = ""
     with _state_lock:
         _running.add(source_id)
     try:
+        key, headers = feed_auth(row)
         try:
-            result = fetch(row["url"], row["etag"], row["last_modified"], _auth_headers(row))
+            # Feeds such as the abuse.ch exports take the key in the path.
+            url = row["url"]
+            if "{auth_key}" in url:
+                if not key:
+                    raise FetchError(NEEDS_KEY)
+                url = url.replace("{auth_key}", quote(key, safe=""))
+            result = fetch(url, row["etag"], row["last_modified"], headers)
         except (FetchError, requests.exceptions.RequestException) as e:
-            _record_failure(row, str(e) or e.__class__.__name__)
+            _record_failure(row, _mask(str(e) or e.__class__.__name__, key))
             return False
         if result is None:
             database.record_blocklist_not_modified(source_id, _stamp(_now()))
@@ -374,11 +391,18 @@ def refresh_source(row):
         logger.info("Blocklist '%s' updated: %s entries", row["name"], count)
         return True
     except Exception as e:
-        _record_failure(row, "unexpected error: %s" % e)
+        _record_failure(row, _mask("unexpected error: %s" % e, key))
         return False
     finally:
         with _state_lock:
             _running.discard(source_id)
+
+
+def _mask(error, key):
+    # requests puts the URL, and with it a key in the path, into its errors.
+    if key:
+        error = error.replace(key, "***").replace(quote(key, safe=""), "***")
+    return error
 
 
 def is_due(row, now=None):

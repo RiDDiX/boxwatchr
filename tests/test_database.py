@@ -100,8 +100,8 @@ class MigrationTests(unittest.TestCase):
 
         fresh = schema_of(fresh_path)
         migrated = schema_of(migrated_path)
-        self.assertEqual(fresh[3], 10)
-        self.assertEqual(migrated[3], 10)
+        self.assertEqual(fresh[3], 11)
+        self.assertEqual(migrated[3], 11)
         self.assertEqual(fresh[0], migrated[0])
         self.assertEqual(fresh[1], migrated[1])
         self.assertEqual(fresh[2], migrated[2])
@@ -226,6 +226,22 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual((row["auth_header"], crypto.decrypt_password(row["auth_key"])), ("X-Key", "secret"))
         database.set_blocklist_source_auth("builtin-urlhaus", "X-Key", "")
         self.assertIsNone(database.get_blocklist_source("builtin-urlhaus")["auth_key"])
+
+    def test_v11_moves_the_abuse_ch_feeds_to_the_exports(self):
+        support.fresh_db()
+        with database._db() as conn:
+            conn.execute("UPDATE blocklist_sources SET url = 'https://urlhaus.abuse.ch/downloads/hostfile/',"
+                         " etag = 'e', last_error = 'HTTP status 410' WHERE id = 'builtin-urlhaus'")
+            conn.execute("UPDATE blocklist_sources SET url = 'https://example.org/own.txt', last_error = 'x'"
+                         " WHERE id = 'builtin-threatfox'")
+            conn.commit()
+            with database._transaction(conn):
+                database._migrate_v10_to_v11(conn)
+        row = database.get_blocklist_source("builtin-urlhaus")
+        self.assertEqual((row["url"], row["etag"], row["last_error"]),
+                         ("https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", None, None))
+        row = database.get_blocklist_source("builtin-threatfox")
+        self.assertEqual((row["url"], row["last_error"]), ("https://example.org/own.txt", "x"))
 
     def test_v8_takes_link_host_feeds_and_keeps_entries(self):
         support.fresh_db()

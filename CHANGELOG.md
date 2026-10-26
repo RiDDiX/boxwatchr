@@ -9,6 +9,13 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-10-26
+
+### Fixed
+- URLhaus and ThreatFox failed with HTTP 410: abuse.ch retired the keyless downloads, and the old URLs stay gone even with an `Auth-Key` header. The built-in feeds now use the exports that take the key in the path (`https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt`, the same under `threatfox-api.abuse.ch`). A `{auth_key}` in any feed URL is replaced with the feed's key, or the abuse.ch Auth-Key from Settings > Processing for abuse.ch hosts; without a key the feed fails with "needs an auth key" and is not downloaded, and the Blocklists page says so. The key is masked as `***` in feed errors. Database schema v11 rewrites the two built-in URLs when they still point at the old downloads.
+- The URL of a feed, built-in ones included, can be changed under **Auth key**, for another export file of the same feed. A new URL drops the cached ETag and the last error.
+- Quoted CSV lines (URLhaus `recent.csv`) are read: the host of the first URL on the line is used, header rows are skipped.
+
 ## [2.5.0] - 2026-10-26
 
 ### Added

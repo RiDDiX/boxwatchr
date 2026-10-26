@@ -667,7 +667,9 @@ Nine feeds are built in:
 
 The Phishing Army list is licensed CC BY-NC 4.0: free for non-commercial use only. Switch it on only if your use of boxwatchr is non-commercial.
 
-abuse.ch (URLhaus, ThreatFox) only serves its downloads with an `Auth-Key` header; get a key with a free abuse.ch account. Each feed, built-in ones included, takes an optional auth key under **Auth key** below its URL, and a feed you add can get one right away. The header name is `Auth-Key` unless you change it. Keys are stored encrypted, never shown again, and only sent to the feed's own host, not to one a redirect points at. An abuse.ch feed without its own key uses the abuse.ch Auth-Key under **Settings > Processing**.
+abuse.ch (URLhaus, ThreatFox) retired its keyless downloads: the old `https://urlhaus.abuse.ch/downloads/hostfile/` and `https://threatfox.abuse.ch/downloads/hostfile/` answer 410 Gone. The exports that replaced them take the key in the URL path, `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt` and the same under `threatfox-api.abuse.ch`; get a key with a free abuse.ch account. boxwatchr puts the feed's key where a URL says `{auth_key}`, and 2.5.1 rewrites the two built-in URLs to these exports. Until a key is entered, both built-ins show "needs an auth key" and fail with that message instead of downloading.
+
+Each feed, built-in ones included, takes an optional auth key under **Auth key** below its URL, and a feed you add can get one right away. The URL can be changed there too, for another export file of the same feed. The key is also sent as a header, `Auth-Key` unless you change the name. Keys are stored encrypted, never shown again, masked as `***` in feed errors, and only sent as a header to the feed's own host, not to one a redirect points at. An abuse.ch feed without its own key uses the abuse.ch Auth-Key under **Settings > Processing**.
 
 Built-in feeds can be switched off but not deleted. You can add your own feed by URL. Tell boxwatchr which kind it is and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
 
@@ -677,6 +679,7 @@ Built-in feeds can be switched off but not deleted. You can add your own feed by
 | hosts file | `0.0.0.0 example.com` |
 | adblock | `\|\|example.com^` |
 | URL | `https://example.com/whatever`, the host name is used |
+| CSV | `"1","2026-10-26 10:00:00","http://example.com/x.exe",...`, the host of the first URL is used |
 
 Comments and anything that isn't a valid domain or address are skipped. So are entries that would block a whole shared hosting or cloud service: bare top-level domains, IP addresses, and anything equal to or under `github.io`, `amazonaws.com`, `blogspot.com`, `web.app`, `000webhostapp.com`, `cloudfront.net`, `googleusercontent.com`, `sharepoint.com`, `windows.net`, `azurewebsites.net`, `herokuapp.com`, `wixsite.com`, `weebly.com`, `godaddysites.com`, `pages.dev`, `netlify.app`, `vercel.app`, `firebaseapp.com`, `appspot.com` or `web.core.windows.net`. A download is limited to 20 MB and 300,000 entries, and feed URLs that point at the container itself or a link-local address are refused. If a download fails, or comes back without a single valid entry, the previous entries are kept and the error is shown next to the feed. A failed feed is tried again after an hour.
 

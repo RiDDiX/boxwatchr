@@ -83,6 +83,7 @@
                                 <summary class="text-secondary">Auth key</summary>
                                 <form method="post" action="/blocklists/{{ s.id }}/auth" class="d-flex flex-wrap align-items-center gap-1 mt-1">
                                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                                    <input type="text" name="url" value="{{ s.url }}" maxlength="2048" class="form-control form-control-sm" aria-label="URL">
                                     <input type="text" name="auth_header" value="{{ s.auth_header }}" maxlength="64" class="form-control form-control-sm w-auto" aria-label="Header name" placeholder="Auth-Key">
                                     <input type="password" name="auth_key" maxlength="512" autocomplete="off" class="form-control form-control-sm w-auto" aria-label="Key" placeholder="{% if s.auth_key %}saved, blank keeps it{% else %}key{% endif %}">
                                     {% if s.auth_key %}
@@ -102,6 +103,7 @@
                         <td class="small">{{ (s.last_fetched_at | localtime) or "never" }}<div class="text-secondary">every {{ s.refresh_hours }} h</div></td>
                         <td class="small">
                             <span data-status-for="{{ s.id }}">{% if s.running %}refreshing...{% else %}{{ s.last_status or "not fetched yet" }}{% endif %}</span>
+                            {% if s.needs_key %}<div class="text-warning">needs an auth key</div>{% endif %}
                             {% if s.last_error %}<div class="text-danger">{{ s.last_error }}</div>{% endif %}
                         </td>
                         <td class="text-end">
@@ -202,6 +204,7 @@
                         <button type="submit" class="btn btn-primary btn-sm">Add</button>
                         <span class="small text-secondary">Plain lists, hosts files, adblock <code>||domain^</code> rules and URL lists are recognised line by line. Up to 20 MB and 300,000 entries.</span>
                     </div>
+                    <div class="col-12 small text-secondary">Put <code>{auth_key}</code> in the URL where the feed wants the key in the path (abuse.ch exports).</div>
                 </form>
             </div>
         </div>
