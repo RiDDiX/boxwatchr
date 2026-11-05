@@ -35,7 +35,7 @@ requests-oauthlib==2.0.0    # OAuth for requests (apprise dependency)
 
 # Authlib and its dependencies
 Authlib==1.8.0              # OpenID Connect login
-joserfc==1.7.5              # JWT and JWK handling (Authlib dependency)
+joserfc==1.7.6              # JWT and JWK handling (Authlib dependency)
 
 # QR codes and images
 qrcode==8.2                 # TOTP setup QR code as SVG
