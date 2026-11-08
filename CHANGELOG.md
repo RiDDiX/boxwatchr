@@ -9,6 +9,8 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-11-08
+
 ### Fixed
 - Batched log writes are committed in one transaction, so a failure rolls back the whole batch.
 - OIDC providers that send `email_verified` as the string `"true"` are accepted.
