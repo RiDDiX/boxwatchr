@@ -53,14 +53,7 @@ def _db_size():
 def _update_info():
     latest = version._latest() if config.CHECK_FOR_UPDATES else None
     return {"enabled": config.CHECK_FOR_UPDATES, "current": APP_VERSION, "latest": latest[0] if latest else None,
-            "available": bool(latest) and _newer(latest[0], APP_VERSION)}
-
-
-def _newer(latest, current):
-    try:
-        return tuple(int(x) for x in latest.split(".")) > tuple(int(x) for x in current.split("."))
-    except ValueError:
-        return False
+            "available": bool(latest) and version.newer(latest[0], APP_VERSION)}
 
 
 def render_maintenance(code=200, **extra):
@@ -135,7 +128,7 @@ def maintenance_restore():
     finally:
         if os.path.exists(path):
             os.unlink(path)
-    logger.warning("Backup restored from %s; restart pending", upload.filename)
+    logger.warning("Backup restored from %r; restart pending", upload.filename)
     return render_maintenance(restored=result)
 
 

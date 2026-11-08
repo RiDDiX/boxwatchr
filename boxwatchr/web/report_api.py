@@ -4,19 +4,13 @@ import time
 from flask import jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 from boxwatchr import database, reports, sessions
-from boxwatchr.web.app import app, logger
+from boxwatchr.web.app import app, _bearer_token, logger
 
 MAX_REPORT_BYTES = 25 * 1024 * 1024
 _RATE_WINDOW = 60.0
 _RATE_MAX = 60
 _hits = {}
 _hits_lock = threading.Lock()
-
-
-def _bearer_token():
-    auth = request.headers.get("Authorization", "")
-    scheme, _, token = auth.partition(" ")
-    return token.strip() if scheme.lower() == "bearer" else ""
 
 
 def _rate_limited(token):

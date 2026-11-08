@@ -28,11 +28,11 @@ _LIST_LABELS = {
 }
 
 _SENDER_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
+_DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.(?:[a-z]{2,}|xn--[a-z0-9-]+)$")
 _MAX_ENTRY_LENGTH = 254
 
 _ALLOW_RULE = "Allowlisted senders"
-_BLOCK_RULE = BLOCK_RULE_NAME = "Blocklisted senders"
+BLOCK_RULE_NAME = "Blocklisted senders"
 
 
 def _normalize_entry(kind, value):
@@ -72,7 +72,7 @@ def lists_view():
         "lists.html",
         lists=lists,
         account_name=_account_name(account_id),
-        missing_rules=[n for n in (_ALLOW_RULE, _BLOCK_RULE) if n not in rule_names],
+        missing_rules=[n for n in (_ALLOW_RULE, BLOCK_RULE_NAME) if n not in rule_names],
         show_logout=bool(config.WEB_PASSWORD),
     )
 
@@ -158,17 +158,17 @@ def create_list_rules(account_id):
             actions_json=json.dumps([{"type": "keep"}]),
         )
         placement[rule_id] = 0
-    if _BLOCK_RULE not in existing:
+    if BLOCK_RULE_NAME not in existing:
         actions = [{"type": "learn_spam"}]
         folders = get_account_folders(account_id)
         spam_folder = pick_spam_folder(folders) if folders else None
         if spam_folder:
             actions.append({"type": "move", "destination": spam_folder})
         else:
-            notes.append("No spam folder was found, so '%s' only trains rspamd. Edit it to add a move." % _BLOCK_RULE)
+            notes.append("No spam folder was found, so '%s' only trains rspamd. Edit it to add a move." % BLOCK_RULE_NAME)
         rule_id = insert_rule(
             account_id=account_id,
-            name=_BLOCK_RULE,
+            name=BLOCK_RULE_NAME,
             match="any",
             conditions_json=_list_condition("sender_in_blocklist", "sender_domain_in_blocklist"),
             actions_json=json.dumps(actions),

@@ -101,6 +101,16 @@ def login_url(redirect_uri):
     return url
 
 
+def _verified(value):
+    """The email_verified claim as True, False or None (missing or unreadable).
+    Some providers send it as the string "true" or "false"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
+
+
 def allowed(email, verified=False):
     """email is on the allowed list. A domain entry also needs the provider
     to vouch for the address (email_verified)."""
@@ -141,9 +151,11 @@ def callback(code, state):
     email = str(userinfo.get("email") or "").strip().lower()
     if not email:
         raise OIDCError("the provider did not share an e-mail address (scope email)")
-    if str(userinfo.get("email_verified", True)).lower() == "false":
+    verified = _verified(userinfo.get("email_verified"))
+    # A missing claim is trusted for exact entries; domain entries need it True.
+    if verified is False:
         raise OIDCError("the e-mail address %s is not verified at the provider" % email)
-    if not allowed(email, verified=userinfo.get("email_verified") is True):
+    if not allowed(email, verified=verified is True):
         logger.warning("OIDC sign-in refused for %s: not on the allowed list", email)
         raise OIDCError("%s may not sign in here" % email)
     logger.info("OIDC sign-in as %s", email)

@@ -147,6 +147,7 @@ def create(path, include_bayes=True, include_key=False):
             tar.add(manifest_path, arcname="manifest.json")
             for arcname, source in sorted(files.items()):
                 tar.add(source, arcname=arcname, recursive=False)
+        os.chmod(partial, 0o600)
         os.replace(partial, path)
     logger.info("Backup written to %s (%d file(s), schema v%s)", path, len(files), manifest["schema_version"])
     return manifest
@@ -240,15 +241,14 @@ def _restore_redis(source, notes):
 
 def restore(path):
     """Restore a backup archive. Raises BackupError when the archive is not
-    usable, before anything is changed. Returns {"manifest", "restored",
+    usable, before anything is changed, or when writing it fails (the files
+    written so far are put back). Returns {"manifest", "restored",
     "notes", "restart_required"}."""
     notes = []
     restored = []
     with tempfile.TemporaryDirectory(prefix="boxwatchr-restore-") as tmp:
         manifest = _read(path, tmp)
 
-        if os.path.exists(database.DB_PATH):
-            _copy_db(database.DB_PATH, database.DB_PATH + PRE_RESTORE)
         # Older backups still carry sessions and the session secret: drop
         # them and sign everyone out with a new secret after the restart.
         restored_db = os.path.join(tmp, "boxwatchr.db")
@@ -260,32 +260,60 @@ def restore(path):
             conn.commit()
         finally:
             conn.close()
-        # Through the backup API, so connections that are open keep working
-        # on a consistent file until the restart.
-        _copy_db(restored_db, database.DB_PATH)
+
+        # On failure every file written so far is put back from its .pre-restore copy.
+        written = []  # (target, its .pre-restore copy or None when it is new)
+        try:
+            db_existed = os.path.exists(database.DB_PATH)
+            if db_existed:
+                _copy_db(database.DB_PATH, database.DB_PATH + PRE_RESTORE)
+
+            key = os.path.join(tmp, "secret.key")
+            if os.path.isfile(key):
+                existed = os.path.exists(crypto._KEY_PATH)
+                _replace_file(key, crypto._KEY_PATH, mode=0o600)
+                written.append((crypto._KEY_PATH, crypto._KEY_PATH + PRE_RESTORE if existed else None))
+                restored.append("encryption key")
+            elif manifest.get("key_included") is False:
+                notes.append("The backup has no encryption key. Stored passwords only work if this "
+                             "installation has the key the backup was made with; otherwise enter them again.")
+
+            for name, directory in _rspamd_dirs().items():
+                source_dir = os.path.join(tmp, "rspamd", name)
+                if not os.path.isdir(source_dir):
+                    continue
+                if os.path.isdir(directory):
+                    shutil.rmtree(directory + PRE_RESTORE, ignore_errors=True)
+                    shutil.copytree(directory, directory + PRE_RESTORE, symlinks=True)
+                os.makedirs(directory, exist_ok=True)
+                for entry in sorted(os.listdir(source_dir)):
+                    source = os.path.join(source_dir, entry)
+                    if os.path.isfile(source) and not os.path.islink(source):
+                        target = os.path.join(directory, entry)
+                        written.append((target, os.path.join(directory + PRE_RESTORE, entry)
+                                        if os.path.exists(target) else None))
+                        shutil.copyfile(source, target)
+                restored.append("rspamd %s" % name)
+
+            written.append((database.DB_PATH, database.DB_PATH + PRE_RESTORE if db_existed else None))
+            # Through the backup API, so open connections stay consistent until the restart.
+            _copy_db(restored_db, database.DB_PATH)
+        except (OSError, sqlite3.Error) as e:
+            stuck = []
+            for target, saved in reversed(written):
+                try:
+                    if saved:
+                        (_copy_db if target == database.DB_PATH else shutil.copy2)(saved, target)
+                    elif os.path.exists(target):
+                        os.unlink(target)
+                except (OSError, sqlite3.Error) as undo:
+                    logger.error("Could not put %s back after a failed restore: %s", target, undo)
+                    stuck.append(target)
+            if stuck:
+                raise BackupError("The restore failed and these files could not be put back: %s (%s)"
+                                  % (", ".join(stuck), e)) from e
+            raise BackupError("The restore failed and nothing was changed: %s" % e) from e
         restored.append("database")
-
-        key = os.path.join(tmp, "secret.key")
-        if os.path.isfile(key):
-            _replace_file(key, crypto._KEY_PATH, mode=0o600)
-            restored.append("encryption key")
-        elif manifest.get("key_included") is False:
-            notes.append("The backup has no encryption key. Stored passwords only work if this "
-                         "installation has the key the backup was made with; otherwise enter them again.")
-
-        for name, directory in _rspamd_dirs().items():
-            source_dir = os.path.join(tmp, "rspamd", name)
-            if not os.path.isdir(source_dir):
-                continue
-            if os.path.isdir(directory):
-                shutil.rmtree(directory + PRE_RESTORE, ignore_errors=True)
-                shutil.copytree(directory, directory + PRE_RESTORE, symlinks=True)
-            os.makedirs(directory, exist_ok=True)
-            for entry in sorted(os.listdir(source_dir)):
-                source = os.path.join(source_dir, entry)
-                if os.path.isfile(source) and not os.path.islink(source):
-                    shutil.copyfile(source, os.path.join(directory, entry))
-            restored.append("rspamd %s" % name)
         if any(item.startswith("rspamd ") for item in restored):
             notes.append("Restart rspamd on the rspamd page to use the restored rspamd settings.")
 

@@ -205,10 +205,10 @@ def search_message_id(client, message_id):
     return sorted(found)
 
 def uid_exists(client, uid):
-    return bool(client.search(["UID", str(uid)]))
+    return bool(client.search(["UID", str(uid), "UNDELETED"]))
 
 def search_since(client, since_date):
-    return set(client.search(["SINCE", since_date]))
+    return set(client.search(["SINCE", since_date, "UNDELETED"]))
 
 def list_folder_names(client):
     logger.debug("Listing IMAP folders")
@@ -308,7 +308,8 @@ def create_missing_destinations(client, account_id, folder_names):
 def get_existing_uids(client):
     logger.debug("Fetching existing UIDs")
     try:
-        uids = client.search(["ALL"])
+        # \Deleted originals a move left behind on servers without UIDPLUS are not new mail.
+        uids = client.search(["ALL", "UNDELETED"])
         logger.debug("Found %s existing messages", len(uids))
         return set(uids)
     except Exception as e:
@@ -519,6 +520,8 @@ def mark_unread(client, uid, email_id=None):
         logger.error("Failed to mark UID %s as unread: %s", uid, e, extra={"email_id": email_id})
         raise
 
+_no_uidplus_logged = False
+
 def move_message(client, uid, destination, email_id=None):
     if config.DRYRUN:
         logger.info("DRYRUN: would move UID %s to %s", uid, destination, extra={"email_id": email_id})
@@ -529,19 +532,24 @@ def move_message(client, uid, destination, email_id=None):
             logger.debug("Using IMAP MOVE extension for UID %s", uid, extra={"email_id": email_id})
             client.move([uid], destination)
         else:
-            logger.debug("IMAP MOVE not available, using COPY+DELETE+EXPUNGE for UID %s", uid, extra={"email_id": email_id})
+            logger.debug("IMAP MOVE not available, using COPY+DELETE for UID %s", uid, extra={"email_id": email_id})
             client.copy([uid], destination)
-            client.delete_messages([uid])
+            try:
+                client.delete_messages([uid])
+            except Exception:
+                logger.error("Copied UID %s to %s but could not delete the original: the message now exists in both folders",
+                             uid, destination, extra={"email_id": email_id})
+                raise
             if client.has_capability("UIDPLUS"):
                 logger.debug("Using UIDPLUS expunge for UID %s", uid, extra={"email_id": email_id})
                 client.expunge([uid])
             else:
-                logger.warning(
-                    "UIDPLUS not available - using bare EXPUNGE for UID %s. "
-                    "This will expunge ALL messages flagged \\Deleted in the folder, not just this one.",
-                    uid, extra={"email_id": email_id}
-                )
-                client.expunge()
+                # A bare EXPUNGE would also remove every other \Deleted message in the folder.
+                global _no_uidplus_logged
+                if not _no_uidplus_logged:
+                    _no_uidplus_logged = True
+                    logger.info("The server lacks UIDPLUS: moved messages stay in the source folder flagged \\Deleted "
+                                "until the mail client expunges it", extra={"email_id": email_id})
         logger.debug("Moved UID %s to %s successfully", uid, destination, extra={"email_id": email_id})
     except Exception as e:
         _raise_if_gone(client, uid, e)

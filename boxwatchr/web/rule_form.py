@@ -2,7 +2,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from flask import flash, jsonify, redirect, render_template, request, url_for
-from boxwatchr import audit, config, imap, presets, reports, rules as rules_engine, spam
+from boxwatchr import audit, config, imap, newsletters, presets, reports, rules as rules_engine, spam
 from boxwatchr.database import db_connection, get_account, insert_rule, update_rule, enqueue_email_update
 from boxwatchr.notes import action_sentence
 from boxwatchr.rules import (
@@ -275,7 +275,7 @@ def _rule_form(account_id, rule, row, form_action):
 
         if error is None:
             logger.info("User %s rule '%s'", "updated" if row is not None else "created", validated["name"])
-            if missing:
+            if missing and not folders:
                 flash("Could not reach the IMAP server to check folder %s. The rule was saved anyway." % ", ".join(missing), "warning")
             return redirect(url_for("rules_list"))
 
@@ -415,6 +415,7 @@ def rule_run(rule_id):
     matched = 0
     actioned = 0
     would_have_actioned = 0
+    stale = 0
 
     run_account = get_account_dict(account_id)
     run_folder = run_account["folder"]
@@ -449,7 +450,7 @@ def rule_run(rule_id):
     try:
         client = imap.connect(account=run_account)
         try:
-            imap.select_folder(client, run_folder, readonly=not needs_write)
+            uidvalidity = newsletters._uidvalidity(imap.select_folder(client, run_folder, readonly=not needs_write))
             current_uids = set(client.search(["ALL"]))
             logger.debug("Rule run: %s UID(s) currently in %s", len(current_uids), run_folder)
             processed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -457,6 +458,10 @@ def rule_run(rule_id):
             for email_row in rows:
                 uid = int(email_row["uid"])
                 email_id = email_row["id"]
+                if uidvalidity is not None and email_row["uidvalidity"] not in (None, uidvalidity):
+                    logger.debug("Rule run: UID %s is from an older UIDVALIDITY, skipping", uid)
+                    stale += 1
+                    continue
 
                 if uid not in current_uids:
                     logger.debug("Rule run: UID %s not in current folder, skipping", uid)
@@ -606,12 +611,14 @@ def rule_run(rule_id):
         flash("Rule '%s' stopped early: IMAP error (%s). %s email(s) matched before that." % (rule["name"], e, matched), "danger")
         return redirect(url_for("rules_list"))
 
+    skipped = " %s stored email(s) skipped: the folder's UIDVALIDITY changed." % stale if stale else ""
     if dry:
         logger.info("Rule '%s' run manually (%s): %s matched, %s action(s) would have been taken",
                     rule["name"], "DRYRUN" if config.DRYRUN else "shadow", matched, would_have_actioned)
-        flash("%sRule '%s' ran: %s email(s) matched, %s action(s) would have been taken." % (
-            prefix, rule["name"], matched, would_have_actioned), "success")
+        flash("%sRule '%s' ran: %s email(s) matched, %s action(s) would have been taken.%s" % (
+            prefix, rule["name"], matched, would_have_actioned, skipped), "success")
     else:
         logger.info("Rule '%s' run manually: %s matched, %s action(s) taken", rule["name"], matched, actioned)
-        flash("Rule '%s' ran: %s email(s) matched, %s action(s) taken." % (rule["name"], matched, actioned), "success")
+        flash("Rule '%s' ran: %s email(s) matched, %s action(s) taken.%s" % (
+            rule["name"], matched, actioned, skipped), "success")
     return redirect(url_for("rules_list"))

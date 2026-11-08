@@ -170,6 +170,7 @@ def rule_move_up(rule_id):
         _rules_engine.load_rules(account_id)
     except Exception as e:
         logger.error("Failed to move rule up: %s", e)
+        flash("Could not move the rule up. Check the logs.", "danger")
     return redirect(url_for("rules_list"))
 
 @app.route("/rules/<rule_id>/move-down", methods=["POST"])
@@ -182,6 +183,7 @@ def rule_move_down(rule_id):
         _rules_engine.load_rules(account_id)
     except Exception as e:
         logger.error("Failed to move rule down: %s", e)
+        flash("Could not move the rule down. Check the logs.", "danger")
     return redirect(url_for("rules_list"))
 
 @app.route("/rules/<rule_id>/toggle-enabled", methods=["POST"])

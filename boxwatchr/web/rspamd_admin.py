@@ -4,8 +4,9 @@ from boxwatchr import config, netcheck, rspamd_admin
 from boxwatchr.web.app import app, _require_auth, _require_csrf, logger
 
 _NUMBER_FIELDS = ("reject", "add_header", "greylist", "min_learns", "spam_threshold", "ham_threshold")
-# Lua runs with rspamd's privileges and .include pulls in arbitrary files.
-_FORBIDDEN_CONTENT = re.compile(r"\.include|lua_script|rspamd_config", re.IGNORECASE)
+# The file content may not include other files or scripts.
+_FORBIDDEN_CONTENT = re.compile(r"\.(?:try_)?include|\.load|\.inherit|\.priority|lua_script|rspamd_config",
+                                re.IGNORECASE)
 
 # Saved secrets are never sent back to the browser; an empty field keeps them.
 _SECRET_KEYS = ("apikey", "auth_string")

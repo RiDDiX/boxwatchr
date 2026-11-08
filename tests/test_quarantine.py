@@ -1,5 +1,7 @@
 import json
 import unittest
+from datetime import date
+from unittest import mock
 
 import support
 from boxwatchr import audit, config, database, imap, quarantine, rules, spam
@@ -130,6 +132,26 @@ class QuarantineTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             quarantine.release(email_id)
         self.assertIsNotNone(self.row()["quarantined_at"])
+
+
+class FindUidTests(unittest.TestCase):
+    ROW = {"message_id": "", "folder": "INBOX", "uid": "4", "subject": "Hello", "sender": "bob@bad.example",
+           "date_received": "2026-01-02 10:00:00"}
+
+    def test_without_message_id_one_header_match_is_used(self):
+        client = mock.Mock()
+        client.search.return_value = [12]
+        self.assertEqual(quarantine.find_uid(client, self.ROW, "Junk"), 12)
+        client.search.assert_called_once_with(["SUBJECT", "Hello", "FROM", "bob@bad.example",
+                                               "SENTON", date(2026, 1, 2)])
+
+    def test_without_message_id_an_ambiguous_match_is_never_used(self):
+        client = mock.Mock()
+        client.search.return_value = [12, 13]
+        self.assertIsNone(quarantine.find_uid(client, self.ROW, "Junk"))
+        client.search.return_value = []
+        self.assertIsNone(quarantine.find_uid(client, self.ROW, "Junk"))
+        self.assertIsNone(quarantine.find_uid(client, dict(self.ROW, subject="", sender="", date_received=""), "Junk"))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,56 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+### Fixed
+- Batched log writes are committed in one transaction, so a failure rolls back the whole batch.
+- OIDC providers that send `email_verified` as the string `"true"` are accepted.
+- OAuth2 token refresh takes a lock per account, so a hung provider stalls only its own accounts.
+- An unknown log level in the database keeps the previous level instead of breaking logging.
+- The encryption key file is written to a temporary file and renamed, so a crash never leaves a partial key.
+- Lookup caches drop entries older than 30 days.
+- Quarantine finds messages without a Message-ID by subject, sender and date.
+- No bare `EXPUNGE` on servers without UIDPLUS; every scan searches `UNDELETED` only.
+- Short subject keywords in rules match whole words only.
+- A matched rule whose move folder is missing stops rule evaluation; earlier matched rules still apply.
+- The newsletter recount skips parked rows and keeps going when a folder is missing.
+- A failed restore puts back the database, key and rspamd files it already wrote.
+- The rescan checkpoint stops at the first failed message, so a resumed job retries it.
+- Training stops after 10 failures in a row.
+- The supervisorctl output of a restart from the stopped state is detected as a restart.
+- The DNS cache keeps empty answers like failures.
+- Times in the dashboard follow daylight saving time.
+- The rule test run checks UIDVALIDITY before using stored UIDs.
+- Bulk release uses one IMAP connection per account.
+- Domain lists accept punycode TLDs (`xn--`).
+- Unclosed `<script>` or `<style>` tags no longer hide the rest of an HTML mail from the detectors.
+- The LLM check has a 5 s connect timeout; the read timeout is 20 s.
+- A digest that reaches no channel is logged as an error.
+- A scanner secret that can no longer be decrypted turns that scanner off instead of resetting all rspamd settings.
+
+### Changed
+- Recovery codes are 21 characters long.
+- A blocklist update that would shrink a feed by more than 90% is refused once and accepted when the next download is as small; mailbox provider domains are skipped.
+- CardDAV import refuses XML that is not UTF-8.
+- Held notifications are capped at 10 per wave, the rest are counted.
+- The dashboard shows a banner when no web password is set.
+- Campaign search by subject needs at least 4 characters.
+- OIDC sign-in starts are rate limited per IP in their own bucket, apart from password attempts.
+- The compose healthcheck is removed in favour of the image's own; the admin token label lists the three API routes it opens.
+
+### Removed
+- The legacy `POST /config` endpoint.
+- Unused API token helpers.
+
+### Security
+- Backups are written with mode 0600 in a 0700 directory.
+- ReDoS fixes: input caps and bounded regex repeats for passwords, display names and Authentication-Results headers, and an HTML parser instead of a regex for mail bodies.
+- Scanning of encrypted archives is capped.
+- A report never adds the account's own address to a list.
+- Scanner API keys are stored encrypted.
+- OCR skips images above a pixel limit.
+- The LLM prompt wraps the mail in markers the mail cannot open or close itself.
+- Dependency updates for the vulnerabilities pip-audit reports: Authlib 1.9.1, oauthlib 4.0.1, joserfc 1.7.6.
+
 ## [2.5.1] - 2026-10-26
 
 ### Fixed

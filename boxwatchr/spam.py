@@ -95,13 +95,6 @@ def check_message(raw_message, email_id=None, sender=None, recipients=None):
 
     return {"score": score, "action": action, "symbols": symbol_names}
 
-def get_rspamd_score(raw_message, email_id=None):
-    # Kept for callers that only want the score. Returns None on error.
-    result = check_message(raw_message, email_id=email_id)
-    if result is None or "error" in result:
-        return None
-    return result["score"]
-
 def learn_spam(raw_message, email_id=None):
     return _learn(raw_message, "spam", email_id)
 

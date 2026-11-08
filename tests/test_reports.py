@@ -59,6 +59,8 @@ class FakeClient:
 
     def search(self, criteria):
         msgs = self.folders[self.selected]
+        if "UNDELETED" in criteria:
+            msgs = {u: m for u, m in msgs.items() if "\\Deleted" not in self.flags.get((self.selected, u), ())}
         if criteria[0] == "ALL":
             return sorted(msgs)
         if criteria[0] == "UID":
@@ -168,6 +170,24 @@ class FolderTests(ReportTestCase):
         self.assertEqual(reports.poll_folder(client, account(report_blocklist=False), "Report", "spam", "Junk"), 1)
         self.assertEqual(database.get_account_lists("acct")["block_sender"], [])
         self.assertEqual(len(self.learned), 1)
+
+    def test_deleted_original_is_not_a_report(self):
+        client = FakeClient({"INBOX": {}, "Junk": {}, "Report": {}})
+        acct = account(report_spam_folder="Report")
+        reports.poll_folder(client, acct, "Report", "spam", "Junk")
+        client.set_flags("Report", client.add("Report", make_raw()), "\\Deleted")
+        self.assertEqual([reports.poll_folder(client, acct, "Report", "spam", "Junk") for _ in range(2)], [0, 0])
+
+    def test_forged_own_address_is_not_listed(self):
+        with database._db() as conn:
+            conn.execute("UPDATE accounts SET own_domains = ? WHERE id = 'acct'", ('["example.org"]',))
+            conn.commit()
+        acct = account(username="me@mail.example")
+        for sender in ("me@mail.example", "ME@Mail.example", "boss@example.org"):
+            self.assertIsNone(reports.report(acct, make_raw(sender=sender)[0], "spam", "api")["list"], sender)
+        self.assertEqual(database.get_account_lists("acct")["block_sender"], [])
+        self.assertEqual(reports.report(acct, make_raw()[0], "spam", "api")["list"], "block_sender")
+        self.assertEqual(len(self.learned), 4)
 
     def test_spam_folder_skips_existing_mail_and_own_moves(self):
         client = FakeClient({"INBOX": {7: make_raw(sender="eve@evil.example", message_id="<user@x>")},

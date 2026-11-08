@@ -538,12 +538,6 @@ def expand_preset(preset, actions_override=None, account_ctx=None, account_id=No
     return expanded, skipped
 
 
-def expand_preset_to_rule(preset, actions_override=None):
-    """The first rule of a preset, for callers that expect one rule."""
-    expanded, _skipped = expand_preset(preset, actions_override)
-    return expanded[0] if expanded else None
-
-
 # ---------------------------------------------------------------------------
 # Keeping accounts in sync
 # ---------------------------------------------------------------------------

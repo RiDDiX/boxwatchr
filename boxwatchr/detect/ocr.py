@@ -2,10 +2,11 @@
 tesseract binary installed). The text counts as a hit when it contains a
 keyword of the extortion or advance-fee presets."""
 
+import io
 import shutil
 import subprocess
 
-from boxwatchr.detect.common import enabled, warn_once
+from boxwatchr.detect.common import MAX_PIXELS, enabled, warn_once
 
 KEYWORD_PRESETS = ("extortion", "advance-fee-419")
 TIMEOUT = 20
@@ -31,10 +32,20 @@ def keywords():
     return sorted(found)
 
 
+def _too_large(payload):
+    """True for an image over MAX_PIXELS or one that does not open."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(payload)) as image:
+            return image.width * image.height > MAX_PIXELS
+    except Exception:
+        return True
+
+
 def image_text(payload):
     """tesseract's text for one image, "" on any failure."""
     binary = shutil.which("tesseract")
-    if not binary:
+    if not binary or _too_large(payload):
         return ""
     try:
         done = subprocess.run([binary, "stdin", "stdout"], input=payload, capture_output=True, timeout=TIMEOUT,

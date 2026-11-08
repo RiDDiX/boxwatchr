@@ -37,6 +37,12 @@ def _latest():
     threading.Thread(target=_refresh, daemon=True, name="version-check").start()
     return value
 
+def newer(latest, current):
+    try:
+        return tuple(int(x) for x in latest.split(".")) > tuple(int(x) for x in current.split("."))
+    except ValueError:
+        return False
+
 @app.route("/api/version/check")
 @_require_auth
 def version_check():
@@ -44,10 +50,5 @@ def version_check():
     if result is None:
         return jsonify({"current": APP_VERSION, "latest": None, "update_available": False, "release_notes": ""})
     latest, release_notes = result
-    try:
-        current_parts = tuple(int(x) for x in APP_VERSION.split("."))
-        latest_parts = tuple(int(x) for x in latest.split("."))
-        update_available = latest_parts > current_parts
-    except ValueError:
-        update_available = False
-    return jsonify({"current": APP_VERSION, "latest": latest, "update_available": update_available, "release_notes": release_notes})
+    return jsonify({"current": APP_VERSION, "latest": latest, "update_available": newer(latest, APP_VERSION),
+                    "release_notes": release_notes})

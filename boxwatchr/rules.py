@@ -179,11 +179,6 @@ def load_rules(account_id=None):
 
     return validated
 
-def load_all_rules(account_ids):
-    """Load rules for multiple accounts at once."""
-    for account_id in account_ids:
-        load_rules(account_id)
-
 def get_rules(account_id):
     with _rules_lock:
         return list(_rules.get(account_id, []))
@@ -669,6 +664,11 @@ def _match_extra(condition, kind, found, rule_name):
 def _normalize(value):
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
+def _short_item_re(item):
+    """Bounds only at the word characters, so "re:" still hits "re:hello"."""
+    return re.compile("%s%s%s" % (r"(?<!\w)" if re.match(r"\w", item) else "", re.escape(item),
+                                  r"(?!\w)" if re.search(r"\w$", item) else ""))
+
 def _apply_operator(operator, field_value, value, field_name, rule_name):
     if operator == "is_empty":
         is_empty = field_value == ""
@@ -681,6 +681,10 @@ def _apply_operator(operator, field_value, value, field_name, rule_name):
         elif field_name in _NORMALIZED_FIELDS:
             normalized_field = _normalize(field_value)
             hit = any(_normalize(item) in normalized_field for item in items)
+        elif field_name == "subject":
+            # Short subject words match whole words only, so "ups" does not hit "Backups".
+            hit = any(_short_item_re(item).search(field_value) if len(item) <= 4
+                      else item in field_value for item in items)
         else:
             hit = any(item in field_value for item in items)
         return hit if operator == "contains_any" else not hit
@@ -777,10 +781,6 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
     for rule in rules:
         if skip_shadow and rule.get("shadow"):
             continue
-        if any(a["type"] == "move" and a["destination"] in missing for a in rule["actions"]):
-            logger.debug("Rule '%s' skipped: its move destination is missing on the server", rule["name"], extra=extra)
-            continue
-
         conditions = rule["conditions"]
         match_type = rule["match"]
 
@@ -794,6 +794,12 @@ def evaluate(email, spam_score=None, rspamd_action=None, rspamd_symbols=None,
 
         if is_match:
             logger.info("Email matched rule '%s' (match=%s, %s/%s conditions met)", rule["name"], match_type, sum(results), len(results), extra=extra)
+            gone = next((a["destination"] for a in rule["actions"] if a["type"] == "move" and a["destination"] in missing), None)
+            if gone is not None:
+                # Skipping the rule would let a later catch-all act on mail this rule meant to file elsewhere.
+                logger.warning("Rule '%s' matched but its move destination '%s' is missing on the server; leaving the message in place",
+                               rule["name"], gone, extra=extra)
+                break
             matched.append(rule)
             if not rule.get("continue_processing", False):
                 break

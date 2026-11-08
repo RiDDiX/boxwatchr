@@ -1,4 +1,5 @@
 import os
+import tempfile
 import threading
 from boxwatchr import config
 from boxwatchr.logger import get_logger
@@ -44,17 +45,25 @@ def _get_fernet():
                 _key_missing = True
                 return None
             os.makedirs(os.path.dirname(_KEY_PATH), exist_ok=True)
+            # Renamed into place, so a crash never leaves a partial key file.
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(_KEY_PATH), prefix=".secret-")
             try:
-                fd = os.open(_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                pass
-            else:
                 with os.fdopen(fd, "wb") as f:
                     f.write(Fernet.generate_key())
-                logger.info("Generated new encryption key at %s", _KEY_PATH)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, _KEY_PATH)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+            logger.info("Generated new encryption key at %s", _KEY_PATH)
         with open(_KEY_PATH, "rb") as f:
             key = f.read().strip()
-        _fernet = Fernet(key)
+        try:
+            _fernet = Fernet(key)
+        except ValueError as e:
+            raise ValueError("Encryption key file %s is empty or not a valid key; restore it from a backup"
+                             % _KEY_PATH) from e
         _key_missing = False
         return _fernet
 
@@ -68,6 +77,9 @@ def encrypt_password(plaintext):
     if f is None:
         raise RuntimeError("encryption key missing")
     return f.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+def is_encrypted(value):
+    return value.startswith(_TOKEN_PREFIX)
 
 def decrypt_password(ciphertext):
     if not ciphertext:

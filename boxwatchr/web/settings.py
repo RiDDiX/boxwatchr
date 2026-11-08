@@ -167,21 +167,6 @@ def settings_general_save():
     return redirect(url_for("settings_group", group="general"))
 
 
-@app.route("/config", methods=["POST"])
-@_require_auth
-@_require_csrf
-def config_save():
-    # general settings and, optionally, the password
-    if request.form.get("web_password") or request.form.get("disable_password") == "1":
-        from boxwatchr.web.security import change_password
-        response = change_password(request.form, url_for("settings_group", group="general"))
-        if response is not None:
-            return response
-    save_general(request.form)
-    flash("Settings saved.", "success")
-    return redirect(url_for("settings_group", group="general"))
-
-
 @app.route("/settings/processing", methods=["POST"])
 @_require_auth
 @_require_csrf

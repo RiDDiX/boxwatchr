@@ -215,6 +215,19 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(mail.header("Subject"), "")
         self.assertEqual((mail.text, mail.html, mail.parts), ("", [], []))
 
+    def test_html_to_text(self):
+        html = "<p>Hi &amp; <b>you</b></p><script>var x = '<p>no</p>';</script><STYLE>p {}</STYLE>there<br>now"
+        self.assertEqual(common.html_to_text(html), "Hi & you there now")
+        self.assertEqual(common.html_to_text("a < b <!-- c --> d<script>e"), "a < b d e")
+        self.assertIn("visible", common.html_to_text("<script>x" + "visible"))
+        self.assertEqual(common.html_to_text("<script>x</script>visible"), "visible")
+
+    def test_html_to_text_is_linear(self):
+        for html in ("<" * 200000, "<script " * 25000, "<script>" + "x" * 200000):
+            started = time.monotonic()
+            common.html_to_text(html)
+            self.assertLess(time.monotonic() - started, 5)
+
     def test_registrable_and_days(self):
         self.assertEqual(common.registrable("mail.example.co.uk"), "example.co.uk")
         self.assertEqual(common.registrable("localhost"), "localhost")

@@ -148,6 +148,10 @@ def load():
         from boxwatchr.logger import get_logger
         get_logger("boxwatchr.config").error("Could not load settings, keeping previous values: %s", e)
         return
+    if log_level not in logging.getLevelNamesMapping():
+        from boxwatchr.logger import get_logger
+        get_logger("boxwatchr.config").warning("Unknown log level %r, keeping %s", log_level, LOG_LEVEL)
+        log_level = LOG_LEVEL
 
     SETUP_COMPLETE = setup_complete
     if account:
@@ -206,12 +210,7 @@ def get_all_account_dicts():
     return [account_dict(row) for row in get_enabled_accounts()]
 
 def _update_log_level():
-    global LOG_LEVEL
     from boxwatchr.logger import DatabaseHandler
-    if LOG_LEVEL not in logging.getLevelNamesMapping():
-        from boxwatchr.logger import get_logger
-        get_logger("boxwatchr.config").warning("Unknown log level %r, using INFO", LOG_LEVEL)
-        LOG_LEVEL = "INFO"
     for name in logging.Logger.manager.loggerDict:
         log = logging.getLogger(name)
         for handler in getattr(log, "handlers", []):

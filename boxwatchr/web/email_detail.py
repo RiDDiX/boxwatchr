@@ -149,11 +149,12 @@ def email_detail(email_id):
         logger.warning("Could not trace the rules for email %s: %s", email_id, e)
         trace = []
 
+    symbols = symbol_rows(row["rspamd_symbols"])
     email = dict(row)
     email.update(
         score_class=_score_class(row["spam_score"]),
         rule_names=_matched_rule_names(row["rule_matched"]),
-        symbols=symbol_rows(row["rspamd_symbols"]),
+        symbols=symbols,
         attachments=_loads(row["attachments"], []),
         url_hosts=_loads(row["url_hosts"], []),
         attachment_hashes=_loads(row["attachment_hashes"], []),
@@ -173,5 +174,5 @@ def email_detail(email_id):
         suffix="?embed=1" if embed else "",
         bulk_actions=BULK_ACTIONS,
         operator_labels=OPERATOR_LABELS,
-        symbol_top=max((abs(s or 0) for _n, s in symbol_rows(row["rspamd_symbols"])), default=0) or 1,
+        symbol_top=max((abs(s or 0) for _n, s in symbols), default=0) or 1,
     )

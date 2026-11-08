@@ -55,8 +55,9 @@ TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,99}")
 
 _pending = {}
 _pending_lock = threading.Lock()
-# One lock for every account; refreshes are rare and short.
-_refresh_lock = threading.Lock()
+# Per account, so a hung provider stalls only its own accounts.
+_refresh_locks = {}
+_refresh_locks_lock = threading.Lock()
 
 
 class OAuth2Error(Exception):
@@ -115,6 +116,11 @@ def endpoint(provider, key):
     if not TENANT_RE.fullmatch(tenant):
         tenant = "common"
     return PROVIDERS[provider][key].replace("{tenant}", tenant)
+
+
+def _account_lock(account_id):
+    with _refresh_locks_lock:
+        return _refresh_locks.setdefault(account_id, threading.Lock())
 
 
 def _provider(account_id):
@@ -207,7 +213,7 @@ def exchange(account, code, redirect_uri, verifier):
     body = _token_request(provider, data)
     if not body.get("refresh_token"):
         raise OAuth2Error("the provider sent no refresh token (offline access not granted)")
-    with _refresh_lock:
+    with _account_lock(account["id"]):
         _store(account["id"], provider, _merge(tokens, body))
         with database.db_connection() as conn:
             conn.execute("UPDATE accounts SET auth_type = 'oauth2' WHERE id = ?", (account["id"],))
@@ -217,7 +223,7 @@ def exchange(account, code, redirect_uri, verifier):
 
 def access_token(account):
     """A valid access token, refreshed when less than REFRESH_MARGIN seconds remain."""
-    with _refresh_lock:
+    with _account_lock(account["id"]):
         provider, tokens = _provider(account["id"])
         if tokens.get("access_token") and tokens.get("expires_at", 0) - time.time() > REFRESH_MARGIN:
             return tokens["access_token"]

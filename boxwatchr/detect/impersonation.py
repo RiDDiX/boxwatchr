@@ -13,7 +13,7 @@ import unicodedata
 from difflib import SequenceMatcher
 from functools import lru_cache
 
-from boxwatchr.detect.common import registrable
+from boxwatchr.detect.common import MAILBOX_PROVIDERS, registrable
 
 CONFUSABLES = {
     # Cyrillic
@@ -35,12 +35,7 @@ _PAIRS = (("rn", "m"), ("vv", "w"))
 _RATIO = 0.85
 _DISTANCE = 2
 _MIN_NAME = 4
-# Real mailboxes at these are never lookalikes of anything.
-MAILBOX_PROVIDERS = frozenset((
-    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com", "me.com",
-    "mail.com", "gmx.de", "gmx.net", "web.de", "t-online.de", "posteo.de", "posteo.net", "proton.me",
-    "protonmail.com", "aol.com", "fastmail.com", "zoho.com", "yandex.com",
-))
+_NAME_SCAN = 256  # _ADDRESS_RE is quadratic on a long run without "@"
 _ADDRESS_RE = re.compile(r"[^\s<>\"'(),;:]+@[^\s<>\"'(),;:]+\.[a-z]{2,}", re.IGNORECASE)
 
 
@@ -129,7 +124,7 @@ def name_impersonates_contact(display_name, sender, contacts):
     the mail comes from another, untrusted address; else ""."""
     if not display_name or sender in contacts:
         return ""
-    for address in _ADDRESS_RE.findall(display_name):
+    for address in _ADDRESS_RE.findall(display_name[:_NAME_SCAN]):
         address = address.lower()
         if address != sender and address in contacts:
             return address

@@ -269,6 +269,42 @@ class AntivirusTests(AdminTestCase):
         self.assertTrue(any("scanners: virustotal, oletools" in m for m in cm.output))
         self.assertEqual(rspamd_admin.load_settings()["antivirus"]["virustotal"]["apikey"], self.KEY)
 
+    def test_secrets_are_stored_encrypted(self):
+        ok, errors, _output = rspamd_admin.save_settings(self.av(
+            virustotal={"enabled": True, "apikey": self.KEY},
+            kaspersky_se={"enabled": True, "servers": "kse.lan:9999", "auth_string": "dXNlcjpwdw=="}))
+        self.assertTrue(ok, errors)
+        stored = database.get_config("rspamd_settings")
+        self.assertNotIn(self.KEY, stored)
+        self.assertNotIn("dXNlcjpwdw==", stored)
+        self.assertEqual(os.stat(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf")).st_mode & 0o777, 0o640)
+        av = rspamd_admin.load_settings()["antivirus"]
+        self.assertEqual((av["virustotal"]["apikey"], av["kaspersky_se"]["auth_string"]), (self.KEY, "dXNlcjpwdw=="))
+
+        # Saved before the secrets were encrypted: read as plaintext, encrypted on the next save.
+        legacy = json.loads(stored)
+        legacy["antivirus"]["virustotal"]["apikey"] = "plainkey"
+        database.set_config("rspamd_settings", json.dumps(legacy))
+        settings = rspamd_admin.load_settings()
+        self.assertEqual(settings["antivirus"]["virustotal"]["apikey"], "plainkey")
+        self.assertTrue(rspamd_admin.save_settings(settings)[0])
+        self.assertNotIn("plainkey", database.get_config("rspamd_settings"))
+        self.assertEqual(rspamd_admin.load_settings()["antivirus"]["virustotal"]["apikey"], "plainkey")
+
+    def test_lost_secret_keeps_the_other_settings(self):
+        settings = self.av(virustotal={"enabled": True, "apikey": self.KEY})
+        settings["reject"] = 30
+        self.assertTrue(rspamd_admin.save_settings(settings)[0])
+        stored = json.loads(database.get_config("rspamd_settings"))
+        stored["antivirus"]["virustotal"]["apikey"] = "gAAAAAnot-a-token"
+        database.set_config("rspamd_settings", json.dumps(stored))
+        with self.assertLogs("boxwatchr.rspamd_admin", "WARNING") as cm:
+            loaded = rspamd_admin.load_settings()
+        self.assertEqual(loaded["reject"], 30)
+        self.assertEqual(loaded["antivirus"]["virustotal"]["apikey"], "")
+        self.assertFalse(loaded["antivirus"]["virustotal"]["enabled"])
+        self.assertTrue(any("virustotal apikey" in m for m in cm.output))
+
 
 KEY_WITH_DOLLAR = "abc$HOME"
 
@@ -334,7 +370,13 @@ class CommandTests(AdminTestCase):
         # No credentials on argv: supervisorctl reads them from its config section.
         self.assertEqual(output, "-c %s restart rspamd\nrspamd: started" % config.SUPERVISOR_CONF)
 
+        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-stopped",
+                                            'echo "rspamd: ERROR (not running)"; echo "rspamd: started"; exit 1')
+        self.assertTrue(rspamd_admin.restart()[0])
         rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-err", 'echo "rspamd: ERROR (spawn error)"')
+        self.assertFalse(rspamd_admin.restart()[0])
+        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-abnormal",
+                                            'echo "rspamd: started"; echo "rspamd: ERROR (abnormal termination)"')
         self.assertFalse(rspamd_admin.restart()[0])
         rspamd_admin.SUPERVISORCTL = os.path.join(self.dir, "missing-ctl")
         self.assertFalse(rspamd_admin.restart()[0])
@@ -342,12 +384,12 @@ class CommandTests(AdminTestCase):
     def test_apply_skips_restart_when_config_is_bad(self):
         config.SUPERVISOR_PASSWORD = "pw"
         marker = os.path.join(self.dir, "restarted")
-        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-mark", 'touch "%s"; echo ok' % marker)
+        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-mark", 'touch "%s"; echo "rspamd: started"' % marker)
         self.use_configtest(1)
         self.assertEqual(rspamd_admin.apply(), (False, "syntax BAD"))
         self.assertFalse(os.path.exists(marker))
         self.use_configtest(0)
-        self.assertEqual(rspamd_admin.apply(), (True, "syntax OK\nok"))
+        self.assertEqual(rspamd_admin.apply(), (True, "syntax OK\nrspamd: started"))
         self.assertTrue(os.path.exists(marker))
 
     def test_timeout(self):
@@ -388,7 +430,7 @@ class CommandTests(AdminTestCase):
             f.write("reject = 99;\n")
         config.SUPERVISOR_PASSWORD = "pw"
         marker = os.path.join(self.dir, "restarted")
-        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-restore", 'touch "%s"; echo ok' % marker)
+        rspamd_admin.SUPERVISORCTL = script(self.dir, "ctl-restore", 'touch "%s"; echo "rspamd: started"' % marker)
         self.assertEqual(rspamd_admin.restore_managed_files(), ["rbl.conf"])
         self.assertIn("dnswl { enabled = false; }", self.read("rbl.conf"))
         # An existing file, even a hand-written one, is left alone.

@@ -10,7 +10,7 @@ from boxwatchr.web.settings import GROUPS
 _SCOPE_LABELS = {
     "report": "report: POST /api/report for one account",
     "read": "read: stats and search",
-    "admin": "admin: everything under /api/",
+    "admin": "admin: /api/stats, /api/search and /api/report",
 }
 
 

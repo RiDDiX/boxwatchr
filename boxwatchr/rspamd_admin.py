@@ -20,7 +20,7 @@ import time
 
 import requests
 
-from boxwatchr import config, spam
+from boxwatchr import config, crypto, spam
 from boxwatchr.database import get_config, set_config
 from boxwatchr.logger import get_logger
 
@@ -396,10 +396,34 @@ def validate_settings(raw):
     return settings, errors
 
 
+def _with_secrets(settings, convert):
+    """A copy of settings with every scanner secret passed through convert."""
+    settings = copy.deepcopy(settings)
+    for name, entry in (settings.get("antivirus") or {}).items():
+        for key in _SECRETS:
+            if isinstance(entry, dict) and entry.get(key):
+                entry[key] = convert(str(entry[key]), "%s %s" % (name, key))
+                if not entry[key]:
+                    entry["enabled"] = False
+    return settings
+
+
+def _decrypt(value, where):
+    if not crypto.is_encrypted(value):
+        return value  # plaintext from before encryption, until the next save
+    try:
+        plain = crypto.decrypt_password(value)
+    except Exception:
+        plain = ""
+    if not plain:
+        logger.warning("Could not decrypt the saved %s; the scanner stays off until it is entered again", where)
+    return plain
+
+
 def load_settings():
     """Saved settings, or the defaults when nothing valid is saved."""
     try:
-        stored = json.loads(get_config("rspamd_settings", "") or "{}")
+        stored = _with_secrets(json.loads(get_config("rspamd_settings", "") or "{}"), _decrypt)
     except Exception as e:
         logger.warning("Could not read the saved rspamd settings, using defaults: %s", e)
         stored = {}
@@ -498,7 +522,7 @@ def _put(name, content):
         except FileNotFoundError:
             pass
     else:
-        write_atomic(path, content)
+        write_atomic(path, content, 0o640 if name == "antivirus.conf" else 0o644)
 
 
 def _write_files(files):
@@ -590,6 +614,10 @@ def save_settings(raw):
     settings, errors = validate_settings(raw)
     if errors:
         return False, errors, ""
+    try:
+        stored = json.dumps(_with_secrets(settings, lambda value, _where: crypto.encrypt_password(value)))
+    except RuntimeError as e:
+        return False, ["Could not encrypt the scanner secrets: %s" % e], ""
     with _lock:
         try:
             files = _leave_scanner_files(render_files(settings))
@@ -603,7 +631,7 @@ def save_settings(raw):
             _restore(previous)
             logger.warning("rspamd rejected the new settings, previous files restored")
             return False, ["rspamd rejected the new settings, so the previous files were put back."], output
-        set_config("rspamd_settings", json.dumps(settings))
+        set_config("rspamd_settings", stored)
     scanners = [name for name, entry in settings["antivirus"].items() if entry["enabled"]]
     logger.info(
         "Saved rspamd settings: reject=%s add_header=%s greylist=%s min_learns=%s autolearn=%s, %s RBL(s) off, "
@@ -683,7 +711,10 @@ def _restart():
     # The [supervisorctl] section of the config has the credentials, read
     # from SUPERVISOR_PASSWORD in the environment; keeps them off argv.
     code, output = _run([SUPERVISORCTL, "-c", config.SUPERVISOR_CONF, "restart", "rspamd"], RESTART_TIMEOUT)
-    ok = code == 0 and "ERROR" not in output
+    # Restarting a stopped program prints "rspamd: ERROR (not running)" before "rspamd: started".
+    lines = output.splitlines()
+    ok = any(line.rstrip().endswith(": started") for line in lines) \
+        and not any("spawn error" in line or "abnormal termination" in line for line in lines)
     logger.info("rspamd restart: %s (exit code %s)", "done" if ok else "failed", code)
     return ok, _tail(output)
 

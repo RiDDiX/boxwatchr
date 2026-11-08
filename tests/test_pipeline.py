@@ -215,7 +215,7 @@ class ProcessEmailTests(PipelineTestCase):
         rows = self.rows()
         self.assertEqual([r["uid"] for r in rows], ["10", "11"])
         self.assertEqual(self.rspamd_calls, 2)
-        self.assertIn(("search", ("UID", "10")), client.calls)
+        self.assertIn(("search", ("UID", "10", "UNDELETED")), client.calls)
 
     def test_second_copy_while_first_is_in_junk_is_processed(self):
         self.add_rule([{"type": "move", "destination": "Junk"}])

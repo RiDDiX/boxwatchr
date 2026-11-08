@@ -280,9 +280,14 @@ def refresh_unread(account_id, client):
         for row in rows:
             by_folder[row["folder"]].append((key, row))
     for folder, items in by_folder.items():
-        uidvalidity = _uidvalidity(client.select_folder(folder, readonly=True))
-        keys = {int(row["uid"]): key for key, row in items
-                if uidvalidity is None or row["uidvalidity"] in (None, uidvalidity)}
+        try:
+            uidvalidity = _uidvalidity(client.select_folder(folder, readonly=True))
+        except Exception as e:
+            logger.warning("Newsletter unread count for account %s: cannot open %s, skipping it: %s", account_id, folder, e)
+            continue
+        # Parked rows (negative UIDs) point at no message.
+        keys = {int(row["uid"]): key for key, row in items if int(row["uid"]) > 0
+                and (uidvalidity is None or row["uidvalidity"] in (None, uidvalidity))}
         uids = sorted(keys)
         for start in range(0, len(uids), BATCH):
             for uid, data in client.fetch(uids[start:start + BATCH], ["FLAGS"]).items():
@@ -399,7 +404,11 @@ def cleanup(client, account_id, older_than_days=30, keep_latest_n=0, dry_run=Tru
         result["shadow"] = True
     breakdown = defaultdict(lambda: {"count": 0, "bytes": 0})
     for folder, items in by_folder.items():
-        uidvalidity = _uidvalidity(client.select_folder(folder, readonly=dry_run))
+        try:
+            uidvalidity = _uidvalidity(client.select_folder(folder, readonly=dry_run))
+        except Exception as e:
+            logger.warning("Newsletter cleanup for account %s: cannot open %s, skipping it: %s", account_id, folder, e)
+            continue
         # Parked rows (negative UIDs) point at no message.
         current = [(key, row) for key, row in items if int(row["uid"]) > 0
                    and (uidvalidity is None or row["uidvalidity"] in (None, uidvalidity))]
@@ -407,7 +416,7 @@ def cleanup(client, account_id, older_than_days=30, keep_latest_n=0, dry_run=Tru
         rows_by_uid = {int(row["uid"]): row for _key, row in current}
         uids = sorted(keys)
         for start in range(0, len(uids), BATCH):
-            # FETCH answers only for messages still there, so a rerun does not count them twice.
+            # FETCH answers only for messages still there; moved rows point at Trash, so a rerun skips them.
             sizes = client.fetch(uids[start:start + BATCH], ["RFC822.SIZE"])
             present = sorted(sizes)
             for uid in present:

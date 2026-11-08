@@ -22,6 +22,7 @@ import requests
 import urllib3
 
 from boxwatchr import __version__, config, crypto, database, netcheck, rspamd_admin, rules
+from boxwatchr.detect.common import MAILBOX_PROVIDERS
 from boxwatchr.logger import get_logger
 from boxwatchr.rspamd_admin import MANAGED_HEADER, write_atomic
 
@@ -69,7 +70,6 @@ BUILT_IN_SOURCES = (
     _builtin("builtin-threatfox", "ThreatFox malware link hosts (abuse.ch)",
              "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host", enabled=0),
 )
-BUILTIN_SOURCES = BUILT_IN_SOURCES
 
 # Shared hosting and cloud domains: a feed listing one of these (or a host
 # under it) would block everybody who uses that service, so those entries
@@ -208,9 +208,12 @@ def parse_line(line):
 
 def skipped(value):
     """True for entries no feed may block: shared hosting domains and the
-    hosts under them, and bare public suffixes such as "com" or "co.uk"."""
+    hosts under them, the big mailbox providers (an address there may still
+    be listed), and bare public suffixes such as "com" or "co.uk"."""
     host = value.rsplit("@", 1)[-1]
     if any(host == s or host.endswith("." + s) for s in SKIP_SUFFIXES):
+        return True
+    if "@" not in value and any(host == s or host.endswith("." + s) for s in MAILBOX_PROVIDERS):
         return True
     return not rules._tldextract(host).domain
 
@@ -315,6 +318,9 @@ def fetch(url, etag=None, last_modified=None, headers=None):
     raise FetchError("too many redirects")
 
 
+_SHRUNK = "the download had "
+
+
 def _record_failure(row, error):
     with _state_lock:
         _failed_at[row["id"]] = _now()
@@ -381,6 +387,15 @@ def refresh_source(row):
             # Most likely an error page served with status 200; keep the old entries.
             _record_failure(row, "the download contained no valid %s entries" % row["kind"])
             return False
+        stored = row["entry_count"] or 0
+        if stored >= 100 and len(values) < stored / 10:
+            # A feed that shrinks this much is more likely broken than cleaned up, unless it stays that small.
+            if not (row["last_error"] or "").startswith(_SHRUNK):
+                _record_failure(row, _SHRUNK + "%s entries instead of about %s, keeping the old ones"
+                                % (len(values), stored))
+                return False
+            logger.warning("Blocklist '%s' shrank from about %s to %s entries on two downloads in a row, accepting it",
+                           row["name"], stored, len(values))
         if truncated:
             logger.warning("Blocklist '%s' has more than %s entries, keeping the first %s",
                            row["name"], MAX_ENTRIES, MAX_ENTRIES)

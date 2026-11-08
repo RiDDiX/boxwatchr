@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tarfile
 import tempfile
 import types
@@ -84,7 +85,7 @@ class BackupTests(unittest.TestCase):
 
         result = backup.restore(path)
         self.assertTrue(result["restart_required"])
-        self.assertEqual(result["restored"], ["database", "rspamd local.d", "rspamd maps", "Bayes data"])
+        self.assertEqual(result["restored"], ["rspamd local.d", "rspamd maps", "database", "Bayes data"])
         self.assertEqual(database.get_config("marker"), "before")
         with open(os.path.join(self.local_d, "actions.conf")) as f:
             self.assertEqual(f.read(), "reject = 15;\n")
@@ -188,6 +189,64 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(database.get_config("marker"), "untouched")
         self.assertFalse(os.path.exists(database.DB_PATH + ".pre-restore"))
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.tmp), "escape.txt")))
+
+    def test_failed_file_step_leaves_the_old_state(self):
+        path, _manifest, _names = self.archive(include_key=True)
+        database.set_config("marker", "after")
+        with open(crypto._KEY_PATH, "rb") as f:
+            key = f.read()
+        with open(os.path.join(self.local_d, "actions.conf"), "w") as f:
+            f.write("reject = 99;\n")
+        with open(database.DB_PATH, "rb") as f:
+            db_bytes = f.read()
+
+        original = shutil.copyfile
+
+        def fail_maps(source, target, *args, **kwargs):
+            if target.startswith(self.maps):
+                raise OSError(28, "No space left on device")
+            return original(source, target, *args, **kwargs)
+
+        with mock.patch("boxwatchr.backup.shutil.copyfile", fail_maps), self.assertRaises(backup.BackupError):
+            backup.restore(path)
+        with open(database.DB_PATH, "rb") as f:
+            self.assertEqual(f.read(), db_bytes)
+        self.assertEqual(database.get_config("marker"), "after")
+        with open(os.path.join(self.local_d, "actions.conf")) as f:
+            self.assertEqual(f.read(), "reject = 99;\n")
+        with open(crypto._KEY_PATH, "rb") as f:
+            self.assertEqual(f.read(), key)
+
+        copy_db = backup._copy_db
+
+        def fail_db(source, target):
+            copy_db(source, target)
+            if target == database.DB_PATH and not source.endswith(".pre-restore"):
+                raise sqlite3.OperationalError("disk I/O error")
+
+        with mock.patch("boxwatchr.backup._copy_db", fail_db), \
+                self.assertRaisesRegex(backup.BackupError, "nothing was changed"):
+            backup.restore(path)
+        self.assertEqual(database.get_config("marker"), "after")
+        with open(crypto._KEY_PATH, "rb") as f:
+            self.assertEqual(f.read(), key)
+
+    @unittest.skipIf(os.name != "posix", "POSIX file modes")
+    def test_backup_files_are_private(self):
+        path, _manifest, _names = self.archive(include_key=True)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+        from boxwatchr import rescan
+        folder = os.path.join(config.DATA_DIR, "backups")
+        os.makedirs(folder, exist_ok=True)
+        stale = os.path.join(folder, "boxwatchr-20200101-000000.tar.gz.partial")
+        with open(stale, "w") as f:
+            f.write("half")
+        os.utime(stale, (0, 0))
+        result = rescan._run_backup(types.SimpleNamespace(params={}))
+        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(result["path"]).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(stale))
 
     def test_redis_not_writable_is_staged(self):
         path, _manifest, _names = self.archive()

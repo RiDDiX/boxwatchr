@@ -12,6 +12,8 @@ FIELDS = {
     "subject": ("subject", "Subject contains"),
 }
 CONFIRM_WORD = "QUARANTINE"
+# A shorter subject substring matches far too much mail.
+MIN_SUBJECT = 4
 
 
 def _search_args(form):
@@ -50,6 +52,9 @@ def campaigns_quarantine():
     if not q:
         flash("Search for something first.", "warning")
         return redirect(url_for("campaigns_view"))
+    if field == "subject" and len(q) < MIN_SUBJECT:
+        flash("A subject search needs at least %s characters. Nothing was moved." % MIN_SUBJECT, "danger")
+        return campaigns_view(400)
     if request.form.get("confirm", "").strip() != CONFIRM_WORD:
         flash("Type %s to confirm. Nothing was moved." % CONFIRM_WORD, "danger")
         return campaigns_view(400)

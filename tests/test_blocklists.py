@@ -120,6 +120,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(blocklists.parse("x@foo.blogspot.com\ny@ok.example\n", "sender"), (["y@ok.example"], False))
         self.assertTrue(blocklists.skipped("cloudfront.net"))
         self.assertFalse(blocklists.skipped("example.com"))
+        self.assertTrue(blocklists.skipped("gmail.com"))
+        self.assertTrue(blocklists.skipped("mx.outlook.com"))
+        self.assertFalse(blocklists.skipped("spammer@gmail.com"))
 
     def test_parse_filters_kind_and_dedupes(self):
         text = "b.example\na.example\nB.example\nx@a.example\n# c\n"
@@ -427,6 +430,22 @@ class FetchTests(unittest.TestCase):
             blocklists.MAX_BYTES = original
         with self.assertRaises(blocklists.FetchError):
             blocklists.fetch(self.base + "/nothing")
+
+    def test_shrunk_download_keeps_old_entries(self):
+        self.allow_loopback()
+        source_id = database.add_blocklist_source("Local", self.base + "/list.txt", "domain")
+        database.replace_blocklist_entries(source_id, ["d%s.example" % i for i in range(100)], support.now())
+        self.assertEqual(blocklists.refresh_now(source_id), 0)
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["last_status"], row["entry_count"]), ("error", 100))
+        self.assertIn("instead of about 100", row["last_error"])
+        with self.assertLogs("boxwatchr.blocklists", "WARNING") as cm:
+            self.assertEqual(blocklists.refresh_now(source_id), 1)
+        self.assertEqual(database.get_blocklist_source(source_id)["entry_count"], 2)
+        self.assertTrue(any("two downloads in a row" in m for m in cm.output))
+        database.replace_blocklist_entries(source_id, ["d%s.example" % i for i in range(99)], support.now())
+        self.assertEqual(blocklists.refresh_now(source_id), 1)
+        self.assertEqual(database.get_blocklist_source(source_id)["entry_count"], 2)
 
     def test_slow_download_hits_the_total_deadline(self):
         self.allow_loopback()

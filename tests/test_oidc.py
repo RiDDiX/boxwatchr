@@ -153,7 +153,8 @@ class OidcTests(unittest.TestCase):
         self.assertFalse(oidc.allowed("admin@example.org"))
 
     def test_domain_entry_needs_email_verified_true(self):
-        for verified, ok in ((True, True), ("true", False), (None, False)):
+        for verified, ok in ((True, True), ("true", True), ("TRUE", True), (None, False), ("false", False),
+                             (False, False), ("yes", False)):
             with self.subTest(verified=verified):
                 userinfo = {"email": "kid@family.example"}
                 if verified is not None:

@@ -217,12 +217,38 @@ class AccountSelectionTests(WebTestCase):
         self.assertIn("Use button on the Accounts page", self.flashes("/accounts"))
 
 
+class LocalTimeTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs time.tzset")
+    def test_offset_follows_daylight_saving(self):
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Berlin"
+        time.tzset()
+        try:
+            self.assertEqual(web_app._utc_to_local("2026-01-15 12:00:00"), "2026-01-15 13:00:00")
+            self.assertEqual(web_app._utc_to_local("2026-07-15 12:00:00"), "2026-07-15 14:00:00")
+            self.assertEqual(web_app._local_date_to_utc("2026-01-15", "00:00:00"), "2026-01-14 23:00:00")
+            self.assertEqual(web_app._local_date_to_utc("2026-07-15", "00:00:00"), "2026-07-14 22:00:00")
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+
 class SettingsTests(WebTestCase):
+    def test_banner_without_password(self):
+        self.assertIn("No web password set", self.c.get("/dashboard").get_data(as_text=True))
+        self.set_password("pw")
+        client = app.test_client()
+        self.login(client, "pw")
+        self.assertNotIn("No web password set", client.get("/dashboard").get_data(as_text=True))
+
     def test_config_saves_both_retention_values(self):
         fields = dict(log_level="ERROR", dry_run="false", check_for_updates="false")
-        self.assertEqual(self.post("/config", db_prune_days="7", email_prune_days="-3", **fields).status_code, 302)
+        self.assertEqual(self.post("/settings/general", db_prune_days="7", email_prune_days="-3", **fields).status_code, 302)
         self.assertEqual((config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS), (7, 0))
-        self.post("/config", db_prune_days="7", email_prune_days="90", **fields)
+        self.post("/settings/general", db_prune_days="7", email_prune_days="90", **fields)
         self.assertEqual((config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS), (7, 90))
         self.assertEqual(database.get_config("email_prune_days"), "90")
         html = self.c.get("/settings/general").get_data(as_text=True)
@@ -290,9 +316,9 @@ class LoginLimitTests(WebTestCase):
         self.tok = csrf(self.c, "/settings/general")
         stored = config.WEB_PASSWORD
         for _ in range(5):
-            r = self.post("/config", web_password="new", current_password="wrong")
+            r = self.post("/settings/security/password", web_password="new", current_password="wrong")
             self.assertEqual(r.status_code, 302)
-        r = self.post("/config", web_password="new", current_password="pw")
+        r = self.post("/settings/security/password", web_password="new", current_password="pw")
         self.assertEqual(r.status_code, 429)
         self.assertIn("Too many failed attempts", r.get_data(as_text=True))
         self.assertEqual(config.WEB_PASSWORD, stored)
@@ -383,6 +409,10 @@ class AccountMismatchTests(WebTestCase):
         self.assertEqual(self.post("/lists/add", account_id=A1, kind="block_domain", value="a.example").status_code, 302)
         self.assertEqual(self.post("/lists/add", kind="block_domain", value="b.example").status_code, 302)
         self.assertEqual(sorted(database.get_account_list(A1, "block_domain")), ["a.example", "b.example"])
+        self.assertEqual(self.post("/lists/add", kind="block_domain", value="shop.xn--p1ai").status_code, 302)
+        self.assertIn("shop.xn--p1ai", database.get_account_list(A1, "block_domain"))
+        self.post("/lists/add", kind="block_domain", value="1.2.3.44")
+        self.assertNotIn("1.2.3.44", database.get_account_list(A1, "block_domain"))
         self.assertEqual(self.post("/lists/remove", account_id=A2, kind="block_domain", value="a.example").status_code, 409)
         self.assertEqual(self.post("/lists/rules", account_id=A2).status_code, 409)
         self.assertEqual(database.get_rules(A1), [])
@@ -509,7 +539,7 @@ class TrainingTests(WebTestCase):
 class RspamdFileTests(WebTestCase):
     def test_custom_files_refuse_lua_and_includes(self):
         self.assertIn("rspamd's privileges", self.c.get("/rspamd?new=1").get_data(as_text=True))
-        for content in ('.include "/etc/passwd"', "LUA_SCRIPT = 1;", "x = rspamd_config;"):
+        for content in ('.include "/etc/passwd"', '.try_include "/etc/passwd"', "LUA_SCRIPT = 1;", "x = rspamd_config;"):
             r = self.post("/rspamd/files", name="mine.conf", content=content, new="1")
             self.assertEqual(r.status_code, 400, content)
             self.assertIn("Lua code and includes are not allowed", r.get_data(as_text=True))
@@ -617,6 +647,39 @@ class RuleFormOperatorTests(WebTestCase):
                 mock.patch.object(rule_form_web, "check_rule", return_value=False) as check:
             self.assertEqual(self.post("/rules/%s/run" % rule_id, account_id=A1).status_code, 302)
         self.assertEqual(check.call_args[0][1]["sender_display_name"].lower(), "paypal service")
+
+    def test_run_rule_skips_rows_from_an_old_uidvalidity(self):
+        rule_id = database.insert_rule(
+            account_id=A1, name="r", match="all",
+            conditions_json=json.dumps([{"field": "subject", "operator": "contains", "value": "hi"}]),
+            actions_json=json.dumps([{"type": "flag"}]))
+        with database._db() as conn:
+            for email_id, uid, uidvalidity in (("e1", "5", 7), ("e2", "6", 9)):
+                conn.execute(
+                    "INSERT INTO emails (id, account_id, uid, folder, uidvalidity, subject, processed_at)"
+                    " VALUES (?, ?, ?, 'INBOX', ?, 'hi', ?)", (email_id, A1, uid, uidvalidity, support.now()))
+            conn.commit()
+        client = mock.Mock()
+        client.search.return_value = [5, 6]
+        with mock.patch.object(rule_form_web.imap, "connect", return_value=client), \
+                mock.patch.object(rule_form_web.imap, "select_folder", return_value={b"UIDVALIDITY": 7}), \
+                mock.patch.object(rule_form_web, "check_rule", return_value=False) as check:
+            self.post("/rules/%s/run" % rule_id, account_id=A1)
+        self.assertEqual(check.call_count, 1)
+        self.assertIn("1 stored email(s) skipped", self.flashes())
+
+    def test_new_folder_with_create_missing_folders_is_not_unreachable(self):
+        database.set_config("create_missing_folders", "true")
+        config.reload()
+        form = {"name": "m", "match": "all", "condition_field": "subject", "condition_operator": "contains",
+                "condition_value": "x", "action_type": "move", "action_destination": "Brand-new"}
+        with mock.patch("boxwatchr.web.rule_form.refresh_destinations"):
+            self.assertEqual(self.post("/rules/new", **form).status_code, 302)
+        self.assertNotIn("Could not reach the IMAP server", self.flashes())
+        FOLDERS[:] = []
+        form["name"] = "n"
+        self.post("/rules/new", **form)
+        self.assertIn("Could not reach the IMAP server", self.flashes())
 
 
 class BlocklistLabelTests(WebTestCase):
@@ -1001,7 +1064,7 @@ class AccountReportTests(WebTestCase):
         r = self.post("/accounts/%s/token" % A1)
         self.assertEqual(r.status_code, 200)
         token = re.search(r'value="([A-Za-z0-9_-]{40,})" readonly', r.get_data(as_text=True)).group(1)
-        self.assertEqual(database.find_account_by_token(token)["id"], A1)
+        self.assertEqual(sessions.check(token, "report")["account_id"], A1)
         html = self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True)
         self.assertNotIn(token, html)
         self.assertIn("A token ending in <code>%s</code> is active." % token[-4:], html)
@@ -1009,9 +1072,9 @@ class AccountReportTests(WebTestCase):
 
         second = re.search(r'value="([A-Za-z0-9_-]{40,})" readonly',
                            self.post("/accounts/%s/token" % A1).get_data(as_text=True)).group(1)
-        self.assertIsNone(database.find_account_by_token(token))
+        self.assertIsNone(sessions.check(token, "report"))
         self.assertEqual(self.post("/accounts/%s/token/revoke" % A1).status_code, 302)
-        self.assertIsNone(database.find_account_by_token(second))
+        self.assertIsNone(sessions.check(second, "report"))
         self.assertIn("No token yet.", self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True))
         self.assertEqual(self.c.post("/accounts/%s/token" % A1).status_code, 403)  # CSRF
         self.assertEqual(self.post("/accounts/nope/token").status_code, 404)
@@ -1565,13 +1628,14 @@ class SessionTests(WebTestCase):
         self.assertEqual(sessions.list(), [])
         self.assertEqual(client.get("/dashboard").status_code, 302)
 
-    def test_oidc_start_is_rate_limited(self):
+    def test_oidc_start_does_not_lock_password_login(self):
         self.set_password("pw")
         client = app.test_client()
         with mock.patch.object(oidc, "enabled", return_value=True), \
                 mock.patch.object(oidc, "login_url", return_value="https://idp.example/auth?x=1"):
             codes = [client.get("/login/oidc").status_code for _ in range(login_web._LOGIN_MAX_FAILURES + 1)]
         self.assertEqual(codes, [302] * login_web._LOGIN_MAX_FAILURES + [429])
+        self.assertEqual(self.login(client, "pw").status_code, 302)
 
     def test_oidc_button_and_callback(self):
         self.set_password("pw")

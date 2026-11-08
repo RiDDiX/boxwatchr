@@ -1,4 +1,3 @@
-import sqlite3
 from urllib.parse import urlparse
 from flask import abort, flash, jsonify, redirect, render_template, request, url_for
 from boxwatchr.database import db_connection
@@ -143,14 +142,10 @@ def emails():
     q = request.args.get("q", "").strip()[:200]
     before = _cursor(request.args.get("before"))
     after = None if before else _cursor(request.args.get("after"))
-    try:
-        rows, newer, older = list_emails(account_id, filter_key, q, before, after)
-        if not rows and (before or after):
-            rows, newer, older = list_emails(account_id, filter_key, q)
-        counts = _counts(account_id, q)
-    except sqlite3.Error as e:
-        logger.error("Failed to query emails: %s", e)
-        raise
+    rows, newer, older = list_emails(account_id, filter_key, q, before, after)
+    if not rows and (before or after):
+        rows, newer, older = list_emails(account_id, filter_key, q)
+    counts = _counts(account_id, q)
     return render_template(
         "emails.html",
         emails=[email_view(r) for r in rows],

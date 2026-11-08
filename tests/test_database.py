@@ -331,8 +331,8 @@ class MigrationTests(unittest.TestCase):
                 database._apply_v9(conn)
         [row] = rows
         self.assertEqual((row["account_id"], row["scope"], row["hint"], row["revoked"]), ("a1", "report", "abcd", 0))
-        self.assertEqual(database.find_account_by_token("old-token-abcd")["id"], "a1")
-        self.assertEqual(len(database.get_api_tokens()), 1)
+        from boxwatchr import sessions
+        self.assertEqual(sessions.check("old-token-abcd", "report")["account_id"], "a1")
 
     def test_failed_step_rolls_back(self):
         path = self.make_v1()
@@ -411,6 +411,47 @@ class FlushTests(unittest.TestCase):
         self.assertEqual(json.loads(row["rspamd_symbols"]), ["A"])
 
 
+class _FailingConnection:
+    """Raises on the nth email insert, everything else goes to the real connection."""
+
+    def __init__(self, conn, fail_at):
+        self._conn, self._fail_at, self._inserts = conn, fail_at, 0
+
+    def execute(self, sql, *args):
+        if sql is database._INSERT_EMAIL_SQL:
+            self._inserts += 1
+            if self._inserts == self._fail_at:
+                raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class FlushRollbackTests(unittest.TestCase):
+    def setUp(self):
+        support.fresh_db()
+        support.add_account("acct")
+        self._saved = (database.get_connection, database._flush_failures)
+
+    def tearDown(self):
+        database.get_connection, database._flush_failures = self._saved
+
+    def test_failed_row_rolls_back_whole_batch(self):
+        ids = [queue_email("acct", uid) for uid in (1, 2, 3)]
+        real = database.get_connection
+        database.get_connection = lambda: _FailingConnection(real(), 2)
+        with self.assertLogs("boxwatchr.database", "ERROR"):
+            database._flush()
+        database.get_connection = real
+        with database._db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0], 0)
+        self.assertEqual([item["id"] for item in database._email_queue], ids)
+        database._flush()
+        with database._db() as conn:
+            self.assertEqual({r["id"] for r in conn.execute("SELECT id FROM emails")}, set(ids))
+
+
 class PruneTests(unittest.TestCase):
     def setUp(self):
         support.fresh_db()
@@ -476,7 +517,7 @@ class PruneTests(unittest.TestCase):
         ids, logs = self.state()
         self.assertEqual(ids, {new_id})
         self.assertEqual(logs, {"l3": new_id})
-        self.assertEqual(len(transactions), 3)
+        self.assertEqual(len(transactions), 3 + 2)  # plus one per lookup cache
         pruned = [m for m in cm.output if "Pruned" in m]
         self.assertEqual(len(pruned), 1)
         self.assertIn("5 email record(s) older than 30 days", pruned[0])
@@ -486,6 +527,18 @@ class PruneTests(unittest.TestCase):
         database._flush()
         database._maybe_prune()
         self.assertEqual(len(self.state()[0]), 2)
+
+    def test_lookup_caches_expire(self):
+        config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS = 0, 0
+        with database._db() as conn:
+            for key, at in (("old", self.old), ("new", support.now())):
+                conn.execute("INSERT INTO domain_age (domain, checked_at) VALUES (?, ?)", (key, at))
+                conn.execute("INSERT INTO hash_lookups (sha256, checked_at) VALUES (?, ?)", (key, at))
+            conn.commit()
+        database._maybe_prune()
+        with database._db() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT domain FROM domain_age")], ["new"])
+            self.assertEqual([r[0] for r in conn.execute("SELECT sha256 FROM hash_lookups")], ["new"])
 
     def test_prune_waits_while_processing(self):
         queue_email("acct", 1, processed_at=self.old)
@@ -649,25 +702,16 @@ class QueryTests(unittest.TestCase):
         row = database.get_account("acct")
         self.assertEqual(row["api_token_hint"], "1234")
         self.assertNotIn("secret-token", row["api_token_hash"])
-        self.assertEqual(database.find_account_by_token("secret-token-1234")["id"], "acct")
-        self.assertIsNone(database.find_account_by_token("secret-token-123"))
-        self.assertIsNone(database.find_account_by_token(""))
+        from boxwatchr import sessions
+        self.assertEqual(sessions.check("secret-token-1234", "report")["account_id"], "acct")
+        self.assertIsNone(sessions.check("secret-token-123", "report"))
+        self.assertIsNone(sessions.check("", "report"))
         # A report token made on the security page survives a new one from the account page.
-        other_id = database.add_api_token("thunderbird-token-5678", scope="report", name="Thunderbird",
-                                          account_id="acct")
+        other_id, other = sessions.create_token("Thunderbird", "report", account_id="acct")
         database.set_api_token("acct", None)
-        self.assertIsNone(database.find_account_by_token("secret-token-1234"))
+        self.assertIsNone(sessions.check("secret-token-1234", "report"))
         self.assertIsNone(database.get_account("acct")["api_token_hint"])
-        self.assertEqual(database.find_api_token("thunderbird-token-5678", scope="report")["id"], other_id)
-        database.revoke_api_token(other_id)
-
-        # Other scopes never pass as a report token.
-        token_id = database.add_api_token("read-token-9999", scope="read", name="Stats")
-        self.assertIsNone(database.find_account_by_token("read-token-9999"))
-        self.assertEqual(database.find_api_token("read-token-9999", scope="read")["id"], token_id)
-        self.assertIsNotNone(database.find_api_token("read-token-9999")["last_used_at"])
-        database.revoke_api_token(token_id)
-        self.assertIsNone(database.find_api_token("read-token-9999"))
+        self.assertEqual(sessions.check(other, "report")["id"], other_id)
 
         self.assertIsNone(config.account_dict(database.get_account("acct"))["report_spam_folder"] or None)
         database.set_account_report_settings("acct", "Report", "", False)
@@ -751,6 +795,12 @@ class CryptoTests(unittest.TestCase):
         self.assertEqual(self.crypto.decrypt_password(token), "hunter2")
         # Legacy plaintext still works until the next save.
         self.assertEqual(self.crypto.decrypt_password("plain-old"), "plain-old")
+
+    def test_empty_key_file_names_the_file(self):
+        open(self.crypto._KEY_PATH, "wb").close()
+        with self.assertRaisesRegex(ValueError, self.crypto._KEY_PATH):
+            self.crypto.encrypt_password("x")
+        self.assertEqual([f for f in os.listdir(support.TMP_DIR) if f.startswith(".secret-")], [])
 
     def test_missing_key_with_stored_passwords_is_not_regenerated(self):
         token = self.crypto.encrypt_password("hunter2")

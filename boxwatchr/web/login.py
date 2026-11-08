@@ -17,11 +17,11 @@ _login_failures_lock = threading.Lock()
 _LOGIN_WINDOW = 60.0
 _LOGIN_MAX_FAILURES = 5
 
-def _count_attempt():
+def _count_attempt(kind=""):
     """Check the limit and count this attempt in one step, before the slow
     password hash runs, so parallel guesses can't all slip past the check.
     Returns a token for _forget_attempt, or None when rate limited."""
-    ip = request.remote_addr or ""
+    ip = kind + (request.remote_addr or "")
     now = time.monotonic()
     with _login_failures_lock:
         stale = [k for k, v in _login_failures.items() if k != ip and not any(now - t < _LOGIN_WINDOW for t in v)]
@@ -124,8 +124,8 @@ def login_totp():
 def login_oidc():
     if not config.SETUP_COMPLETE or not config.WEB_PASSWORD or not _oidc_enabled():
         abort(404)
-    # Every start holds a pending state, so it counts against the login limit.
-    if _count_attempt() is None:
+    # Every start holds a pending state; its own bucket keeps a flood from locking password login.
+    if _count_attempt("oidc:") is None:
         logger.warning("Login rate limit exceeded for %s (single sign-on)", request.remote_addr)
         return _page("Too many attempts. Try again in a minute.", code=429)
     try:

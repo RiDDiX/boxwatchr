@@ -98,7 +98,7 @@ GET_ROUTES = ["/quarantine", "/rescan", "/campaigns", "/campaigns?field=domain&q
               "/logs"]
 POST_ROUTES = ["/quarantine/bulk", "/quarantine/x/release", "/rescan/start", "/rescan/retro", "/rescan/jobs/x/cancel",
                "/campaigns/quarantine", "/newsletters/unsubscribe", "/newsletters/cleanup", "/senders/trusted",
-               "/senders/sent-scan", "/senders/carddav", "/settings/general", "/config", "/settings/processing",
+               "/senders/sent-scan", "/senders/carddav", "/settings/general", "/settings/processing",
                "/settings/notifications/channels", "/settings/notifications/channels/x/test",
                "/settings/notifications/digest", "/settings/notifications/smtp", "/settings/security/password",
                "/settings/security/totp/start", "/settings/security/totp/enable", "/settings/security/totp/disable",
@@ -271,7 +271,17 @@ class QuarantineTests(Base):
         self.post("/quarantine/q1/release")
         self.assertIn("dry run, nothing was changed", self.page("/quarantine/q1"))
 
+    def test_bulk_release_shares_one_connection_per_account(self):
+        add_email("q4", quarantined_at=support.now(), quarantine_folder="Junk")
+        client = mock.Mock()
+        with mock.patch.object(quarantine_web.imap, "connect", return_value=client) as connect:
+            self.post("/quarantine/bulk", action="release", ids=["q1", "q4"])
+        connect.assert_called_once()
+        self.assertEqual([c[2]["client"] for c in self.calls], [client, client])
+        client.logout.assert_called_once()
+
     def test_bulk(self):
+        self.patch(quarantine_web.imap, "connect", return_value=mock.Mock())
         r = self.post("/quarantine/bulk", action="release", ids=["q1", "q3", "plain", "nope"])
         self.assertEqual(r.status_code, 302)
         self.assertEqual(sorted(c[1][0] for c in self.calls), ["q1", "q3"])
@@ -361,6 +371,13 @@ class CampaignTests(Base):
             self.assertEqual(found, expected, field)
         self.select(A1)  # still every account
         self.assertIn("/emails/c2", self.page("/campaigns?field=domain&q=paypa1.example"))
+
+    def test_short_subject_is_refused(self):
+        r = self.post("/campaigns/quarantine", field="subject", q="ab", confirm="QUARANTINE")
+        self.assertEqual(r.status_code, 400)
+        self.start.assert_not_called()
+        self.post("/campaigns/quarantine", field="subject", q="locked", confirm="QUARANTINE")
+        self.start.assert_called_once()
 
     def test_quarantine_all_needs_the_typed_word(self):
         r = self.post("/campaigns/quarantine", field="domain", q="paypa1.example", confirm="yes")
@@ -477,8 +494,7 @@ class SettingsTests(Base):
         self.assertEqual((config.LOG_LEVEL, config.DRYRUN, config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS,
                           config.BASELINE_NEW_ACCOUNTS), ("ERROR", True, 7, 0, False))
         self.assertIn('name="email_prune_days" class="form-control" value="0"', self.page("/settings/general"))
-        # the old form still posts to /config
-        self.post("/config", log_level="INFO", dry_run="false", db_prune_days="0", email_prune_days="90")
+        self.post("/settings/general", log_level="INFO", dry_run="false", db_prune_days="0", email_prune_days="90")
         self.assertEqual((config.LOG_LEVEL, config.EMAIL_PRUNE_DAYS), ("INFO", 90))
 
     def test_processing(self):

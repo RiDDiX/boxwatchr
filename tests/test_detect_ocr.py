@@ -1,3 +1,5 @@
+import base64
+import io
 import subprocess
 import unittest
 
@@ -5,10 +7,20 @@ import support
 from boxwatchr import database
 from boxwatchr.detect import ocr
 from boxwatchr.detect.common import Mail
+from PIL import Image
 
+
+def png(width=4, height=4):
+    buf = io.BytesIO()
+    Image.new("L", (width, height)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+PNG = png()
 IMAGE_ONLY = (b"Subject: hi\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n"
               b"--B\r\nContent-Type: text/plain\r\n\r\n \r\n"
-              b"--B\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--B--\r\n")
+              b"--B\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+              + base64.b64encode(PNG) + b"\r\n--B--\r\n")
 
 
 class OcrTests(unittest.TestCase):
@@ -63,9 +75,20 @@ class OcrTests(unittest.TestCase):
         def broken(args, **kwargs):
             raise subprocess.TimeoutExpired(args, 20)
         ocr.subprocess.run = broken
-        self.assertEqual(ocr.image_text(b"x"), "")
+        self.assertEqual(ocr.image_text(PNG), "")
         ocr.subprocess.run = lambda args, **kw: subprocess.CompletedProcess(args, 1, b"", b"bad image")
-        self.assertEqual(ocr.image_text(b"x"), "")
+        self.assertEqual(ocr.image_text(PNG), "")
+
+    def test_large_or_broken_image_is_not_read(self):
+        orig = ocr.MAX_PIXELS
+        try:
+            ocr.MAX_PIXELS = 15
+            self.assertEqual(ocr.image_text(PNG), "")
+        finally:
+            ocr.MAX_PIXELS = orig
+        self.assertEqual(ocr.image_text(b"not an image"), "")
+        self.assertEqual(self.runs, [])
+        self.assertTrue(ocr.image_text(PNG).startswith("Pay"))
 
 
 if __name__ == "__main__":

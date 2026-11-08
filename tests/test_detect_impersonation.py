@@ -1,4 +1,5 @@
 import random
+import time
 import unittest
 
 import support  # noqa: F401 - sets up the temp data dir before boxwatchr is imported
@@ -90,6 +91,9 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(imp.name_impersonates_contact("Erika Mustermann", "boss@company.com", CONTACTS), "")
         self.assertEqual(imp.name_impersonates_contact("Someone Else", "x@evil.example", CONTACTS), "")
         self.assertEqual(imp.name_impersonates_contact("Ann", "x@evil.example", {"a@b.example": "Ann"}), "")
+        started = time.monotonic()
+        self.assertEqual(imp.name_impersonates_contact("a" * 60000, "x@evil.example", CONTACTS), "")
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_display_name_of_own_domain(self):
         own = {"example.com"}

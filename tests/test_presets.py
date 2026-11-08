@@ -75,6 +75,11 @@ class BuiltInTests(unittest.TestCase):
         exe["attachments"].append({"name": "b.js", "extension": "js", "content_type": "text/javascript"})
         self.assertEqual(matched("dangerous-attachments", exe), ["Risky file types"])
 
+        zipped = dict(base, attachments=[{"name": "a.zip", "extension": "zip", "content_type": "application/zip"}])
+        self.assertEqual(matched("fake-invoice-parcel", dict(zipped, subject="Weekly backups")), [])
+        self.assertEqual(matched("fake-invoice-parcel", dict(zipped, subject="Your DHL parcel")), ["Risky attachment"])
+        self.assertEqual(matched("fake-invoice-parcel", dict(zipped, subject="UPS: delivery")), ["Risky attachment"])
+
         news = dict(base, subject="Our weekly deals", headers={"List-Unsubscribe": "<mailto:u@x>"})
         self.assertEqual(matched("newsletters", news, spam_score=1), ["Newsletters"])
         self.assertEqual(matched("newsletters", dict(news, subject="Your receipt"), spam_score=1), [])

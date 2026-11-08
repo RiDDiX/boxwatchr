@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 from flask import abort, flash, make_response, redirect, render_template, request, url_for
 from boxwatchr import audit, database, imap, spam
 from boxwatchr.database import db_connection, get_all_accounts
+from boxwatchr.web.emails import like_pattern
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, resolve_account_id, check_form_account, get_account_dict, logger,
 )
@@ -205,7 +206,7 @@ def _query(account_id, filters, page):
         params.append(account_id)
     if filters["q"]:
         where.append("(e.sender LIKE ? ESCAPE '\\' OR e.subject LIKE ? ESCAPE '\\')")
-        like = "%" + filters["q"].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        like = like_pattern(filters["q"])
         params += [like, like]
     if filters["folder"]:
         where.append("e.quarantine_folder = ?")
@@ -318,12 +319,13 @@ def _learn(row, kind):
     return {}
 
 
-def _act(action, row):
-    """Run one quarantine action; returns (ok, note or error)."""
+def _act(action, row, client=None):
+    """Run one quarantine action; returns (ok, note or error). client is an
+    open connection a release can reuse."""
     from boxwatchr import quarantine
     try:
         if action in ("release", "release_allow"):
-            result = quarantine.release(row["id"], allow=action == "release_allow", actor="user")
+            result = quarantine.release(row["id"], allow=action == "release_allow", actor="user", client=client)
         elif action == "delete":
             result = quarantine.delete(row["id"], actor="user")
         elif action == "undo":
@@ -334,6 +336,20 @@ def _act(action, row):
         logger.warning("Quarantine %s of %s failed: %s", action, row["id"], e)
         return False, str(e) or e.__class__.__name__
     return True, " (dry run, nothing was changed)" if isinstance(result, dict) and result.get("dry_run") else ""
+
+
+def _bulk_client(clients, action, row):
+    """One shared IMAP connection per account for a bulk release, None otherwise."""
+    if action not in ("release", "release_allow"):
+        return None
+    if row["account_id"] not in clients:
+        account = get_account_dict(row["account_id"])
+        try:
+            clients[row["account_id"]] = imap.connect(account=account) if account else None
+        except Exception as e:
+            logger.warning("Bulk %s: could not connect for account %s: %s", action, row["account_id"], e)
+            clients[row["account_id"]] = None
+    return clients[row["account_id"]]
 
 
 _DONE = {
@@ -388,8 +404,16 @@ def quarantine_bulk():
             "SELECT * FROM emails WHERE quarantined_at IS NOT NULL AND (? = '' OR account_id = ?)"
             " AND id IN (SELECT value FROM json_each(?))",
             (account_id or "", account_id or "", json.dumps(ids))).fetchall()
-    # Inline, one IMAP connection per message; the cap above keeps it short.
-    failed = [row["id"] for row in rows if not _act(action, row)[0]]
+    clients = {}
+    try:
+        failed = [row["id"] for row in rows if not _act(action, row, _bulk_client(clients, action, row))[0]]
+    finally:
+        for client in clients.values():
+            if client is not None:
+                try:
+                    client.logout()
+                except Exception:
+                    pass
     done = len(rows) - len(failed)
     flash("%s %d message(s)." % (_DONE[action].rstrip("."), done) + (
         " %d failed, see the logs." % len(failed) if failed else ""), "warning" if failed else "success")

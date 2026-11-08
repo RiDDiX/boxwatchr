@@ -29,12 +29,12 @@ requests-file==3.0.1        # file:// URL support (tldextract dependency)
 # apprise and its dependencies
 apprise==2.0.1              # Notifications (webhook, ntfy, Telegram, Matrix, e-mail)
 Markdown==3.11              # Message formatting (apprise dependency)
-oauthlib==4.0.0             # OAuth 1/2 helpers (requests-oauthlib dependency)
+oauthlib==4.0.1             # OAuth 1/2 helpers (requests-oauthlib dependency)
 PyYAML==6.0.3               # YAML config support (apprise dependency)
 requests-oauthlib==2.0.0    # OAuth for requests (apprise dependency)
 
 # Authlib and its dependencies
-Authlib==1.8.0              # OpenID Connect login
+Authlib==1.9.1              # OpenID Connect login
 joserfc==1.7.6              # JWT and JWK handling (Authlib dependency)
 
 # QR codes and images

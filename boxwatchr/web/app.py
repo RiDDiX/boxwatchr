@@ -126,14 +126,12 @@ def _login_session(stored_hash):
     session["pw_fp"] = _password_fingerprint(stored_hash)
     session["sid"] = sessions.create(request)
 
-_LOCAL_TZ = datetime.now(timezone.utc).astimezone().tzinfo
-
 def _utc_to_local(dt_str):
     if not dt_str:
         return dt_str
     try:
         dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        return dt.astimezone(_LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except Exception as e:
         logger.warning("Failed to convert UTC timestamp %r to local time: %s", dt_str, e)
         return dt_str
@@ -141,8 +139,7 @@ def _utc_to_local(dt_str):
 def _local_date_to_utc(date_str, time_str):
     try:
         naive = datetime.strptime("%s %s" % (date_str, time_str), "%Y-%m-%d %H:%M:%S")
-        local_dt = naive.replace(tzinfo=_LOCAL_TZ)
-        return local_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return naive.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     except Exception as e:
         logger.warning("Failed to convert local date %r %r to UTC: %s", date_str, time_str, e)
         return "%s %s" % (date_str, time_str)
@@ -475,6 +472,7 @@ def _inject_globals():
         "resolved_account_id": selected_id or (accounts[0]["id"] if len(accounts) == 1 else ""),
         "selected_account_name": get_selected_account_name(),
         "show_logout": bool(config.WEB_PASSWORD),
+        "no_password": config.SETUP_COMPLETE and not config.WEB_PASSWORD,
         "nav": NAV,
         "nav_active": item["href"] if item else None,
         "nav_icon": item["icon"] if item else None,

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -149,6 +150,35 @@ class OAuth2Tests(unittest.TestCase):
         self.assertEqual(second["data"]["refresh_token"], "rt-1")
         tokens = json.loads(decrypt_password(stored_tokens()[0]))
         self.assertEqual(tokens["refresh_token"], "rt-2")
+
+    def test_hung_refresh_blocks_only_its_account(self):
+        support.add_account("acc2")
+        for account_id in ("acc1", "acc2"):
+            oauth2.save_client(account_id, "microsoft", "client-1")
+            endpoint = FakeTokenEndpoint(FakeResponse(200, {
+                "access_token": "old", "refresh_token": "rt-" + account_id, "expires_in": 10,
+            }))
+            with mock.patch("boxwatchr.oauth2.requests.post", endpoint):
+                oauth2.exchange({"id": account_id}, "code", "https://bw.example/cb", "verifier")
+        release = threading.Event()
+
+        def post(url, data=None, timeout=None):
+            if data["refresh_token"] == "rt-acc1":
+                release.wait(5)
+            return FakeResponse(200, {"access_token": "new-" + data["refresh_token"], "expires_in": 3600})
+
+        results = {}
+        with mock.patch("boxwatchr.oauth2.requests.post", post):
+            hung = threading.Thread(target=lambda: results.update(acc1=oauth2.access_token(ACCOUNT)))
+            hung.start()
+            time.sleep(0.05)
+            other = threading.Thread(target=lambda: results.update(acc2=oauth2.access_token({"id": "acc2"})))
+            other.start()
+            other.join(1)
+            self.assertEqual(results, {"acc2": "new-rt-acc2"})
+            release.set()
+            hung.join(5)
+        self.assertEqual(results["acc1"], "new-rt-acc1")
 
     def test_refresh_error_is_raised(self):
         self.sign_in(expires_in=10)

@@ -75,6 +75,21 @@ class FakeClient:
         self.expunged = True
 
 
+class GoneFolderClient(FakeClient):
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.fetched = []
+
+    def select_folder(self, folder, readonly=False):
+        if folder == "Gone":
+            raise RuntimeError("no such folder")
+        return super().select_folder(folder, readonly)
+
+    def fetch(self, uids, items):
+        self.fetched.extend(uids)
+        return super().fetch(uids, items)
+
+
 def ts(days_ago):
     return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -301,6 +316,13 @@ class CleanupTests(NewsletterTestCase):
         self.assertEqual(client.moved, [([2, 3, 6], "Trash")])
         self.assertEqual(client.selected, [("INBOX", False)])
 
+    def test_a_missing_folder_does_not_stop_the_others(self):
+        self.add_email(9, 90, folder="Gone")
+        client = GoneFolderClient(present={1, 2, 3, 6, 9})
+        result = newsletters.cleanup(client, "acc1", older_than_days=30, dry_run=False, trash_folder="Trash")
+        self.assertEqual(result["moved"], 4)
+        self.assertEqual(client.selected, [("INBOX", False)])
+
     def test_without_move_nothing_is_expunged(self):
         client = FakeClient(present={1, 2, 3}, capabilities=())
         newsletters.cleanup(client, "acc1", older_than_days=30, dry_run=False, trash_folder="Trash",
@@ -362,6 +384,16 @@ class CleanupTests(NewsletterTestCase):
         unread = newsletters.refresh_unread("acc1", client)
         self.assertEqual(unread[("weekly.shop.example", "news@shop.example")], 3)
         self.assertEqual(self.sender_row()["unread"], 3)
+
+    def test_refresh_unread_skips_parked_rows_and_missing_folders(self):
+        newsletters.upsert({"account_id": "acc1", "sender": "news@shop.example", "raw_headers": NEWSLETTER,
+                            "processed_at": ts(0)})
+        self.add_email(-8, 10, folder="Trash", uidvalidity=None)
+        self.add_email(9, 10, folder="Gone")
+        client = GoneFolderClient(present={1, 2, 3, 4, -8, 9})
+        unread = newsletters.refresh_unread("acc1", client)
+        self.assertEqual(unread[("weekly.shop.example", "news@shop.example")], 4)
+        self.assertNotIn(-8, client.fetched)
 
 
 if __name__ == "__main__":

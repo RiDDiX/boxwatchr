@@ -54,9 +54,30 @@ def find_uid(client, row, folder):
         try:
             uid = int(row["uid"])
         except (TypeError, ValueError):
-            return None
-        return uid if uid > 0 and imap.uid_exists(client, uid) else None
-    return None
+            uid = 0
+        if uid > 0 and imap.uid_exists(client, uid):
+            return uid
+    return _search_headers(client, row)
+
+
+def _search_headers(client, row):
+    """Without a Message-ID: the one message whose Subject, From and Date
+    match the row. None when none or several do."""
+    criteria = []
+    if row["subject"]:
+        criteria += ["SUBJECT", row["subject"]]
+    if row["sender"]:
+        criteria += ["FROM", row["sender"]]
+    if row["date_received"]:
+        try:
+            criteria += ["SENTON", datetime.strptime(row["date_received"][:10], "%Y-%m-%d").date()]
+        except ValueError:
+            pass
+    if not criteria:
+        return None
+    text = "".join(c for c in criteria if isinstance(c, str))
+    uids = client.search(criteria) if text.isascii() else client.search(criteria, "UTF-8")
+    return uids[0] if len(uids) == 1 else None
 
 
 def _move(account, row, source, target, client=None, fetch=False):

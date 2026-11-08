@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from functools import cached_property, lru_cache
+from html.parser import HTMLParser
 
 import tldextract
 
@@ -14,6 +15,13 @@ from boxwatchr import config, database
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.detect")
+
+# Real mailboxes at these are never lookalikes of anything.
+MAILBOX_PROVIDERS = frozenset((
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com", "me.com",
+    "mail.com", "gmx.de", "gmx.net", "web.de", "t-online.de", "posteo.de", "posteo.net", "proton.me",
+    "protonmail.com", "aol.com", "fastmail.com", "zoho.com", "yandex.com",
+))
 
 # Same setup as rules.py: the bundled suffix list, never a network fetch.
 _tldextract = tldextract.TLDExtract(
@@ -24,10 +32,10 @@ _tldextract = tldextract.TLDExtract(
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 TEXT_LIMIT = 200_000
+MAX_PIXELS = 25_000_000  # images larger than this are not decoded (QR codes, OCR)
 _WARN_EVERY = 3600.0
 _warned = {}
 _warn_lock = threading.Lock()
-_TAG_RE = re.compile(r"<(script|style)\b.*?</\1\s*>|<[^>]+>", re.IGNORECASE | re.DOTALL)
 _FOLD_RE = re.compile(r"\r?\n[ \t]+")
 MESSAGE_ID_RE = re.compile(r"<[^<>\s]+>")
 
@@ -178,8 +186,42 @@ def own_domains(account):
     return domains
 
 
+class _TextParser(HTMLParser):
+    """The text of an HTML document without script and style content."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._skip = False
+        self._skipped = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = False
+            self._skipped = []
+
+    def handle_data(self, data):
+        if self._skip:
+            self._skipped.append(data)
+        else:
+            self.parts.append(data)
+
+    def close(self):
+        super().close()
+        # An unclosed script or style would otherwise hide the rest of the mail.
+        if self._skip:
+            self.parts.extend(self._skipped)
+
+
 def html_to_text(html):
-    return re.sub(r"\s+", " ", _TAG_RE.sub(" ", html)).strip()
+    parser = _TextParser()
+    parser.feed(html)
+    parser.close()
+    return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
 
 
 def decode_part(part):

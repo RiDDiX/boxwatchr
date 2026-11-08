@@ -232,7 +232,7 @@ def scan_sent_folder(account, client, job=None):
         return {"folder": None, "messages": 0, "contacts": 0}
     own = {_address(field(account, "username", ""))}
     client.select_folder(folder, readonly=True)
-    uids = sorted(client.search(["ALL"]))
+    uids = sorted(client.search(["ALL", "UNDELETED"]))
     total, done, found = len(uids), 0, {}
     _progress(job, 0, total)
     for start in range(0, total, _BATCH):
@@ -283,17 +283,18 @@ def _request(method, url, user, password, body, depth):
     with response:
         if response.status_code != 207:
             raise ValueError("The CardDAV server answered %s %s." % (response.status_code, response.reason))
-        content = b""
+        content = bytearray()
         for chunk in response.iter_content(65536):
             content += chunk
             if len(content) > _CARDDAV_LIMIT:
                 raise ValueError("The address book is larger than 20 MB.")
-    return content
+    return bytes(content)
 
 
 def _multistatus(content):
-    head = content[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in content.lower():
+    # Only UTF-8: in UTF-16 or UTF-32 (a BOM, or NUL bytes) the checks below would not see a DOCTYPE.
+    head = content.removeprefix(b"\xef\xbb\xbf").lstrip()[:4096].lower()
+    if not head.startswith(b"<") or b"\0" in head or b"<!doctype" in head or b"<!entity" in content.lower():
         raise ValueError("The CardDAV answer is not plain XML.")
     try:
         return ET.fromstring(content)  # noqa: S314 - no DOCTYPE, so no entity expansion

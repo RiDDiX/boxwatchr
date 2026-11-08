@@ -1,6 +1,7 @@
 from flask import flash, redirect, render_template, request, url_for
 from boxwatchr.database import db_connection
 from boxwatchr.detect import senders as detect_senders
+from boxwatchr.web.emails import like_pattern
 from boxwatchr.web.rescan import start
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, account_chooser,
@@ -10,16 +11,12 @@ from boxwatchr.web.app import (
 _LIMIT = 200
 
 
-def _like(text):
-    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-
-
 def _history(account_id, q):
     sql = "SELECT * FROM senders WHERE account_id = ?"
     params = [account_id]
     if q:
         sql += " AND (address LIKE ? ESCAPE '\\' OR display_names LIKE ? ESCAPE '\\')"
-        params += [_like(q), _like(q)]
+        params += [like_pattern(q), like_pattern(q)]
     with db_connection() as conn:
         rows = conn.execute(sql + " ORDER BY last_seen DESC LIMIT ?", params + [_LIMIT]).fetchall()
     return [dict(row, display_names=detect_senders._names(row["display_names"])) for row in rows]

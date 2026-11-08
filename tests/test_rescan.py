@@ -285,6 +285,25 @@ class RescanTests(JobTestCase):
         rescan._run(job)
         self.assertEqual(rescan.get(job_id)["status"], "cancelled")
 
+    def test_failed_uid_holds_the_checkpoint(self):
+        original = spam.check_message
+
+        def fail_first(raw, **kw):
+            if b"Cheap stuff" in raw:
+                raise ValueError("boom")
+            return original(raw, **kw)
+
+        spam.check_message = fail_first
+        searches = []
+        search = self.client.search
+        self.client.search = lambda criteria: searches.append(criteria) or search(criteria)
+        rescan.submit("rescan", "acct", {"mode": "dry_run", "folders": ["INBOX", "Archive"]})
+        job = self.run_next()
+        self.assertTrue(searches and all("UNDELETED" in c for c in searches))
+        self.assertEqual(job["result"]["counts"]["errors"], 1)
+        self.assertEqual([(w["folder"], w["uid"]) for w in job["result"]["would"]], [("Archive", 1)])
+        self.assertEqual(job["result"]["folders"], {"Archive": [1, 1]})
+
     def test_one_job_per_account_at_a_time(self):
         first = rescan.submit("rescan", "acct", {"mode": "dry_run"})
         second = rescan.submit("rescan", "acct", {"mode": "dry_run"})

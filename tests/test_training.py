@@ -90,6 +90,21 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(job["last_error"], "rspamd returned status 400: <x@y> has too few tokens: 3, not learned")
         self.assertIsNone(spam.last_learn_error())
 
+    def test_stops_when_rspamd_is_down(self):
+        self.use_client(FakeClient(range(1, 31)))
+        calls = []
+
+        def down(raw, email_id=None):
+            calls.append(raw)
+            spam._learn_state.error = "could not connect to rspamd"
+            return False
+
+        spam.learn_spam = down
+        job = wait_done(training.start_job(support.account_dict("a"), "Junk", "spam"))
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("in a row", job["error"])
+        self.assertEqual((len(calls), job["failed"]), (training.MAX_FAILURES_IN_A_ROW, training.MAX_FAILURES_IN_A_ROW))
+
     def test_duplicate_and_concurrency_limits(self):
         gate = threading.Event()
         self.use_client(FakeClient([1], gate=gate))

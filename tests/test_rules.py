@@ -67,14 +67,31 @@ class EvaluateTests(unittest.TestCase):
         # Rules of other accounts must never be used.
         self.assertEqual(rules.evaluate(EMAIL, account_id="other"), [])
 
-    def test_missing_destination_disables_only_that_rule(self):
+    def test_missing_destination_leaves_the_message_in_place(self):
         mover = make_rule("Mover", SUBJECT_HELLO, [{"type": "move", "destination": "Gone"}])
         flagger = make_rule("Flagger", SUBJECT_HELLO, [{"type": "flag"}])
         rules._rules["acct"] = [mover, flagger]
         self.assertEqual(rules.refresh_missing_destinations("acct", ["INBOX", "Junk"]), ["Gone"])
+        self.assertEqual(rules.evaluate(EMAIL, account_id="acct"), [])
+        other = make_rule("Other", [{"field": "subject", "operator": "contains", "value": "nope"}],
+                          [{"type": "move", "destination": "Gone"}])
+        rules._rules["acct"] = [other, flagger]
         self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Flagger"])
+        marker = make_rule("Marker", SUBJECT_HELLO, [{"type": "mark_read"}], cont=True)
+        rules._rules["acct"] = [marker, mover, flagger]
+        self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Marker"])
+        rules._rules["acct"] = [mover, flagger]
         rules.refresh_missing_destinations("acct", ["INBOX", "Gone"])
         self.assertEqual([r["name"] for r in rules.evaluate(EMAIL, account_id="acct")], ["Mover"])
+
+
+    def test_short_subject_items_match_at_word_edges(self):
+        def hit(subject, item):
+            return rules._apply_operator("contains_any", subject, item, "subject", "r")
+        self.assertTrue(hit("re:hello", "re:"))
+        self.assertTrue(hit("win $$$now", "$$$"))
+        self.assertFalse(hit("backups", "ups"))
+        self.assertTrue(hit("ups: delivery", "ups"))
 
 
 class KeepTests(unittest.TestCase):

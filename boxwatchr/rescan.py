@@ -9,6 +9,7 @@ that was cut off (restart, cancel) carries on where it stopped. Moves count
 against the account's max_moves_per_run; reaching it stops the job.
 """
 
+import glob
 import imaplib
 import json
 import os
@@ -40,7 +41,7 @@ BAYES_CHECK_SECONDS = 3600.0
 HOUSEKEEPING_SECONDS = 3600.0
 
 _pipeline = None  # main.scan_message
-_lock = threading.Lock()  # guards _running and _workers
+_lock = threading.Lock()  # guards _running, _workers and the _last_* timers
 _running = {}  # {job_id: Job}
 _workers = []
 _stop = threading.Event()
@@ -428,9 +429,10 @@ def _scan_folder(job, client, account, folder, since, apply, budget, tracked_onl
     state = job.result.setdefault("folders", {})
     done = state.get(folder)
     last = done[1] if done and done[0] == uidvalidity else 0
-    criteria = ["SINCE", since] if since else ["ALL"]
+    criteria = ["SINCE", since, "UNDELETED"] if since else ["ALL", "UNDELETED"]
     uids = sorted(u for u in client.search(criteria) if u > last)
     job.progress(total=job.total + len(uids))
+    failed = False
     for start in range(0, len(uids), BATCH):
         job.check()
         batch = uids[start:start + BATCH]
@@ -438,6 +440,7 @@ def _scan_folder(job, client, account, folder, since, apply, budget, tracked_onl
         for uid in batch:
             job.check()
             data = fetched.get(uid)
+            errors = job.result.get("counts", {}).get("errors", 0)
             if data:
                 try:
                     _rescan_one(job, client, account, folder, uid, uidvalidity, data, apply, budget, tracked_only)
@@ -446,7 +449,10 @@ def _scan_folder(job, client, account, folder, since, apply, budget, tracked_onl
                 except Exception as e:
                     logger.error("[%s] Rescan of UID %s in %s failed: %s", account["name"], uid, folder, e)
                     job.add("errors", {"folder": folder, "uid": uid, "error": str(e)})
-            state[folder] = [uidvalidity, uid]
+            # The checkpoint stops at the first failure, so a resumed job tries that UID again.
+            failed = failed or job.result.get("counts", {}).get("errors", 0) > errors
+            if not failed:
+                state[folder] = [uidvalidity, uid]
             job.step()
         database.flush()
         job.save()
@@ -516,9 +522,10 @@ def _maybe_retro_scan():
     """Queue retro scans once a blocklist feed download changed its entries.
     A 304 or an identical download leaves the mark alone."""
     global _last_feed_check
-    if time.monotonic() - _last_feed_check < FEED_CHECK_SECONDS:
-        return
-    _last_feed_check = time.monotonic()
+    with _lock:
+        if time.monotonic() - _last_feed_check < FEED_CHECK_SECONDS:
+            return
+        _last_feed_check = time.monotonic()
     mark = database.get_config(database.BLOCKLIST_CHANGE_KEY)
     if not mark:
         return
@@ -797,7 +804,16 @@ def _run_backup(job):
     # Always under the data directory: job params come from the web pages.
     path = os.path.join(config.DATA_DIR, "backups",
                         "boxwatchr-%s.tar.gz" % datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    # A dead run leaves its .partial behind; one still being written has a fresh mtime.
+    for leftover in glob.glob(os.path.join(folder, "boxwatchr-*.tar.gz.partial")):
+        try:
+            if time.time() - os.path.getmtime(leftover) > 3600:
+                os.unlink(leftover)
+        except OSError:
+            pass
     manifest = backup.create(path, include_bayes=bool(job.params.get("include_bayes", True)),
                              include_key=bool(job.params.get("include_key")))
     return {"path": path, "manifest": manifest}

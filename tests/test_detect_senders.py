@@ -22,6 +22,7 @@ class FakeClient:
         self.messages = messages
         self.selected = []
         self.fetches = 0
+        self.searches = []
 
     def list_folders(self):
         return self.folders
@@ -30,6 +31,7 @@ class FakeClient:
         self.selected.append((folder, readonly))
 
     def search(self, criteria):
+        self.searches.append(criteria)
         return list(self.messages)
 
     def fetch(self, uids, items):
@@ -182,6 +184,7 @@ class SentScanTests(unittest.TestCase):
         result = senders.scan_sent_folder(ACCOUNT, client, job)
         self.assertEqual(result, {"folder": "Sent", "messages": 250, "contacts": 2})
         self.assertEqual(client.selected, [("Sent", True)])
+        self.assertEqual(client.searches, [["ALL", "UNDELETED"]])
         self.assertEqual(client.fetches, 2)
         self.assertEqual(job.calls, [(0, 250), (200, 250), (250, 250)])
         with database.db_connection() as conn:
@@ -277,6 +280,14 @@ class CardDavTests(unittest.TestCase):
         self.serve(FakeResponse(207, evil), FakeResponse(207, evil))
         with self.assertRaises(ValueError):
             senders.import_carddav(ACCOUNT, "https://dav.example.org/", "", "")
+
+    def test_refuses_utf16(self):
+        evil = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE x [<!ENTITY a "aaaa">]><d:multistatus xmlns:d="DAV:"/>'
+        for body in (evil.encode("utf-16"), evil.encode("utf-16-le"), evil.encode("utf-32"), b"  junk <x/>"):
+            with self.assertRaises(ValueError, msg=body[:8]):
+                senders._multistatus(body)
+        self.assertEqual(senders._multistatus(b'\xef\xbb\xbf\n<d:multistatus xmlns:d="DAV:"/>').tag,
+                         "{DAV:}multistatus")
 
     def test_network_error_is_a_value_error(self):
         self.serve(requests.ConnectionError("down"))

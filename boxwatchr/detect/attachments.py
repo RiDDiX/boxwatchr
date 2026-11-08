@@ -22,8 +22,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-from boxwatchr import crypto, database
-from boxwatchr.detect.common import (enabled, now_text, parse_time, setting, source_down, source_failed, source_ok,
+from boxwatchr import config, database
+from boxwatchr.detect.common import (MAX_PIXELS, enabled, now_text, parse_time, source_down, source_failed, source_ok,
                                      time_left, warn_once)
 
 SMUGGLING_RE = re.compile(
@@ -35,7 +35,6 @@ _HTML_TYPES = {"text/html", "image/svg+xml", "application/xhtml+xml"}
 _IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff"}
 QR_MAX_BYTES = 5 * 1024 * 1024
 QR_MAX_IMAGES = 10
-QR_MAX_PIXELS = 25_000_000
 _URL_RE = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
 
 EXTRACT_LIMIT = 50 * 1024 * 1024
@@ -44,10 +43,12 @@ _RATIO_FLOOR = 1024 * 1024
 MAX_MEMBERS = 200
 PASSWORD_RE = re.compile(
     r"(?:password|passwort|kennwort|pwd|mot de passe|contrase(?:ñ|n)a|senha|wachtwoord|has[łl]o|parola)"
-    r"[^\S\n]*(?:is|ist|lautet|est|es)?[^\S\n]*[:=\-]?[^\S\n]*[\"'«„“]?([^\s\"'»“”<>]{3,64})",
+    r"[^\S\n]{0,8}(?:is|ist|lautet|est|es)?[^\S\n]{0,8}[:=\-]?[^\S\n]{0,8}[\"'«„“]?([^\s\"'»“”<>]{3,64})",
     re.IGNORECASE,
 )
 _MAX_PASSWORDS = 5
+_PASSWORD_TEXT = 20000
+MAX_ARCHIVES = 3
 CLAMAV_TIMEOUT = 30
 _CHUNK = 65536
 
@@ -102,7 +103,7 @@ def qr_urls(images):
     for payload in images[:QR_MAX_IMAGES]:
         try:
             with Image.open(io.BytesIO(payload)) as image:
-                if image.width * image.height > QR_MAX_PIXELS:
+                if image.width * image.height > MAX_PIXELS:
                     continue
                 for symbol in decode(image.convert("L")):
                     text = symbol.data.decode("utf-8", errors="replace").strip()
@@ -230,7 +231,7 @@ def is_encrypted(kind, data):
 
 def password_candidates(text):
     found = []
-    for match in PASSWORD_RE.finditer(text or ""):
+    for match in PASSWORD_RE.finditer((text or "")[:_PASSWORD_TEXT]):
         for candidate in (match.group(1), match.group(1).rstrip(".,;:!)")):
             if len(candidate) >= 3 and candidate not in found:
                 found.append(candidate)
@@ -312,10 +313,10 @@ def _clamav_server():
     return host.strip("[]"), int(port)
 
 
-def clamav_scan(server, data):
+def clamav_scan(server, data, timeout=CLAMAV_TIMEOUT):
     """clean, infected or unknown for data, sent to clamd with INSTREAM."""
     try:
-        with socket.create_connection(server, timeout=CLAMAV_TIMEOUT) as sock:
+        with socket.create_connection(server, timeout=timeout) as sock:
             sock.sendall(b"zINSTREAM\0")
             for start in range(0, len(data), _CHUNK):
                 chunk = data[start:start + _CHUNK]
@@ -337,19 +338,25 @@ def clamav_scan(server, data):
 
 
 def scan_encrypted(archives, passwords):
-    """Open each (kind, payload) with the first password that works and
-    let ClamAV scan what is inside."""
+    """Open the first MAX_ARCHIVES (kind, payload) with the first password
+    that works and let ClamAV scan what is inside, while the message's
+    deadline lasts."""
     server = _clamav_server()
     if server is None:
         return "unknown"
     results = []
-    for kind, payload in archives:
+    for kind, payload in archives[:MAX_ARCHIVES]:
+        if time_left(CLAMAV_TIMEOUT) <= 0:
+            return "unknown"
         files = next((f for f in (extract(kind, payload, p) for p in passwords) if f is not None), None)
         if files is None:
             results.append("unknown")
             continue
         for _name, content in files:
-            results.append(clamav_scan(server, content))
+            timeout = time_left(CLAMAV_TIMEOUT)
+            if timeout <= 0:
+                return "unknown"
+            results.append(clamav_scan(server, content, timeout))
             if results[-1] == "infected":
                 return "infected"
     return "clean" if results and all(r == "clean" for r in results) else "unknown"
@@ -359,7 +366,7 @@ def scan_encrypted(archives, passwords):
 
 def _key(name):
     try:
-        return crypto.decrypt_password(setting(name, ""))
+        return config.get(name) or ""
     except Exception:
         return ""
 

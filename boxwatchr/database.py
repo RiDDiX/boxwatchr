@@ -1,5 +1,4 @@
 import hashlib
-import hmac
 import random
 import sqlite3
 import os
@@ -39,6 +38,7 @@ _PRUNE_INTERVAL = 3600.0
 # Rows per prune transaction, so writers from the watchers get the lock in between.
 _PRUNE_BATCH = 500
 _PRUNE_PAUSE = 0.1
+_CACHE_KEEP_DAYS = 30
 _LOCK_RETRIES = 5
 _LOCK_RETRY_DELAY = (1.0, 2.0)
 _processing_count = 0
@@ -1032,8 +1032,6 @@ def _maybe_prune():
     # Short transactions, so a delete does not time out the watchers' writes.
     global _last_prune_time
     log_days, email_days = config.DB_PRUNE_DAYS, config.EMAIL_PRUNE_DAYS
-    if log_days <= 0 and email_days <= 0:
-        return
     now = time.time()
     if now - _last_prune_time < _PRUNE_INTERVAL:
         return
@@ -1066,6 +1064,16 @@ def _maybe_prune():
                 ], (_cutoff(email_days),))
                 if count:
                     pruned.append("%s email record(s) older than %s days" % (count, email_days))
+            # Lookup caches expire on read after at most 30 days; drop what is past that.
+            for table, sql in (
+                ("domain_age", "DELETE FROM domain_age WHERE rowid IN"
+                               " (SELECT rowid FROM domain_age WHERE checked_at < ? LIMIT ?)"),
+                ("hash_lookups", "DELETE FROM hash_lookups WHERE rowid IN"
+                                 " (SELECT rowid FROM hash_lookups WHERE checked_at < ? LIMIT ?)"),
+            ):
+                count = _delete_in_batches(conn, [sql], (_cutoff(_CACHE_KEEP_DAYS),))
+                if count:
+                    pruned.append("%s %s row(s) older than %s days" % (count, table, _CACHE_KEEP_DAYS))
     except sqlite3.Error as e:
         logger.error("Failed to prune old records: %s", e)
     if pruned:
@@ -1202,6 +1210,8 @@ def _flush(force=False):
         deferred_logs = []
 
         try:
+            # One transaction, so a later failure rolls back the whole batch.
+            conn.execute("BEGIN IMMEDIATE")
             for item in emails_batch:
                 try:
                     conn.execute("SAVEPOINT email_row")
@@ -2185,49 +2195,6 @@ update_account_report_settings = set_account_report_settings
 def _token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-def add_api_token(token, scope="report", account_id=None, name=""):
-    """Store a new API token (its SHA-256 and last four characters). Returns its id."""
-    token_id = uuid.uuid4().hex
-    with _db() as conn:
-        conn.execute(
-            "INSERT INTO api_tokens (id, account_id, name, scope, token_hash, hint, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (token_id, account_id, name or "", scope, _token_hash(token), token[-4:], _now())
-        )
-        conn.commit()
-    return token_id
-
-def revoke_api_token(token_id):
-    with _db() as conn:
-        conn.execute("UPDATE api_tokens SET revoked = 1 WHERE id = ?", (token_id,))
-        conn.commit()
-
-def get_api_tokens(account_id=None):
-    with _db() as conn:
-        return conn.execute(
-            "SELECT * FROM api_tokens WHERE (? IS NULL OR account_id = ?) ORDER BY created_at DESC",
-            (account_id, account_id)
-        ).fetchall()
-
-def find_api_token(token, scope=None):
-    """The api_tokens row of a token that is not revoked (and has the scope,
-    when given), or None. Marks it used."""
-    if not token:
-        return None
-    wanted = _token_hash(token)
-    with _db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM api_tokens WHERE revoked = 0 AND (? IS NULL OR scope = ?)", (scope, scope)
-        ).fetchall()
-        found = None
-        for row in rows:
-            if hmac.compare_digest(row["token_hash"], wanted):
-                found = row
-        if found is not None:
-            conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (_now(), found["id"]))
-            conn.commit()
-    return found
-
 def set_api_token(account_id, token):
     """Replace the account's report token. Only the SHA-256 of a token and
     its last four characters are stored; None revokes the token."""
@@ -2246,13 +2213,6 @@ def set_api_token(account_id, token):
                 "UPDATE accounts SET api_token_hash = ?, api_token_hint = ? WHERE id = ?",
                 (_token_hash(token) if token else None, token[-4:] if token else None, account_id)
             )
-
-def find_account_by_token(token):
-    """The account row a report token belongs to, or None."""
-    found = find_api_token(token, scope="report")
-    if found is None or not found["account_id"]:
-        return None
-    return get_account(found["account_id"])
 
 def get_report_state(account_id, folder):
     """(uidvalidity, last_uid) of a report folder, or None before the first poll."""

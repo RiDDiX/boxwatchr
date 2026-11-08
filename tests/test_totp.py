@@ -70,6 +70,7 @@ class TotpTests(unittest.TestCase):
 
         codes = totp.enable(secret, code_at(secret, None))
         self.assertEqual(len(codes), totp.RECOVERY_CODES)
+        self.assertRegex(codes[0], r"^[0-9a-f]{10}-[0-9a-f]{10}$")
         self.assertTrue(totp.enabled())
         self.assertNotIn(secret, database.get_config("totp_secret"))
         self.assertEqual(totp.recovery_codes_left(), 10)

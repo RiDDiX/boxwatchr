@@ -32,7 +32,7 @@ def get_logger(name):
         logger.addHandler(stream_handler)
 
         db_handler = DatabaseHandler()
-        db_handler.setLevel(logging.DEBUG)
+        db_handler.setLevel(config.LOG_LEVEL)
         db_handler.setFormatter(formatter)
         logger.addHandler(db_handler)
 

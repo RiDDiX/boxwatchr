@@ -3,6 +3,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import unittest
 
 import support
@@ -167,6 +168,17 @@ class LookupTests(unittest.TestCase):
         self.answer({})
         self.assertEqual(geo.lookup(ipaddress.ip_address("2001:db8::1")), ("", ""))
         self.assertTrue(self.names[0].endswith(".8.b.d.0.1.0.0.2.origin6.asn.cymru.com"))
+        self.assertEqual(geo.lookup(ipaddress.ip_address("2001:db8::1")), ("", ""))
+        self.assertEqual(len(self.names), 1)
+        self.assertLess(geo._cache["2001:db8::1"][0] - time.monotonic(), geo._ERROR_SECONDS + 1)
+        original = geo._CACHE_SIZE
+        geo._CACHE_SIZE = 2
+        try:
+            for n in range(5):
+                geo.lookup(ipaddress.ip_address("203.0.113.%d" % n))
+        finally:
+            geo._CACHE_SIZE = original
+        self.assertLessEqual(len(geo._cache), 2)
 
     def test_enrich_is_opt_in(self):
         self.answer({"192.174.198.91.origin.asn.cymru.com": ["64500 | 91.198.174.0/24 | US | arin | 2001-01-01"]})

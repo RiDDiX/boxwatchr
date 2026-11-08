@@ -36,9 +36,10 @@ def main():
         ran = re.search(r"^Ran (\d+) tests?", output, re.MULTILINE)
         count = int(ran.group(1)) if ran else len(re.findall(r"^OK  ", output, re.MULTILINE))
         total_tests += count
-        status = "ok" if proc.returncode == 0 else "FAIL"
+        ok = proc.returncode == 0 and count > 0
+        status = "ok" if ok else "FAIL"
         print("%-24s %-4s %3d test(s) %.2fs" % (name, status, count, time.monotonic() - t0))
-        if proc.returncode != 0:
+        if not ok:
             failed.append(name)
             print(output)
 

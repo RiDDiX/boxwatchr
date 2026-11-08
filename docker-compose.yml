@@ -16,12 +16,6 @@ services:
     env_file:
       - path: ./config/.env
         required: false
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG && curl -sf http://127.0.0.1:11334/ping > /dev/null && curl -sf http://127.0.0.1:$${WEB_PORT:-8143}/ > /dev/null && python3 -c \"import socket; socket.create_connection(('127.0.0.1', 5335), 2).close()\""]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
 
   # Optional scanners, started only with: docker compose --profile av up -d
   # Turn them on afterwards on the rspamd page ("Antivirus and content

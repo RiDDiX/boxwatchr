@@ -43,6 +43,7 @@ from email import message_from_string
 from email.utils import parseaddr
 
 from boxwatchr import audit, config, database, imap, presets, rules, spam
+from boxwatchr.detect.common import domain_of, own_domains
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.reports")
@@ -107,6 +108,20 @@ def is_gmail(account):
     return (account.get("host") or "").strip().lower() in GMAIL_HOSTS
 
 
+def _own_address(account, sender):
+    """True for the account's login or an address in its saved own domains.
+    Spam often forges them, and they must never go on a list. The login's
+    domain does not count: it may be gmail.com."""
+    if sender == str(account.get("username") or "").strip().lower():
+        return True
+    if "own_domains" in account:
+        saved = account["own_domains"]
+    else:
+        row = database.get_account(account["id"]) if account.get("id") else None
+        saved = row["own_domains"] if row is not None else None
+    return domain_of(sender) in own_domains({"own_domains": saved})
+
+
 def keyword_reports_on(account):
     if "keyword_reports" in account:
         return bool(account["keyword_reports"])
@@ -155,7 +170,8 @@ def report(account, raw, kind, source="folder", details=None):
                        account["name"], kind, spam.last_learn_error() or "unknown error")
     listed = None
     # Keywords can come from a client's own filter, so only folder and API reports change the lists.
-    if account.get("report_blocklist", True) and "@" in sender and source != "keyword":
+    if account.get("report_blocklist", True) and "@" in sender and source != "keyword" \
+            and not _own_address(account, sender):
         listed, other = ("block_sender", "allow_sender") if kind == "spam" else ("allow_sender", "block_sender")
         # A report overrules an earlier report the other way.
         database.add_account_list_entry(account["id"], listed, sender)
@@ -337,11 +353,11 @@ def poll_folder(client, account, folder, kind, spam_folder, stop_event=None):
             logger.warning("[%s] UIDVALIDITY of report folder %s changed, starting after the messages in it",
                            account["name"], folder)
         postponed.clear()
-        database.set_report_state(account["id"], folder, uidvalidity, max(client.search(["ALL"]), default=0))
+        database.set_report_state(account["id"], folder, uidvalidity, max(client.search(["ALL", "UNDELETED"]), default=0))
         return 0
     last_uid = state[1]
     # "n:*" always returns the highest UID, even when it is below n.
-    uids = sorted(u for u in client.search(["UID", "%d:*" % (last_uid + 1)]) if u > last_uid)
+    uids = sorted(u for u in client.search(["UID", "%d:*" % (last_uid + 1), "UNDELETED"]) if u > last_uid)
     reported = 0
     waiting = False
     for uid in uids:
@@ -438,7 +454,7 @@ def _keywords(flags):
 def _search_keywords(client):
     found = {}
     for keyword in SPAM_KEYWORDS + HAM_KEYWORDS:
-        for uid in client.search(["KEYWORD", keyword]):
+        for uid in client.search(["KEYWORD", keyword, "UNDELETED"]):
             found.setdefault(uid, set()).add(keyword)
     return found
 

@@ -19,6 +19,8 @@ logger = get_logger("boxwatchr.training")
 _jobs = {}
 _jobs_lock = threading.Lock()
 _FETCH_BATCH = 50
+# Each failed learn waits for its timeout when rspamd is down.
+MAX_FAILURES_IN_A_ROW = 10
 _MAX_JOB_HISTORY = 20
 MAX_CONCURRENT_JOBS = 2
 
@@ -131,12 +133,13 @@ def _run_job(job_id, account_dict, folder, learn_type):
         submitted = 0
         already = 0
         failed = 0
+        in_a_row = 0
         last_error = None
         cancelled = False
         client = imap.connect(account=account_dict)
         try:
             imap.select_folder(client, folder, readonly=True)
-            uids = client.search(["ALL"])
+            uids = client.search(["ALL", "UNDELETED"])
             total = len(uids)
             _set_status(job_id, total=total)
             logger.info("[%s] Training: %s message(s) in %s as %s", name, total, folder, learn_type)
@@ -164,6 +167,13 @@ def _run_job(job_id, account_dict, folder, learn_type):
                     else:
                         failed += 1
                         last_error = spam.last_learn_error() or "rspamd did not learn the message"
+                    # An answer from rspamd, even a refusal, means it is up.
+                    unreachable = not result and not last_error.startswith("rspamd returned status")
+                    in_a_row = in_a_row + 1 if unreachable else 0
+                    if in_a_row >= MAX_FAILURES_IN_A_ROW:
+                        _set_status(job_id, submitted=submitted, already=already, failed=failed, last_error=last_error)
+                        raise RuntimeError("stopped after %s failed messages in a row, is rspamd running? (%s)"
+                                           % (in_a_row, last_error))
                 _set_status(job_id, submitted=submitted, already=already, failed=failed, last_error=last_error)
         finally:
             try:

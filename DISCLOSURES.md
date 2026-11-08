@@ -72,28 +72,28 @@ boxwatchr bundles the following third-party software. Each component is used as 
 | blinker | 1.9.0 | MIT | Signal/event dispatch (Flask dependency) |
 | requests | 2.34.2 | Apache 2.0 | HTTP client for the rspamd API, blocklist feed downloads, the rspamd release check, RDAP, hash lookups, OAuth2 tokens, Ollama, CardDAV and one-click unsubscribes |
 | urllib3 | 2.8.0 | MIT | HTTP connection pooling (requests dependency) |
-| certifi | 2026.2.25 | MPL 2.0 | Mozilla CA certificate bundle for TLS verification (requests dependency) |
+| certifi | 2026.10.19 | MPL 2.0 | Mozilla CA certificate bundle for TLS verification (requests dependency) |
 | charset-normalizer | 3.4.6 | MIT | HTTP response charset detection (requests dependency) |
 | idna | 3.20 | BSD-3-Clause | Internationalized domain name handling (requests dependency) |
 | cryptography | 50.0.2 | Apache 2.0 / BSD | Fernet symmetric encryption for stored passwords, tokens and keys |
 | tldextract | 5.3.1 | BSD-3-Clause | Extracts the registrable domain from email sender addresses for rule matching |
-| filelock | 3.25.2 | MIT | File locking for tldextract's local TLD cache (tldextract dependency) |
+| filelock | 4.2.1 | MIT | File locking for tldextract's local TLD cache (tldextract dependency) |
 | requests-file | 3.0.1 | Apache 2.0 | `file://` URL support used by tldextract for its offline TLD list (tldextract dependency) |
 | apprise | 2.0.1 | BSD-2-Clause | Delivery of notifications to webhooks, ntfy, Telegram and Matrix |
 | Markdown | 3.11 | BSD-3-Clause | Message formatting (apprise dependency) |
 | PyYAML | 6.0.3 | MIT | YAML config support (apprise dependency) |
 | requests-oauthlib | 2.0.0 | ISC | OAuth for requests (apprise dependency) |
-| oauthlib | 4.0.0 | BSD-3-Clause | OAuth 1 and 2 helpers (requests-oauthlib dependency) |
-| Authlib | 1.8.0 | BSD-3-Clause | OpenID Connect sign-in to the dashboard |
-| joserfc | 1.7.5 | BSD-3-Clause | JWT and JWK handling (Authlib dependency) |
+| oauthlib | 4.0.1 | BSD-3-Clause | OAuth 1 and 2 helpers (requests-oauthlib dependency) |
+| Authlib | 1.9.1 | BSD-3-Clause | OpenID Connect sign-in to the dashboard |
+| joserfc | 1.7.6 | BSD-3-Clause | JWT and JWK handling (Authlib dependency) |
 | qrcode | 8.2 | BSD | QR code (SVG) for setting up two-factor login |
-| Pillow | 12.3.0 | MIT-CMU | Image decoding for QR code detection in attachments |
+| Pillow | 13.0.0 | MIT-CMU | Image decoding for QR code detection in attachments |
 | pyzbar | 0.1.9 | MIT | QR code decoding, through the zbar library |
 | pyzipper | 0.4.0 | MIT | Opening AES-encrypted zip attachments |
 | pycryptodomex | 3.24.0 | BSD-2-Clause and Public Domain | AES (pyzipper and py7zr dependency) |
 | py7zr | 1.1.3 | LGPL-2.1-or-later | Opening 7z attachments |
 | backports.zstd | 1.7.0 | PSF-2.0 | Zstandard codec (py7zr dependency, Python below 3.14) |
-| Brotli | 1.2.0 | MIT | Brotli codec (py7zr dependency) |
+| Brotli | 1.2.1 | MIT | Brotli codec (py7zr dependency) |
 | inflate64 | 1.0.4 | LGPL-2.1-or-later | Deflate64 codec (py7zr dependency) |
 | multivolumefile | 0.2.3 | LGPL-2.1-or-later | Split archives (py7zr dependency) |
 | psutil | 7.2.2 | BSD-3-Clause | Memory checks (py7zr dependency) |

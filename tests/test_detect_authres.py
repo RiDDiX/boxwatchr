@@ -1,3 +1,4 @@
+import time
 import unittest
 
 import support  # noqa: F401 - sets up the temp data dir before boxwatchr is imported
@@ -18,6 +19,9 @@ class ParseTests(unittest.TestCase):
                          ("mx.example.com", {"spf": "fail", "dkim": "unknown", "dmarc": "unknown"}))
         self.assertEqual(authres.parse("x (comment (nested)); spf/1=neutral"), ("x", {"spf": "none"}))
         self.assertEqual(authres.parse(""), ("", {}))
+        started = time.monotonic()
+        self.assertEqual(authres.parse("mx.example.com; spf=pass " + "(" * 20000 + ")" * 20000), ("", {}))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_from_headers_trusts_only_the_account_server(self):
         values = [

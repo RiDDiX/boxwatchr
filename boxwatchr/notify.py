@@ -69,7 +69,8 @@ _queue = queue.Queue(maxsize=1000)
 _stop = threading.Event()
 _thread = None
 _thread_lock = threading.Lock()
-# Only the sender thread touches these.
+# Only the sender thread touches these. _held is {(event, account_id): [first HELD_MAX payloads, count]}.
+HELD_MAX = 10
 _held = {}
 _next_allowed = {}
 
@@ -260,15 +261,16 @@ def _deliver_to(row, title, body, event=None, account_id=None, retry=True):
 
 
 def _deliver(event, title, body, account_id=None):
-    """Send to every enabled channel subscribed to event. Returns how many there were."""
+    """Send to every enabled channel subscribed to event. Returns (how many
+    there were, how many took it)."""
     with database.db_connection() as conn:
         rows = conn.execute("SELECT * FROM notifications WHERE enabled = 1").fetchall()
-    sent = 0
+    sent = delivered = 0
     for row in rows:
         if event in json.loads(row["events"] or "[]"):
-            _deliver_to(row, title, body, event, account_id)
+            delivered += _deliver_to(row, title, body, event, account_id) is None
             sent += 1
-    return sent
+    return sent, delivered
 
 
 def test(channel_id):
@@ -344,20 +346,25 @@ def _line(payload):
     return ", ".join(parts) or json.dumps(payload, default=str)[:300]
 
 
-def render(event, account_id, payloads):
-    """(title, body) for one or more queued events of the same kind."""
+def render(event, account_id, payloads, count=None):
+    """(title, body) for count (default: all payloads) queued events of the
+    same kind, of which payloads are the first."""
+    count = len(payloads) if count is None else count
     name = _account_name(account_id)
     title = EVENTS[event] + (" (%s)" % name if name else "")
-    if len(payloads) > 1:
-        title = "%s: %d times" % (title, len(payloads))
-    lines = [_line(p) for p in payloads[:10]]
-    if len(payloads) > 10:
-        lines.append("... and %d more" % (len(payloads) - 10))
+    if count > 1:
+        title = "%s: %d times" % (title, count)
+    lines = [_line(p) for p in payloads[:HELD_MAX]]
+    if count > len(lines):
+        lines.append("... and %d more" % (count - len(lines)))
     return title, "\n".join(lines)
 
 
 def _hold(event, account_id, payload):
-    _held.setdefault((event, account_id), []).append(payload)
+    held = _held.setdefault((event, account_id), [[], 0])
+    if len(held[0]) < HELD_MAX:
+        held[0].append(payload)
+    held[1] += 1
 
 
 def _flush_due(now=None):
@@ -367,10 +374,10 @@ def _flush_due(now=None):
         if now < _next_allowed.get(key, 0):
             continue
         event, account_id = key
-        payloads = _held.pop(key)
+        payloads, count = _held.pop(key)
         try:
-            title, body = render(event, account_id, payloads)
-            sent = _deliver(event, title, body, account_id)
+            title, body = render(event, account_id, payloads, count)
+            sent, _delivered = _deliver(event, title, body, account_id)
         except Exception as e:
             logger.error("Could not send %s notification: %s", event, e)
             sent = 1
@@ -439,13 +446,17 @@ def send_digest(cadence=None):
     if cadence not in DIGEST_PERIODS:
         cadence = "daily"
     title, body = build_digest(cadence)
-    _deliver("digest", title, body)
+    sent, delivered = _deliver("digest", title, body)
     to = config.get("digest_to")
     if to:
+        sent += 1
         try:
             send_mail(to, title, body)
+            delivered += 1
         except NotifyError as e:
             logger.warning("Could not mail the digest to %s: %s", to, e)
+    if sent and not delivered:
+        logger.error("Digest for %s not delivered to any channel", cadence)
     database.set_config("digest_last_sent", _ts(_now()))
 
 

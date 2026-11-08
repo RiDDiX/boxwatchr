@@ -27,6 +27,7 @@ _SYMBOLS = {
               "DMARC_BAD_POLICY": "fail", "DMARC_NA": "none", "DMARC_DNSFAIL": "unknown"},
 }
 _COMMENT_RE = re.compile(r"\([^()]*\)")
+MAX_VALUE = 8192  # the comment loop below is one pass per nesting level
 _RESULT_RE = re.compile(r"^([a-z0-9_-]+)(?:/[0-9]+)?\s*=\s*([a-z]+)", re.IGNORECASE)
 
 
@@ -47,7 +48,10 @@ def _split(value):
 
 def parse(value):
     """(authserv-id, {method: result}) of one Authentication-Results value.
-    Of several results for one method (two DKIM signatures) a pass wins."""
+    Of several results for one method (two DKIM signatures) a pass wins.
+    A value over MAX_VALUE has no results."""
+    if len(value or "") > MAX_VALUE:
+        return "", {}
     value = " ".join((value or "").split())
     while True:
         stripped = _COMMENT_RE.sub(" ", value)

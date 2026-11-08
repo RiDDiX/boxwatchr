@@ -85,7 +85,7 @@ def _hash_code(code):
 
 def new_recovery_codes():
     """Store RECOVERY_CODES fresh codes (hashed) and return them in clear text, once."""
-    codes = ["%s-%s" % (secrets.token_hex(3), secrets.token_hex(3)) for _ in range(RECOVERY_CODES)]
+    codes = ["%s-%s" % (secrets.token_hex(5), secrets.token_hex(5)) for _ in range(RECOVERY_CODES)]
     database.set_config("totp_recovery", json.dumps([_hash_code(c) for c in codes]))
     return codes
 

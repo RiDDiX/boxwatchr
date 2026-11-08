@@ -194,7 +194,7 @@ class EventTests(NotifyTestCase):
         super().setUp()
         self.delivered = []
         patch = mock.patch.object(notify, "_deliver", lambda event, title, body, account_id=None:
-                                  self.delivered.append((event, title, body, account_id)) or 1)
+                                  self.delivered.append((event, title, body, account_id)) or (1, 1))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -217,8 +217,21 @@ class EventTests(NotifyTestCase):
         self.assertIn("(Home)", quarantined[0][1])
         self.assertIn("s2@x.example", quarantined[0][2])
 
+    def test_a_wave_holds_ten_and_counts_the_rest(self):
+        for n in range(25):
+            notify.emit("quarantined", "acc1", {"sender": "s%d@x.example" % n})
+        self.drain()
+        payloads, count = notify._held[("quarantined", "acc1")]
+        self.assertEqual((len(payloads), count), (10, 25))
+        notify._flush_due(time.monotonic())
+        [(_event, title, body, _account)] = self.delivered
+        self.assertIn("25 times", title)
+        self.assertIn("s9@x.example", body)
+        self.assertNotIn("s10@x.example", body)
+        self.assertIn("... and 15 more", body)
+
     def test_no_channel_does_not_start_the_limit(self):
-        with mock.patch.object(notify, "_deliver", return_value=0):
+        with mock.patch.object(notify, "_deliver", return_value=(0, 0)):
             notify.emit("quarantined", "acc1", {"message": "nobody listens"})
             self.drain()
             start = time.monotonic()
@@ -306,12 +319,25 @@ class DigestTests(NotifyTestCase):
         self.assertTrue(notify._digest_due(later))
 
         sent = []
-        with mock.patch.object(notify, "_deliver", lambda event, title, body, account_id=None: sent.append(event)), \
+        with mock.patch.object(notify, "_deliver", lambda event, title, body, account_id=None: sent.append(event) or (1, 1)), \
                 mock.patch.object(notify, "send_mail", lambda to, title, body: sent.append(to)):
             config.save({"digest_to": "me@example.org"})
             notify.send_digest()
         self.assertEqual(sent, ["digest", "me@example.org"])
         self.assertFalse(notify._digest_due())
+
+    def test_failed_digest_waits_for_the_next_period(self):
+        config.save({"digest_cadence": "daily"})
+        database.set_config("digest_last_sent", "2000-01-01 00:00:00")
+
+        def fail(to, title, body):
+            raise notify.NotifyError("down")
+        with mock.patch.object(notify, "_deliver", return_value=(1, 0)), mock.patch.object(notify, "send_mail", fail), \
+                self.assertLogs("boxwatchr.notify", "ERROR") as logs:
+            config.save({"digest_to": "me@example.org"})
+            notify.send_digest()
+        self.assertIn("not delivered to any channel", logs.output[-1])
+        self.assertNotEqual(database.get_config("digest_last_sent"), "2000-01-01 00:00:00")
 
 
 if __name__ == "__main__":

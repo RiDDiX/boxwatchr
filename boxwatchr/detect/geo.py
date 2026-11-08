@@ -150,10 +150,8 @@ def lookup(ip):
     answers = txt(_origin_name(ip))
     if answers is None:
         source_failed("cymru")
-        with _cache_lock:
-            _cache[key] = (now + _ERROR_SECONDS, result)
-        return result
-    source_ok("cymru")
+    else:
+        source_ok("cymru")
     if answers:
         fields = [f.strip() for f in answers[0].split("|")]
         asn = fields[0].split()[0] if fields and fields[0] else ""
@@ -163,11 +161,10 @@ def lookup(ip):
             parts = [f.strip() for f in more[0].split("|")] if more else []
             country = parts[1].upper() if len(parts) > 1 else ""
         result = (country if re.fullmatch(r"[A-Z]{2}", country) else "", "AS" + asn if asn.isdigit() else "")
-    if answers:
-        with _cache_lock:
-            if len(_cache) >= _CACHE_SIZE:
-                _cache.clear()
-            _cache[key] = (now + _CACHE_SECONDS, result)
+    with _cache_lock:
+        if len(_cache) >= _CACHE_SIZE:
+            _cache.clear()
+        _cache[key] = (now + (_CACHE_SECONDS if answers else _ERROR_SECONDS), result)
     return result
 
 

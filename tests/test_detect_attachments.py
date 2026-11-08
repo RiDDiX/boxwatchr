@@ -179,6 +179,9 @@ class ArchiveTests(unittest.TestCase):
         text = "Hallo,\nanbei die Rechnung. Passwort: Inv-2026!\nThe password is 'x7Kq9z'.\nPWD=abc"
         self.assertEqual(att.password_candidates(text), ["Inv-2026!", "Inv-2026", "x7Kq9z", "abc"])
         self.assertEqual(att.password_candidates("Reset your password on our site"), [])
+        started = time.monotonic()
+        self.assertEqual(att.password_candidates("password" + " " * 5000), [])
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_extract(self):
         data = encrypted_zip({"a.txt": b"alpha", "dir/b.txt": b"beta"})
@@ -240,6 +243,19 @@ class ClamavTests(unittest.TestCase):
         self.assertEqual(att.scan_encrypted([("zip", clean)], ["nope"]), "unknown")
         self.settings(False, "127.0.0.1:%s" % self.clamd.address[1])
         self.assertEqual(att.scan_encrypted([("zip", clean)], ["s3cret"]), "unknown")
+
+    def test_scan_encrypted_limits(self):
+        self.settings(True, "127.0.0.1:%s" % self.clamd.address[1])
+        clean = encrypted_zip({"a.txt": b"fine"})
+        bad = encrypted_zip({"evil.exe": b"EICAR"})
+        self.assertEqual(att.scan_encrypted([("zip", clean)] * att.MAX_ARCHIVES + [("zip", bad)], ["s3cret"]), "clean")
+        self.assertEqual(len(self.clamd.scanned), att.MAX_ARCHIVES)
+        common.set_deadline(time.monotonic() - 1)
+        try:
+            self.assertEqual(att.scan_encrypted([("zip", bad)], ["s3cret"]), "unknown")
+        finally:
+            common.set_deadline(None)
+        self.assertEqual(len(self.clamd.scanned), att.MAX_ARCHIVES)
 
 
 class FakeResponse:
