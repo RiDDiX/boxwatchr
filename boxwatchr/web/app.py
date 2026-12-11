@@ -388,14 +388,13 @@ NAV = [
         _item("Senders", "/senders", "bi-person-lines-fill"),
         _item("Training", "/training", "bi-mortarboard"),
         _item("Rescan", "/rescan", "bi-arrow-repeat"),
+        _item("Campaigns", "/campaigns", "bi-diagram-3"),
     ]),
     ("Protection", [
-        _item("Rules", "/rules", "bi-funnel"),
-        _item("Presets", "/presets", "bi-shield-check"),
-        _item("Lists", "/lists", "bi-list-check"),
-        _item("Feeds", "/blocklists", "bi-rss"),
+        _item("Feed catalog", "/blocklists", "bi-rss"),
+        _item("My allow/block entries", "/lists", "bi-list-check"),
+        _item("Rules", "/rules", "bi-funnel", "/rules", "/presets"),
         _item("rspamd", "/rspamd", "bi-cpu"),
-        _item("Campaigns", "/campaigns", "bi-diagram-3"),
     ]),
     (None, [
         _item("Accounts", "/accounts", "bi-people"),

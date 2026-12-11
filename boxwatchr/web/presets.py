@@ -3,8 +3,8 @@ import re
 from flask import render_template, request, redirect, url_for, abort, flash
 from boxwatchr import config, rspamd_admin
 from boxwatchr.database import (
-    get_preset, get_account_presets, set_account_preset, get_all_accounts, get_account, insert_preset, update_preset,
-    delete_preset as db_delete_preset, sync_preset_rules,
+    get_preset, get_account_presets, apply_account_presets, get_all_accounts, get_account, insert_preset, update_preset,
+    delete_preset as db_delete_preset,
 )
 from boxwatchr.presets import BUILT_IN_PRESETS, RISKS, account_context, override_json, parse_override, preset_rules
 from boxwatchr.rules import load_rules, validate_rule
@@ -111,16 +111,18 @@ def _preset_state(account_id, preset_id):
     return False, None
 
 
-def _sync(account_id, row, enabled, override, folders=None, ctx=None):
-    """Store the preset state for one account and rebuild its rules. Flashes
-    the rules that were left out (a placeholder without a value here)."""
-    set_account_preset(account_id, row["id"], enabled, override)
+def _apply(account_id, preset_ids, *, folders=None, ctx=None, **changes):
     ctx = ctx or account_context(get_account(account_id), folders)
-    for message in sync_preset_rules(account_id, row, enabled, override, ctx) or []:
+    for message in apply_account_presets(account_id, preset_ids, ctx, **changes):
         flash(message, "warning")
     load_rules(account_id)
     if folders:
         refresh_destinations(account_id, folders)
+
+
+def _recommended(preset):
+    return preset["built_in"] and preset["id"] not in NEVER_AUTO and (
+        preset["risk"] == "low" or preset["id"] in RECOMMENDED_EXTRA)
 
 
 def validate_preset_rules(rules):
@@ -158,6 +160,7 @@ def _render_list(account_id):
     antivirus_on = _antivirus_on()
     shipped = {p["id"]: p.get("version", 1) for p in BUILT_IN_PRESETS}
     categories = {}
+    recommended_ready, recommended_blocked = [], []
     for row in get_account_presets(account_id):
         preset = _preset_dict(row)
         override = parse_override(row["actions_override"]) or {}
@@ -171,10 +174,16 @@ def _render_list(account_id):
             requirements=_requirements(preset, account, ctx, antivirus_on),
             update_available=preset["built_in"] and shipped.get(preset["id"], 0) > (preset["version"] or 0),
         )
+        preset["unmet"] = [text for text, met in preset["requirements"] if not met]
+        if _recommended(preset) and not preset["enabled"]:
+            if preset["unmet"]:
+                recommended_blocked.append((preset["name"], " ".join(preset["unmet"])))
+            else:
+                recommended_ready.append(preset["name"])
         categories.setdefault(preset["category"] or "other", []).append(preset)
     return render_template(
         "presets.html",
-        categories=categories,
+        categories=categories, recommended_ready=recommended_ready, recommended_blocked=recommended_blocked,
         folders=folders,
         risk_badges=RISK_BADGES,
         risk_hints=RISK_HINTS,
@@ -207,20 +216,25 @@ def presets_recommended():
     account_id = _account_for_post()
     if account_id is None:
         return _select_account_first()
-    enabled = []
-    ctx = account_context(get_account(account_id))
+    account = get_account(account_id)
+    ctx = account_context(account)
+    antivirus_on = _antivirus_on()
+    ready = {}
     for row in get_account_presets(account_id):
         preset = _preset_dict(row)
-        wanted = preset["built_in"] and preset["id"] not in NEVER_AUTO and (
-            preset["risk"] == "low" or preset["id"] in RECOMMENDED_EXTRA)
-        if wanted and not row["ap_enabled"]:
-            _sync(account_id, row, True, row["actions_override"], ctx=ctx)
-            enabled.append(preset["name"])
-    logger.info("User enabled the recommended preset set for account %s: %s", account_id, ", ".join(enabled) or "none")
-    if enabled:
-        flash("Enabled %s preset(s): %s." % (len(enabled), ", ".join(enabled)), "success")
+        if row["ap_enabled"] or not _recommended(preset):
+            continue
+        unmet = [text for text, met in _requirements(preset, account, ctx, antivirus_on) if not met]
+        if unmet:
+            flash("Skipped %s. %s" % (preset["name"], " ".join(unmet)), "warning")
+        else:
+            ready[preset["id"]] = preset["name"]
+    if ready:
+        _apply(account_id, ready, enabled=True, ctx=ctx)
+        logger.info("User enabled recommended presets for account %s: %s", account_id, ", ".join(ready))
+        flash("Enabled %s preset(s): %s." % (len(ready), ", ".join(ready.values())), "success")
     else:
-        flash("All recommended presets were already enabled.", "info")
+        flash("All available recommended presets were already enabled.", "info")
     return redirect(url_for("presets_list"))
 
 
@@ -257,9 +271,12 @@ def preset_toggle(preset_id):
     if account_id is None:
         return _select_account_first()
 
-    current_enabled, override = _preset_state(account_id, preset_id)
-    new_enabled = not current_enabled
-    _sync(account_id, row, new_enabled, override)
+    desired = request.form.get("enabled")
+    if desired not in (None, "0", "1"):
+        abort(400)
+    # Older clients omit enabled and use the original toggle contract.
+    new_enabled = desired == "1" if desired is not None else not _preset_state(account_id, preset_id)[0]
+    _apply(account_id, [preset_id], enabled=new_enabled)
 
     label = "enabled" if new_enabled else "disabled"
     logger.info("User %s preset '%s' for account %s", label, row["name"], account_id)
@@ -288,12 +305,9 @@ def preset_destination(preset_id):
         flash("Folder '%s' does not exist on the server." % destination, "danger")
         return redirect(url_for("presets_list"))
 
-    enabled, old = _preset_state(account_id, preset_id)
+    _, old = _preset_state(account_id, preset_id)
     override = override_json(destination, (parse_override(old) or {}).get("mode"))
-    if enabled:
-        _sync(account_id, row, True, override, folders)
-    else:
-        set_account_preset(account_id, preset_id, False, override)
+    _apply(account_id, [preset_id], actions_override=override, folders=folders)
     logger.info("User set the destination of preset '%s' on account %s to %s", row["name"], account_id,
                 destination or "the default")
     flash("'%s' now moves to %s." % (row["name"], destination or "its default folder"), "success")
@@ -311,7 +325,7 @@ def preset_actions_override(preset_id):
     if account_id is None:
         return _select_account_first()
 
-    current_enabled, current_override = _preset_state(account_id, preset_id)
+    _, current_override = _preset_state(account_id, preset_id)
     rules = _preset_dict(row)["rules"]
     default_destination = _default_destination(rules)
     folders = get_account_folders(account_id)
@@ -333,10 +347,7 @@ def preset_actions_override(preset_id):
             new_override = override_json(destination, mode)
 
         if error is None:
-            if current_enabled:
-                _sync(account_id, row, True, new_override, folders)
-            else:
-                set_account_preset(account_id, preset_id, False, new_override)
+            _apply(account_id, [preset_id], actions_override=new_override, folders=folders)
             logger.info("User set the override of preset '%s' on account %s to %s", row["name"], account_id,
                         new_override or "the default")
             flash("Saved the actions of '%s'." % row["name"], "success")
@@ -401,12 +412,11 @@ def _preset_form(preset_id):
 
         if error is None:
             if preset_id:
-                update_preset(preset_id, rules=rules, **form)
-                updated = get_preset(preset_id)
-                for acct in get_all_accounts():
-                    enabled, override = _preset_state(acct["id"], preset_id)
-                    if enabled:
-                        _sync(acct["id"], updated, True, override)
+                accounts, skipped = update_preset(preset_id, rules=rules, **form)
+                for account_id in accounts:
+                    load_rules(account_id)
+                for message in skipped:
+                    flash(message, "warning")
             else:
                 insert_preset(rules=rules, **form)
             logger.info("User %s preset '%s'", "updated" if preset_id else "created", form["name"])

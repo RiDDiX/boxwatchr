@@ -15,16 +15,15 @@
 <div class="card mb-3">
     <div class="card-body small">
         <p class="text-secondary mb-2">
-            Blocklist feeds are public lists of throwaway and spam domains (or sender addresses), downloaded
-            on a schedule and shared by every account. They work in two places:
+            Feed selections are global. They apply to future scans across every account. To check previously
+            processed mail with the current feeds, start a <a href="/rescan">rescan</a>.
         </p>
         <ul class="text-secondary mb-2">
             <li>In rules: a sender on an enabled feed sets <code>sender_domain_in_blocklist</code> (domain feeds,
                 subdomains included) or <code>sender_in_blocklist</code> (address feeds), the same fields the
                 per-account <a href="/lists">block lists</a> set.</li>
-            <li>In rspamd: the enabled feeds are written to map files that rspamd scores as
-                <code>BW_BLOCKLIST_DOMAIN</code>, <code>BW_BLOCKLIST_FROM_HDR</code> and
-                <code>BW_BLOCKLIST_SENDER</code>, so they raise the spam score on their own.</li>
+            <li>In rspamd: sender feeds raise the spam score. A domain match in the envelope or From header
+                contributes one domain score per message.</li>
             <li>Link host feeds list hosts of phishing and malware links. They are not used by the rule fields;
                 rspamd scores a message whose body links to one of them as <code>BW_BLOCKLIST_URL</code>.</li>
         </ul>
@@ -57,16 +56,27 @@
     </div>
 </div>
 
-<div class="card mb-3">
+<div class="card mb-3" id="feed-catalog">
     <div class="card-body">
-        <h2 class="h6 fw-semibold mb-3">Feeds</h2>
+        <form id="feed-selection" method="post" action="{{ url_for('blocklists_apply') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        </form>
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <h2 class="h6 fw-semibold mb-0">Feed catalog</h2>
+            <button type="submit" form="feed-selection" class="btn btn-primary btn-sm">Apply feed selections</button>
+        </div>
+        {% if sources | selectattr('legacy') | list %}
+        <p class="small text-secondary">Your feed selections and downloads were kept during the upgrade.
+            Sender-domain matches now score once per message. Unfinished legacy retro-scans were cancelled.
+            <a href="/rescan">View scan jobs</a>.</p>
+        {% endif %}
         <div class="table-responsive">
             <table class="table table-sm align-middle mb-0">
                 <thead class="text-secondary small">
                     <tr>
+                        <th>Enable</th>
                         <th>Name</th>
-                        <th>Kind</th>
-                        <th>Format</th>
+                        <th>Matches</th>
                         <th>Entries</th>
                         <th>Last fetched</th>
                         <th>Status</th>
@@ -77,10 +87,17 @@
                     {% for s in sources %}
                     <tr>
                         <td>
-                            <div class="fw-medium">{{ s.name }}{% if s.built_in %} <span class="badge text-bg-secondary fw-normal">built-in</span>{% endif %}{% if not s.enabled %} <span class="badge text-bg-dark fw-normal">disabled</span>{% endif %}{% if s.auth_key %} <span class="badge text-bg-info fw-normal">auth key set</span>{% endif %}</div>
+                            <input type="hidden" form="feed-selection" name="source_id" value="{{ s.id }}">
+                            <input class="form-check-input" type="checkbox" form="feed-selection" name="enabled"
+                                   value="{{ s.id }}" aria-label="Enable {{ s.name }}"{% if s.enabled %} checked{% elif s.needs_key %} disabled{% endif %}>
+                        </td>
+                        <td>
+                            <div class="fw-medium">{{ s.name }}</div>
+                            {% if s.recommended %}<div class="small text-secondary">Recommended with an abuse.ch key</div>{% endif %}
+                            {% if s.legacy %}<div class="small text-warning">Legacy feed kept from an earlier installation</div>{% endif %}
                             <div class="small text-secondary text-break">{{ s.url }}</div>
                             <details class="small mt-1">
-                                <summary class="text-secondary">Auth key</summary>
+                                <summary class="text-secondary">Source settings</summary>
                                 <form method="post" action="/blocklists/{{ s.id }}/auth" class="d-flex flex-wrap align-items-center gap-1 mt-1">
                                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                                     <input type="text" name="url" value="{{ s.url }}" maxlength="2048" class="form-control form-control-sm" aria-label="URL">
@@ -95,26 +112,22 @@
                                     <button type="submit" class="btn btn-outline-secondary btn-sm">Save</button>
                                 </form>
                             </details>
-                            {% if s.id == "builtin-phishing-army" %}<div class="small text-warning">Licensed CC BY-NC 4.0: free for personal and non-commercial use only. Check the license at phishing.army before enabling it for a business.</div>{% endif %}
+                            {% if s.note %}<div class="small text-secondary">{{ s.note }} <a href="https://phishing.army/license/">Usage terms</a></div>{% endif %}
                         </td>
                         <td class="small">{{ {"domain": "sender domain", "sender": "sender address", "url_host": "link host"}.get(s.kind, s.kind) }}</td>
-                        <td class="small">{{ s.format }}</td>
                         <td class="small">{{ "{:,}".format(s.entry_count) }}</td>
                         <td class="small">{{ (s.last_fetched_at | localtime) or "never" }}<div class="text-secondary">every {{ s.refresh_hours }} h</div></td>
                         <td class="small">
-                            <span data-status-for="{{ s.id }}">{% if s.running %}refreshing...{% else %}{{ s.last_status or "not fetched yet" }}{% endif %}</span>
-                            {% if s.needs_key %}<div class="text-warning">needs an auth key</div>{% endif %}
+                            <span data-status-for="{{ s.id }}">{{ "Refreshing…" if s.running else s.display_status }}</span>
+                            {% if s.needs_key %}<div class="text-warning">Set it in source settings or <a href="{{ url_for('settings_group', group='processing') }}">Processing settings</a> for abuse.ch.</div>{% endif %}
                             {% if s.last_error %}<div class="text-danger">{{ s.last_error }}</div>{% endif %}
+                            {% if s.enabled and s.entry_count and (s.last_error or s.needs_key or s.pending) %}<div class="text-secondary">Using the last successful download.</div>{% endif %}
                         </td>
                         <td class="text-end">
                             <div class="d-flex gap-1 justify-content-end flex-wrap">
-                                <form method="post" action="/blocklists/{{ s.id }}/toggle">
-                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-                                    <button type="submit" class="btn btn-outline-secondary btn-sm">{% if s.enabled %}Disable{% else %}Enable{% endif %}</button>
-                                </form>
                                 <form method="post" action="/blocklists/{{ s.id }}/refresh">
                                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-                                    <button type="submit" class="btn btn-outline-secondary btn-sm"{% if s.running %} disabled{% endif %}>Refresh</button>
+                                    <button type="submit" class="btn btn-outline-secondary btn-sm"{% if s.running or s.needs_key %} disabled{% endif %}>Refresh</button>
                                 </form>
                                 {% if not s.built_in %}
                                 <form method="post" action="/blocklists/{{ s.id }}/delete" data-confirm="Delete the feed {{ s.name }} and its entries?">
@@ -172,17 +185,17 @@
     <div class="col-12 col-lg-6">
         <div class="card h-100">
             <div class="card-body">
-                <h2 class="h6 fw-semibold mb-3">Add a feed</h2>
+                <h2 class="h6 fw-semibold mb-3">Preview a custom feed</h2>
                 <form method="post" action="/blocklists/add" class="row g-2">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="col-12">
-                        <input type="text" name="name" value="{{ form.name }}" maxlength="80" class="form-control form-control-sm" placeholder="Name" required>
+                        <input type="text" name="name" value="{{ form.name }}" maxlength="80" class="form-control form-control-sm" placeholder="Name" aria-label="Feed name" required>
                     </div>
                     <div class="col-12">
-                        <input type="url" name="url" value="{{ form.url }}" maxlength="2048" class="form-control form-control-sm" placeholder="https://example.org/list.txt" required>
+                        <input type="url" name="url" value="{{ form.url }}" maxlength="2048" class="form-control form-control-sm" placeholder="https://example.org/list.txt" aria-label="Feed URL" required>
                     </div>
                     <div class="col-6">
-                        <select name="kind" class="form-select form-select-sm">
+                        <select name="kind" class="form-select form-select-sm" aria-label="Entries to parse">
                             <option value="domain"{% if form.kind == "domain" %} selected{% endif %}>Lists domains</option>
                             <option value="sender"{% if form.kind == "sender" %} selected{% endif %}>Lists sender addresses</option>
                             <option value="url_host"{% if form.kind == "url_host" %} selected{% endif %}>Lists link hosts</option>
@@ -190,7 +203,7 @@
                     </div>
                     <div class="col-6">
                         <div class="input-group input-group-sm">
-                            <input type="number" name="refresh_hours" value="{{ form.refresh_hours }}" min="1" max="168" class="form-control" required>
+                            <input type="number" name="refresh_hours" value="{{ form.refresh_hours }}" min="1" max="168" class="form-control" aria-label="Hours between refreshes" required>
                             <span class="input-group-text">hours</span>
                         </div>
                     </div>
@@ -201,10 +214,10 @@
                         <input type="password" name="auth_key" maxlength="512" autocomplete="off" class="form-control form-control-sm" placeholder="Auth key (optional)" aria-label="Auth key">
                     </div>
                     <div class="col-12 d-flex align-items-center gap-2">
-                        <button type="submit" class="btn btn-primary btn-sm">Add</button>
-                        <span class="small text-secondary">Plain lists, hosts files, adblock <code>||domain^</code> rules and URL lists are recognised line by line. Up to 20 MB and 300,000 entries.</span>
+                        <button type="submit" class="btn btn-primary btn-sm">Preview and save disabled</button>
+                        <span class="small text-secondary">Review how many usable entries were found before enabling the feed in the catalog.</span>
                     </div>
-                    <div class="col-12 small text-secondary">Use an HTTPS URL with a trusted certificate. Put <code>{auth_key}</code> where the feed expects the key in the URL path (abuse.ch exports).</div>
+                    <div class="col-12 small text-secondary">Plain lists, hosts files, adblock <code>||domain^</code> rules and URL lists. Up to 20 MB and 300,000 entries. Use HTTPS with a trusted certificate, and <code>{auth_key}</code> if the feed expects its key in the URL path.</div>
                 </form>
             </div>
         </div>

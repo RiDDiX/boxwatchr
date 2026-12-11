@@ -43,32 +43,29 @@ URLHOST_MAP = "blocklist_urlhosts.map"
 MULTIMAP_FILE = "multimap.conf"
 
 
-def _builtin(source_id, name, url, kind="domain", enabled=1, refresh_hours=24, note=""):
-    return {"id": source_id, "name": name, "url": url, "kind": kind, "enabled": enabled,
-            "refresh_hours": refresh_hours, "note": note}
+def _builtin(source_id, name, url, kind="domain", refresh_hours=24, note=""):
+    return {"id": source_id, "name": name, "url": url, "kind": kind, "refresh_hours": refresh_hours, "note": note}
 
 
+LEGACY_IDS = {"builtin-blackbook", "builtin-blp-scam"}
+RECOMMENDED_ID = "builtin-urlhaus"
 BUILT_IN_SOURCES = (
     _builtin("builtin-disposable", "Disposable email domains",
              "https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/main/disposable_email_blocklist.conf"),
     _builtin("builtin-sfs-toxic", "StopForumSpam toxic domains",
              "https://www.stopforumspam.com/downloads/toxic_domains_whole.txt"),
     _builtin("builtin-burner", "Burner email providers (wesbos)",
-             "https://raw.githubusercontent.com/wesbos/burner-email-providers/master/emails.txt", enabled=0),
+             "https://raw.githubusercontent.com/wesbos/burner-email-providers/master/emails.txt"),
     _builtin("builtin-disposable-extended",
              "Disposable email domains, extended (disposable/disposable-email-domains)",
-             "https://raw.githubusercontent.com/disposable/disposable-email-domains/master/domains.txt", enabled=0),
-    _builtin("builtin-blackbook", "Blackbook malware domains (stamparm)",
-             "https://raw.githubusercontent.com/stamparm/blackbook/master/blackbook.txt"),
-    _builtin("builtin-blp-scam", "Block List Project scam domains",
-             "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt", enabled=0),
+             "https://raw.githubusercontent.com/disposable/disposable-email-domains/master/domains.txt"),
     _builtin("builtin-urlhaus", "URLhaus malware link hosts (abuse.ch)",
              "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host", refresh_hours=6),
     _builtin("builtin-phishing-army", "Phishing Army link hosts",
-             "https://phishing.army/download/phishing_army_blocklist.txt", kind="url_host", enabled=0,
-             note="Licensed CC BY-NC 4.0: free for non-commercial use only."),
+             "https://www.phishing.army/download/phishing-army-domains.txt", kind="url_host",
+             note="Organizations must review the terms of each upstream source and obtain permission where required."),
     _builtin("builtin-threatfox", "ThreatFox malware link hosts (abuse.ch)",
-             "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host", enabled=0),
+             "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", kind="url_host"),
 )
 
 # Shared hosting and cloud domains: a feed listing one of these (or a host
@@ -92,9 +89,11 @@ BW_BLOCKLIST_URL {
 }
 BW_BLOCKLIST_DOMAIN {
   type = "from";
+  extract_from = "both";
   filter = "email:domain";
   map = "file://%(domains)s";
   score = 8.0;
+  one_shot = true;
   description = "Sender domain is on a boxwatchr blocklist feed";
 }
 BW_BLOCKLIST_FROM_HDR {
@@ -102,7 +101,7 @@ BW_BLOCKLIST_FROM_HDR {
   header = "From";
   filter = "email:domain";
   map = "file://%(domains)s";
-  score = 6.0;
+  score = 0.0;
   description = "From header domain is on a boxwatchr blocklist feed";
 }
 BW_BLOCKLIST_SENDER {
@@ -147,8 +146,8 @@ def seed_builtin_sources(conn):
     for source in BUILT_IN_SOURCES:
         conn.execute(
             "INSERT OR IGNORE INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in)"
-            " VALUES (?, ?, ?, ?, 'plain', ?, ?, 1)",
-            (source["id"], source["name"], source["url"], source["kind"], source["enabled"], source["refresh_hours"])
+            " VALUES (?, ?, ?, ?, 'plain', 0, ?, 1)",
+            (source["id"], source["name"], source["url"], source["kind"], source["refresh_hours"])
         )
 
 
@@ -323,13 +322,15 @@ _SHRUNK = "the download had "
 
 
 def _record_failure(row, error):
+    try:
+        if not database.record_blocklist_error(row["id"], error[:500], expected=row):
+            return
+    except sqlite3.Error as e:
+        logger.error("Could not record the blocklist error for '%s': %s", row["name"], e)
+        return
     with _state_lock:
         _failed_at[row["id"]] = _now()
     logger.warning("Blocklist '%s' could not be refreshed: %s", row["name"], error)
-    try:
-        database.record_blocklist_error(row["id"], error[:500])
-    except sqlite3.Error as e:
-        logger.error("Could not record the blocklist error for '%s': %s", row["name"], e)
     try:
         from boxwatchr import notify
         notify.emit("feed_failed", None, {"message": "Blocklist '%s' could not be refreshed: %s" % (row["name"], error),
@@ -342,18 +343,65 @@ NEEDS_KEY = ("the feed needs an auth key (Auth key below the feed, or the abuse.
              " Settings > Processing)")
 
 
-def feed_auth(row):
+def feed_auth(row, key=None):
     """The key of a feed (its own, else the abuse.ch one for abuse.ch hosts)
     and the headers that carry it."""
-    try:
-        key = crypto.decrypt_password(row["auth_key"] or "")
-    except Exception:
-        key = ""
-    host = netcheck.require_https(row["url"], userinfo=True).hostname
-    if not key and (host == "abuse.ch" or host.endswith(".abuse.ch")):
+    if key is None:
+        try:
+            key = crypto.decrypt_password(row["auth_key"] or "")
+        except Exception:
+            key = ""
+    if not key and _uses_shared_auth(row["url"]):
         # abuse.ch takes the same Auth-Key for all its services.
         key = config.get("hash_mb_key") or ""
     return key, ({row["auth_header"] or "Auth-Key": key} if key else {})
+
+
+def _uses_shared_auth(url):
+    try:
+        host = netcheck.require_https(url, userinfo=True).hostname
+    except ValueError:
+        return False
+    return host == "abuse.ch" or host.endswith(".abuse.ch")
+
+
+def shared_auth_changed():
+    sources = [(row["id"], row["url"]) for row in database.get_blocklist_sources()
+               if not row["auth_key"] and _uses_shared_auth(row["url"])]
+    database.invalidate_shared_blocklist_auth(sources)
+    for source_id, _ in sources:
+        clear_retry(source_id)
+
+
+def needs_key(row):
+    return "{auth_key}" in row["url"] and not feed_auth(row)[0]
+
+
+def _download(row, key=None, *, conditional=False):
+    key, headers = feed_auth(row, key)
+    url = row["url"]
+    if "{auth_key}" in url:
+        if not key:
+            raise FetchError(NEEDS_KEY)
+        url = url.replace("{auth_key}", quote(key, safe=""))
+    try:
+        result = fetch(url, row["etag"] if conditional else None, row["last_modified"] if conditional else None, headers)
+    except requests.RequestException as e:
+        raise FetchError(netcheck.request_error(e)) from None
+    if result is None:
+        if conditional and (row["etag"] or row["last_modified"]):
+            return None
+        raise FetchError("the server returned no feed contents")
+    text, etag, last_modified = result
+    values, truncated = parse(text, row["kind"])
+    if not values:
+        raise FetchError("the download contained no valid %s entries" % row["kind"])
+    return values, _stamp(_now()), "truncated" if truncated else "ok", etag, last_modified
+
+
+def preview(row, key=None):
+    """Fetch and parse the current contents using the same parser as refresh."""
+    return _download(row, key)
 
 
 def refresh_source(row):
@@ -364,32 +412,16 @@ def refresh_source(row):
         _running.add(source_id)
     try:
         try:
-            key, headers = feed_auth(row)
-            # Feeds such as the abuse.ch exports take the key in the path.
-            url = row["url"]
-            if "{auth_key}" in url:
-                if not key:
-                    raise FetchError(NEEDS_KEY)
-                url = url.replace("{auth_key}", quote(key, safe=""))
-            result = fetch(url, row["etag"], row["last_modified"], headers)
-        except requests.RequestException as e:
-            _record_failure(row, netcheck.request_error(e))
-            return False
+            result = _download(row, conditional=True)
         except (FetchError, ValueError) as e:
             _record_failure(row, str(e))
             return False
         if result is None:
-            database.record_blocklist_not_modified(source_id, _stamp(_now()))
-            logger.info("Blocklist '%s' has not changed since the last download", row["name"])
-            with _state_lock:
-                _failed_at.pop(source_id, None)
+            if database.record_blocklist_not_modified(source_id, _stamp(_now()), expected=row):
+                logger.info("Blocklist '%s' has not changed since the last download", row["name"])
+                clear_retry(source_id)
             return False
-        text, etag, last_modified = result
-        values, truncated = parse(text, row["kind"])
-        if not values:
-            # Most likely an error page served with status 200; keep the old entries.
-            _record_failure(row, "the download contained no valid %s entries" % row["kind"])
-            return False
+        values, _, status, _, _ = result
         stored = row["entry_count"] or 0
         if stored >= 100 and len(values) < stored / 10:
             # A feed that shrinks this much is more likely broken than cleaned up, unless it stays that small.
@@ -399,13 +431,13 @@ def refresh_source(row):
                 return False
             logger.warning("Blocklist '%s' shrank from about %s to %s entries on two downloads in a row, accepting it",
                            row["name"], stored, len(values))
-        if truncated:
+        if status == "truncated":
             logger.warning("Blocklist '%s' has more than %s entries, keeping the first %s",
                            row["name"], MAX_ENTRIES, MAX_ENTRIES)
-        count = database.replace_blocklist_entries(
-            source_id, values, _stamp(_now()), "truncated" if truncated else "ok", etag, last_modified)
-        with _state_lock:
-            _failed_at.pop(source_id, None)
+        count = database.replace_blocklist_entries(source_id, *result, expected=row)
+        if count is None:
+            return False
+        clear_retry(source_id)
         logger.info("Blocklist '%s' updated: %s entries", row["name"], count)
         return True
     except Exception as e:
@@ -420,7 +452,7 @@ def is_due(row, now=None):
     """True when an enabled source has never been fetched or its last good
     fetch is older than refresh_hours. A failed source waits at least an
     hour (or its refresh interval, when shorter) before the next try."""
-    if not row["enabled"]:
+    if not row["enabled"] or needs_key(row):
         return False
     now = now or _now()
     interval = timedelta(hours=row["refresh_hours"] or 24)
@@ -428,7 +460,7 @@ def is_due(row, now=None):
         failed = _failed_at.get(row["id"])
     if failed is not None and now - failed < min(RETRY_AFTER_ERROR, interval):
         return False
-    if not row["last_fetched_at"]:
+    if not row["last_fetched_at"] or row["last_status"] == "pending verification":
         return True
     try:
         fetched = datetime.strptime(row["last_fetched_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -476,6 +508,11 @@ def busy():
 def running_ids():
     with _state_lock:
         return set(_running)
+
+
+def clear_retry(source_id):
+    with _state_lock:
+        _failed_at.pop(source_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +565,9 @@ def write_maps():
                                "rspamd will not score the blocklist feeds until it is removed.", path)
                 return False
             if _write_if_changed(path, multimap_conf()):
-                if existing is None:
+                # The earlier header map scored independently and could double-count a domain.
+                legacy_header = existing and existing.partition("BW_BLOCKLIST_FROM_HDR {")[2].partition("}")[0]
+                if existing is None or (legacy_header and "score = 6.0;" in legacy_header):
                     # Restarted from the refresher thread, never from a web request.
                     _multimap_created.set()
                     logger.info("Wrote %s. rspamd is restarted once to load it.", path)
@@ -565,7 +604,7 @@ def lookup(value, account_id=None):
 # ---------------------------------------------------------------------------
 
 def apply_new_multimap():
-    """Restart rspamd once after multimap.conf was created. Runs in the
+    """Restart rspamd once after creating multimap.conf or upgrading sender scoring. Runs in the
     refresher thread: a restart takes seconds and must not hold up a web
     request."""
     if not _multimap_created.is_set():

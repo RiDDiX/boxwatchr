@@ -1,15 +1,18 @@
-<aside class="app-sidebar offcanvas-md offcanvas-start" id="sidebar" tabindex="-1" aria-label="Main navigation">
+<aside class="app-sidebar glass-chrome offcanvas-lg offcanvas-start" id="sidebar" tabindex="-1" aria-label="Main navigation">
     <div class="offcanvas-body">
-        <a class="sidebar-brand" href="/dashboard">{% include "_logo.html" %}boxwatchr<span class="sidebar-version">{{ app_version }}</span></a>
-        <nav>
+        <div class="sidebar-header">
+            <a class="sidebar-brand" href="/dashboard">{% include "_logo.html" %}boxwatchr<span class="sidebar-version">{{ app_version }}</span></a>
+            <button type="button" class="topbar-icon-btn d-lg-none" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
+        </div>
+        <nav aria-label="Main navigation">
             {% for group, items in nav %}
             {% if group %}<div class="nav-group-label">{{ group }}</div>{% else %}<div class="pt-3"></div>{% endif %}
             {% for item in items %}
-            <a href="{{ item.href }}" class="side-link{% if item.href == nav_active %} active{% endif %}"{% if item.href == nav_active %} aria-current="page"{% endif %}><i class="bi {{ item.icon }}"></i>{{ item.label }}</a>
+            <a href="{{ item.href }}" class="side-link{% if item.href == nav_active %} active{% endif %}"{% if item.href == nav_active %} aria-current="{{ 'page' if request.path == item.href else 'location' }}"{% endif %}><i class="bi {{ item.icon }}" aria-hidden="true"></i>{{ item.label }}</a>
             {% if item.href == "/accounts" and account_dots %}
             <ul class="side-accounts">
                 {% for dot in account_dots %}
-                <li title="{{ dot.title }}"><span class="status-dot {{ dot.state }}"></span><span>{{ dot.name }}</span></li>
+                <li title="{{ dot.title }}"><span class="status-dot {{ dot.state }}" aria-hidden="true"></span><span>{{ dot.name }}<span class="visually-hidden"> ({{ dot.title }})</span></span></li>
                 {% endfor %}
             </ul>
             {% endif %}

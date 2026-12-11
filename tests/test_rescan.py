@@ -344,20 +344,14 @@ class RescanTests(JobTestCase):
         self.assertEqual((job["status"], self.client.moves), ("done", []))
         self.assertEqual(rescan.retro_scan("acct", days=0), [])
 
-        # A feed update that changes entries queues one per account; a 304
-        # or the same entries again do not.
-        def check():
-            rescan._last_feed_check = 0.0
-            rescan._maybe_retro_scan()
-            return sorted(j["account_id"] for j in rescan.status() if j["status"] == "queued")
-        self.assertEqual(check(), [])  # no feed fetched yet
-        database.replace_blocklist_entries("builtin-urlhaus", ["a.example"], "2026-01-01 00:00:00")
-        self.assertEqual(check(), [])  # first mark: remembered only
-        database.record_blocklist_not_modified("builtin-urlhaus", "2026-01-01 06:00:00")
-        database.replace_blocklist_entries("builtin-urlhaus", ["a.example"], "2026-01-01 12:00:00")
-        self.assertEqual(check(), [])
+    def test_feed_update_and_pending_legacy_marker_do_not_enqueue_rescans(self):
+        database.set_config("blocklist_change_mark", "pending")
+        database.set_config("retro_scan_feed_mark", "old")
         database.replace_blocklist_entries("builtin-urlhaus", ["a.example", "b.example"], "2026-01-02 00:00:00")
-        self.assertEqual(check(), ["acct", "other"])
+        self.assertEqual(database.get_config("blocklist_change_mark"), "pending")
+        with mock.patch.object(rescan, "_maybe_check_bayes"), mock.patch.object(rescan, "_claim", side_effect=rescan._stop.set):
+            rescan._worker()
+        self.assertEqual(rescan.status(), [])
 
 
 class CampaignTests(JobTestCase):

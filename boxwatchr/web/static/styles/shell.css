@@ -2,6 +2,7 @@
 
 html {
     font-size: var(--fz-base);
+    scroll-padding-top: calc(var(--topbar-h) + 2 * var(--shell-gap));
 }
 
 body {
@@ -11,6 +12,26 @@ body {
     background-color: var(--bw-bg);
     color: var(--bw-text);
     -webkit-font-smoothing: antialiased;
+}
+
+.app-page, .setup-page, .login-page {
+    background-image:
+        radial-gradient(ellipse at 2% 4%, var(--bw-wash-blue), transparent 55%),
+        radial-gradient(ellipse at 94% 0%, var(--bw-wash-violet), transparent 52%),
+        radial-gradient(ellipse at 96% 100%, var(--bw-wash-teal), transparent 52%);
+    background-attachment: fixed;
+}
+
+:is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--bw-accent);
+    outline-offset: 2px;
+}
+
+.skip-link {
+    position: fixed;
+    top: var(--shell-gap);
+    left: var(--shell-gap);
+    z-index: 1090;
 }
 
 code, pre, kbd, .font-monospace, .mono {
@@ -29,26 +50,34 @@ a:hover {
 
 .app-shell {
     display: flex;
-    min-height: 100vh;
+    min-height: 100dvh;
 }
 
 /* ---------------- Sidebar ---------------- */
 
 .app-sidebar {
-    --bs-offcanvas-width: var(--sidebar-w);
+    --bs-offcanvas-width: min(var(--sidebar-w), calc(100vw - 3rem));
     --bs-offcanvas-bg: var(--bw-sidebar);
-    background-color: var(--bw-sidebar);
-    border-right: 1px solid var(--bw-border);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 992px) {
+    .app-shell {
+        padding: var(--shell-gap);
+        gap: var(--shell-gap);
+    }
+
     .app-sidebar {
         width: var(--sidebar-w);
         flex-shrink: 0;
         position: sticky;
-        top: 0;
-        height: 100vh;
+        top: var(--shell-gap);
+        height: calc(100dvh - 2 * var(--shell-gap));
         overflow-y: auto;
+    }
+
+    .app-sidebar.glass-chrome {
+        border: 1px solid var(--bw-glass-border);
+        border-radius: var(--radius);
     }
 }
 
@@ -59,6 +88,18 @@ a:hover {
     width: 100%;
 }
 
+.sidebar-header {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-bottom: 1px solid var(--bw-glass-border);
+}
+
+.sidebar-header .sidebar-brand {
+    flex: 1;
+    min-width: 0;
+}
+
 .sidebar-brand {
     display: flex;
     align-items: center;
@@ -67,7 +108,7 @@ a:hover {
     padding: 0 0.5rem;
     color: var(--bw-text);
     font-weight: 650;
-    font-size: 16px;
+    font-size: 18px;
     letter-spacing: 0.2px;
 }
 
@@ -77,8 +118,8 @@ a:hover {
 }
 
 .brand-mark {
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     flex-shrink: 0;
     color: var(--bw-text);
 }
@@ -104,7 +145,7 @@ a:hover {
     display: flex;
     align-items: center;
     gap: 0.65rem;
-    padding: 0.38rem 0.6rem;
+    padding: 0.42rem 0.6rem;
     border-radius: var(--radius-sm);
     color: var(--bw-text-muted);
     font-weight: 500;
@@ -127,6 +168,7 @@ a:hover {
 .side-link.active {
     background-color: var(--bw-accent-soft);
     color: var(--bw-text);
+    font-weight: 650;
 }
 
 .side-link.active::before {
@@ -209,35 +251,41 @@ a:hover {
 
 .app-topbar {
     position: sticky;
-    top: 0;
+    top: var(--shell-gap);
     z-index: 1030;
     display: flex;
     align-items: center;
     gap: 0.6rem;
-    height: var(--topbar-h);
-    padding: 0 1.25rem;
-    background-color: var(--bw-bg);
-    border-bottom: 1px solid var(--bw-border);
+    min-height: var(--topbar-h);
+    padding: 0.55rem 0.9rem;
+    border: 1px solid var(--bw-glass-border);
+    border-radius: var(--radius);
 }
 
-@media (prefers-reduced-transparency: no-preference) {
-    @supports (backdrop-filter: blur(10px)) or (-webkit-backdrop-filter: blur(10px)) {
-        .app-shell {
-            background: radial-gradient(ellipse at 2% 0, var(--bw-accent-soft), transparent 33rem);
-        }
+.glass-chrome {
+    --chrome-bg: var(--bw-sidebar);
+    background-color: var(--chrome-bg);
+    box-shadow: var(--bw-shadow);
+}
 
-        .app-sidebar {
-            background-color: color-mix(in srgb, var(--bw-sidebar) 89%, transparent);
-        }
+.app-sidebar.glass-chrome {
+    /* Bootstrap clears the background of responsive offcanvas elements on desktop. */
+    background-color: var(--chrome-bg) !important;
+}
 
-        .app-topbar {
-            background-color: color-mix(in srgb, var(--bw-bg) 88%, transparent);
-        }
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+    .glass-chrome {
+        --chrome-bg: var(--bw-glass);
+        -webkit-backdrop-filter: blur(22px);
+        backdrop-filter: blur(22px);
+    }
+}
 
-        .app-sidebar, .app-topbar {
-            -webkit-backdrop-filter: blur(12px);
-            backdrop-filter: blur(12px);
-        }
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+    .glass-chrome {
+        --chrome-bg: var(--bw-sidebar);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
     }
 }
 
@@ -247,6 +295,7 @@ a:hover {
     justify-content: center;
     width: 34px;
     height: 34px;
+    flex-shrink: 0;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: none;
@@ -265,6 +314,7 @@ a:hover {
     position: relative;
     flex: 1;
     max-width: 440px;
+    min-width: 0;
 }
 
 .topbar-search i.bi-search {
@@ -281,16 +331,19 @@ a:hover {
     height: 34px;
     padding: 0 2.2rem 0 2rem;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--bw-border);
+    border: 1px solid var(--bw-control-border);
     background-color: var(--bw-surface);
     color: var(--bw-text);
     font-size: var(--fz-base);
 }
 
 .topbar-search input:focus {
-    outline: none;
     border-color: var(--bw-accent);
     box-shadow: 0 0 0 3px var(--bs-focus-ring-color);
+}
+
+.topbar-search input::placeholder {
+    color: var(--bw-text-faint);
 }
 
 .topbar-search kbd {
@@ -306,7 +359,7 @@ a:hover {
     left: 0;
     right: 0;
     z-index: 1050;
-    max-height: 70vh;
+    max-height: min(440px, 60dvh);
     overflow-y: auto;
     padding: 0.35rem;
     background-color: var(--bw-surface);
@@ -387,17 +440,27 @@ a:hover {
     border-color: color-mix(in srgb, var(--bw-violet) 35%, transparent);
 }
 
-.account-switch .btn {
+.account-switch .btn,
+.app-topbar .account-badge {
     max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
+.account-switch .dropdown-menu {
+    max-width: min(28rem, calc(100vw - 5rem));
+}
+
+.account-switch .dropdown-item {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .app-content {
     width: 100%;
     max-width: 1440px;
-    padding: 1.5rem 1.5rem 3rem;
+    padding: 1.5rem 0.25rem 3rem;
 }
 
 .page-header {
@@ -406,7 +469,7 @@ a:hover {
     justify-content: space-between;
     gap: 0.75rem 1rem;
     flex-wrap: wrap;
-    margin-bottom: 1.25rem;
+    margin-bottom: 1.5rem;
 }
 
 .page-header:empty {
@@ -429,9 +492,9 @@ a:hover {
     align-items: center;
     gap: 0.55rem;
     margin: 0;
-    font-size: 20px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: clamp(1.45rem, 1.15rem + 0.85vw, 2rem);
+    font-weight: 700;
+    letter-spacing: -0.025em;
     color: var(--bw-text);
 }
 
@@ -453,7 +516,10 @@ a:hover {
     gap: 0.75rem;
     height: var(--topbar-h);
     padding: 0 1.25rem;
-    border-bottom: 1px solid var(--bw-border);
+    border: 1px solid var(--bw-glass-border);
+    border-radius: var(--radius);
+    margin: var(--shell-gap) auto 0;
+    width: min(1100px, calc(100% - 2 * var(--shell-gap)));
 }
 
 .bare-content {
@@ -547,10 +613,27 @@ a:hover {
 
 /* ---------------- Responsive ---------------- */
 
-@media (max-width: 767.98px) {
+@media (max-width: 991.98px) {
+    html {
+        scroll-padding-top: 7.5rem;
+    }
+
     .app-topbar {
-        padding: 0 0.75rem;
+        top: 0;
+        flex-wrap: wrap;
+        padding: 0.55rem 0.75rem;
         gap: 0.4rem;
+        border-radius: 0 0 var(--radius) var(--radius);
+    }
+
+    .topbar-search {
+        order: 1;
+        flex: 1 0 100%;
+        max-width: none;
+    }
+
+    .topbar-search input {
+        padding-right: 0.75rem;
     }
 
     .topbar-search kbd,
@@ -562,7 +645,13 @@ a:hover {
         padding: 1rem 0.85rem 2.5rem;
     }
 
-    .account-switch .btn {
-        max-width: 130px;
+    .app-topbar .account-switch,
+    .app-topbar .account-badge {
+        min-width: 0;
+        max-width: min(45vw, 220px);
+    }
+
+    .app-topbar .account-switch .btn {
+        max-width: 100%;
     }
 }

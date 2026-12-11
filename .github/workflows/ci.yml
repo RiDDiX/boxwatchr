@@ -67,6 +67,7 @@ jobs:
             boxwatchr-ci:test
           code=000
           for i in $(seq 1 60); do
+            [ -s "$RUNNER_TEMP/data/web-tls/cert.pem" ] || { sleep 1; continue; }
             code=$(curl --cacert "$RUNNER_TEMP/data/web-tls/cert.pem" -s -o /dev/null -w '%{http_code}' https://127.0.0.1:8143/setup || true)
             [ "$code" = "200" ] && break
             sleep 1
@@ -78,7 +79,8 @@ jobs:
             echo "Dashboard accepted HTTP"
             exit 1
           fi
-          docker exec bw sh -c 'curl --cacert /app/data/rspamd-tls/cert.pem -fsS https://127.0.0.1:11333/ping'
+          docker exec bw curl --retry 30 --retry-connrefused --retry-delay 1 --max-time 5 \
+            --cacert /app/data/rspamd-tls/cert.pem -fsS https://127.0.0.1:11333/ping
           docker exec bw rspamadm configtest
           docker exec bw python3 -c "import pyzbar.pyzbar"
 

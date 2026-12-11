@@ -426,7 +426,7 @@ def _email_data(sender, subject, recipients, raw_headers, attachments, headers):
     }
 
 def scan_message(client, uid, msg_data, account, folder, email_id, uidvalidity=None, budget=None, preview=False,
-                 count_sender=False, done=None):
+                 count_sender=False, done=None, historical=False):
     """Score, enrich and evaluate one fetched message, then run its actions
     (preview: only work out what they would be). Returns (row, info): row
     holds everything enqueue_email takes, info is what _run_message reports
@@ -466,7 +466,9 @@ def scan_message(client, uid, msg_data, account, folder, email_id, uidvalidity=N
         "is_newsletter": is_newsletter,
     }
 
-    rspamd_result = spam.check_message(raw_message, email_id=email_id, sender=sender, recipients=recipients)
+    scan_only = historical or preview or config.DRYRUN or _shadow_everything(database.account_options(row["account_id"]))
+    rspamd_result = spam.check_message(raw_message, email_id=email_id, sender=sender, recipients=recipients,
+                                       scan_only=scan_only)
     if rspamd_result is None or rspamd_result.get("error") == "transient":
         # Keep the row pending; reprocess_pending_emails scores it later.
         logger.warning(
@@ -717,6 +719,7 @@ def _reprocess_one(client, current_uids, account, row, budget=None):
         result = spam.check_message(
             raw_message, email_id=email_id, sender=row["sender"] or "",
             recipients=[r for r in (row["recipients"] or "").split(",") if r],
+            scan_only=config.DRYRUN or _shadow_everything(database.account_options(account["id"])),
         )
         if result is None or result.get("error") == "transient":
             retry_count += 1

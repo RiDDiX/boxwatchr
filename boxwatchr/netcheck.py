@@ -117,6 +117,46 @@ def _dns_query(name, query_id):
     return header + qname + struct.pack(">HH", 1, 1)
 
 
+def dns_a_records(name, server=UNBOUND, timeout=2):
+    """Return (DNS response code, A records), or (None, set()) on a failed query."""
+    query_id = int.from_bytes(os.urandom(2), "big")
+    query = _dns_query(name, query_id)
+    addresses = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(server)
+            sock.send(query)
+            reply = sock.recv(4096)
+        reply_id, flags, questions, answers = struct.unpack_from(">HHHH", reply)
+        if (reply_id != query_id or not flags & 0x8000 or flags & 0x0200 or questions != 1
+                or reply[12:len(query)].lower() != query[12:].lower()):
+            return None, set()
+        offset = len(query)
+        for _ in range(answers):
+            while True:
+                size = reply[offset]
+                offset += 1
+                if size & 0xC0 == 0xC0:
+                    offset += 1
+                    break
+                if size == 0:
+                    break
+                if size > 63:
+                    return None, set()
+                offset += size
+            kind, record_class, _ttl, size = struct.unpack_from(">HHIH", reply, offset)
+            offset += 10
+            if offset + size > len(reply):
+                return None, set()
+            if (kind, record_class, size) == (1, 1, 4):
+                addresses.add(socket.inet_ntoa(reply[offset:offset + size]))
+            offset += size
+    except (OSError, struct.error, IndexError):
+        return None, set()
+    return flags & 0x000F, addresses
+
+
 def dns_works(name=DNS_PROBE_NAME, server=UNBOUND, timeout=5, attempts=3):
     """True when the resolver at server answers an A query for name with
     at least one record."""

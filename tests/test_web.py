@@ -644,7 +644,7 @@ class AccountSwitchTests(WebTestCase):
         for path in self.PAGES:
             html = self.c.get(path).get_data(as_text=True)
             self.assertEqual(html.count('action="/accounts/select/%s"' % A2), 1, path)
-            self.assertLess(html.index('class="app-topbar"'), html.index('action="/accounts/select/%s"' % A2), path)
+            self.assertLess(html.index('<header class="app-topbar'), html.index('action="/accounts/select/%s"' % A2), path)
             self.assertNotIn("badge", TITLE_RE.search(html).group(0), path)
             # Selected account: the menu uses the filled button.
             self.assertEqual(html.count("btn btn-sm btn-primary dropdown-toggle"), 1, path)
@@ -770,24 +770,87 @@ class RuleFormOperatorTests(WebTestCase):
 
 
 class BlocklistLabelTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        fetch = mock.patch.object(blocklists, "fetch", return_value=("bad.example\nspam.example\nbad.example", "new", None))
+        self.fetch = fetch.start()
+        self.addCleanup(fetch.stop)
+
     def test_kind_labels_and_license_note(self):
         database.add_blocklist_source("Links", "https://example.org/hosts.txt", "url_host")
         html = self.c.get("/blocklists").get_data(as_text=True)
         self.assertIn('<td class="small">sender domain</td>', html)
         self.assertIn('<td class="small">link host</td>', html)
         self.assertIn('<option value="url_host">Lists link hosts</option>', html)
-        self.assertIn("BW_BLOCKLIST_URL", html)
-        if database.get_blocklist_source("builtin-phishing-army") is not None:
-            self.assertIn("CC BY-NC 4.0", html)
+        self.assertIn("https://phishing.army/license/", html)
+        self.assertNotIn("Blackbook", html)
+        self.assertNotIn("Block List Project", html)
+        self.assertTrue(all(not row["enabled"] for row in database.get_blocklist_sources() if row["built_in"]))
 
     def test_add_link_host_feed(self):
         r = self.post("/blocklists/add", name="Links", url="https://example.org/hosts.txt", kind="url_host",
                       refresh_hours="6")
         self.assertEqual(r.status_code, 302)
-        self.assertIn("url_host", [s["kind"] for s in database.get_blocklist_sources()])
+        [row] = [s for s in database.get_blocklist_sources() if s["name"] == "Links"]
+        self.assertEqual((row["kind"], row["entry_count"], row["enabled"]), ("url_host", 2, 0))
+        self.assertIn("Found 2 usable entries", self.flashes())
+        self.assertEqual(database.get_enabled_blocklist_values("url_host"), [])
+        path = "/blocklists/apply"
+        desired = {"source_id": [row["id"]], "enabled": [row["id"]]}
+        self.assertEqual(self.post(path, **desired).status_code, 302)
+        self.assertEqual(self.post(path, **desired).status_code, 302)
+        self.assertEqual(database.get_enabled_blocklist_values("url_host"), ["bad.example", "spam.example"])
+        self.assertEqual(self.post(path, source_id=[row["id"]]).status_code, 302)
+        self.assertEqual(database.get_enabled_blocklist_values("url_host"), [])
+        self.assertEqual(database.count_entries(row["id"]), 2)
+        delete = "/blocklists/%s/delete" % row["id"]
+        self.assertEqual(self.post(delete).status_code, 302)
+        self.assertEqual(self.post(delete).status_code, 302)
+        self.assertIsNone(database.get_blocklist_source(row["id"]))
+        self.assertEqual(database.count_entries(row["id"]), 0)
+        self.assertEqual(database.get_jobs(), [])
         r = self.post("/blocklists/add", name="X", url="https://example.org/x.txt", kind="nope", refresh_hours="6")
         self.assertEqual(r.status_code, 400)
         self.assertIn("link hosts", r.get_data(as_text=True))
+        self.fetch.return_value = ("<html>bad format</html>", None, None)
+        r = self.post("/blocklists/add", name="X", url="https://example.org/x.txt", kind="sender", refresh_hours="6")
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(all(s["name"] != "X" for s in database.get_blocklist_sources()))
+
+    def test_batch_select_requires_a_key_and_preserves_unsubmitted_sources(self):
+        urlhaus, optional = "builtin-urlhaus", "builtin-sfs-toxic"
+        legacy = database.add_blocklist_source("Unsubmitted", "https://example.org/old.txt", "domain")
+        form = {"source_id": [urlhaus, optional], "enabled": [urlhaus, optional]}
+        self.assertEqual(self.post("/blocklists/apply", **form).status_code, 400)
+        self.assertFalse(database.get_blocklist_source(optional)["enabled"])
+        self.assertEqual(self.post("/settings/processing", hash_mb_key="test-key").status_code, 302)
+        row = database.get_blocklist_source(urlhaus)
+        self.assertEqual(row["last_status"], "pending verification")
+        status = self.c.get("/blocklists/status.json").get_json()["sources"]
+        self.assertEqual(next(s for s in status if s["id"] == urlhaus)["display_status"], "Pending successful download")
+        with mock.patch("boxwatchr.web.blocklists._in_background") as refresh:
+            self.assertEqual(self.post("/blocklists/apply", **form).status_code, 302)
+            self.assertEqual(self.post("/blocklists/apply", **form).status_code, 302)
+            refresh.assert_called_once_with(due=True)
+        for source_id in (urlhaus, optional, legacy):
+            self.assertTrue(database.get_blocklist_source(source_id)["enabled"])
+        self.assertTrue(blocklists.refresh_source(database.get_blocklist_source(urlhaus)))
+        self.assertEqual(database.get_blocklist_source(urlhaus)["last_status"], "ok")
+
+    def test_editing_feed_origin_requires_explicit_key_choice(self):
+        original = "https://example.org/keyed"
+        source_id = database.add_blocklist_source("Keyed", original, "domain", auth_key="saved-key")
+        path = "/blocklists/%s/auth" % source_id
+        moved = "https://example.org:8443/other"
+        for candidate in (moved, "https://example.net/other"):
+            self.assertEqual(self.post(path, url=candidate).status_code, 302)
+            self.assertIn("changing the feed host or port", self.flashes())
+            self.assertEqual(database.get_blocklist_source(source_id)["url"], original)
+        self.fetch.assert_not_called()
+        self.assertEqual(self.post(path, url=moved, clear_auth_key="1").status_code, 302)
+        self.fetch.assert_called_once_with(moved, None, None, {})
+        row = database.get_blocklist_source(source_id)
+        self.assertEqual((row["url"], row["auth_key"]), (moved, None))
 
     def test_feed_auth_key_is_encrypted_and_never_shown(self):
         r = self.post("/blocklists/add", name="Keyed", url="https://example.org/keyed.txt", kind="domain",
@@ -809,7 +872,7 @@ class BlocklistLabelTests(WebTestCase):
         self.assertEqual(crypto.decrypt_password(database.get_blocklist_source("builtin-urlhaus")["auth_key"]),
                          "abuse-secret-2")
         html = self.c.get("/blocklists").get_data(as_text=True)
-        self.assertIn("auth key set", html)
+        self.assertIn("saved, blank keeps it", html)
         for page in (html, self.c.get("/blocklists/status.json").get_data(as_text=True)):
             for secret in ("feed-secret-1", "abuse-secret-2", row["auth_key"]):
                 self.assertNotIn(secret, page)
@@ -821,17 +884,23 @@ class BlocklistLabelTests(WebTestCase):
     def test_feed_url_with_auth_key_placeholder(self):
         export = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt"
         self.assertEqual(database.get_blocklist_source("builtin-urlhaus")["url"], export)
-        self.assertIn("needs an auth key", self.c.get("/blocklists").get_data(as_text=True))
+        self.assertIn("Needs an auth key", self.c.get("/blocklists").get_data(as_text=True))
 
         path = "/blocklists/builtin-urlhaus/auth"
         recent = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv"
+        database.replace_blocklist_entries("builtin-urlhaus", ["lastgood.example"], support.now())
         with database._db() as conn:
             conn.execute("UPDATE blocklist_sources SET etag = 'e', last_error = 'HTTP status 410'"
                          " WHERE id = 'builtin-urlhaus'")
             conn.commit()
+        with mock.patch.object(blocklists, "fetch", return_value=("<html>error</html>", None, None)):
+            self.assertEqual(self.post(path, url=recent, auth_key="abuse-secret-3").status_code, 302)
+        row = database.get_blocklist_source("builtin-urlhaus")
+        self.assertEqual((row["url"], row["etag"], row["entry_count"], row["auth_key"]), (export, "e", 1, None))
+        self.assertIn("previous source is still configured", self.flashes())
         self.assertEqual(self.post(path, url=recent, auth_key="abuse-secret-3").status_code, 302)
         row = database.get_blocklist_source("builtin-urlhaus")
-        self.assertEqual((row["url"], row["etag"], row["last_error"]), (recent, None, None))
+        self.assertEqual((row["url"], row["etag"], row["entry_count"], row["last_error"]), (recent, "new", 2, None))
         for bad in ("ftp://example.org/x", "https://example.org/" + "x" * 2048,
                     database.get_blocklist_source("builtin-disposable")["url"]):
             self.post(path, url=bad)
@@ -840,7 +909,7 @@ class BlocklistLabelTests(WebTestCase):
         html = self.c.get("/blocklists").get_data(as_text=True)
         self.assertIn("exports/{auth_key}/recent.csv", html)
         self.assertNotIn("abuse-secret-3", html)
-        self.assertNotIn("needs an auth key", html.split("builtin-urlhaus/auth")[1].split("</tr>")[0])
+        self.assertNotIn("Needs an auth key", html.split("builtin-urlhaus/auth")[1].split("</tr>")[0])
 
 
 def _rules(*actions_list):
@@ -970,6 +1039,7 @@ class PresetRouteTests(WebTestCase):
         self.assertEqual(self.post("/presets/recommended", account_id=A1).status_code, 302)
         expected = {p["id"] for p in presets.BUILT_IN_PRESETS if p["risk"] == "low"}
         expected |= {"dangerous-attachments", "auth-dmarc"}
+        expected.discard("malware-av")  # no scanner configured
         self.assertEqual(self.enabled(), expected)
         self.assertNotIn("newsletters", self.enabled())
         self.assertEqual(self.enabled(A2), set())
@@ -977,6 +1047,31 @@ class PresetRouteTests(WebTestCase):
         self.assertTrue(names and all(n.startswith("[Preset] ") for n in names), names)
         self.post("/presets/recommended", account_id=A1)
         self.assertIn("already enabled", self.flashes("/presets"))
+
+    def test_explicit_enable_is_idempotent(self):
+        for _ in range(2):
+            self.post("/presets/phishing/toggle", account_id=A1, enabled="1")
+        self.assertIn("phishing", self.enabled())
+        ids = [r["id"] for r in database.get_rules(A1)]
+        self.post("/presets/phishing/toggle", account_id=A1, enabled="1")
+        self.assertEqual(ids, [r["id"] for r in database.get_rules(A1)])
+        for _ in range(2):
+            self.post("/presets/phishing/toggle", account_id=A1, enabled="0")
+        self.assertEqual(database.get_rules(A1), [])
+        self.assertNotIn("phishing", self.enabled())
+
+    def test_bulk_preset_failure_rolls_back_state_and_rules(self):
+        sync = database._sync_preset_rules
+        def fail_second(conn, account_id, preset, *args):
+            if preset["id"] == "phishing":
+                raise RuntimeError("rule rebuild interrupted")
+            return sync(conn, account_id, preset, *args)
+
+        with mock.patch.object(database, "_sync_preset_rules", side_effect=fail_second), self.assertRaises(RuntimeError):
+            database.apply_account_presets(A1, ["auth-dmarc", "phishing"],
+                                           presets.account_context(database.get_account(A1)), enabled=True)
+        self.assertEqual(self.enabled(), set())
+        self.assertEqual(database.get_rules(A1), [])
 
     def test_toggle_and_destination(self):
         database.set_config("create_missing_folders", "false")
@@ -1327,15 +1422,51 @@ class ShellTests(WebTestCase):
     def test_sidebar_entries_and_active_item(self):
         html = self.c.get("/dashboard").get_data(as_text=True)
         for href in ("/dashboard", "/activity", "/emails", "/quarantine", "/newsletters", "/senders", "/training",
-                     "/rescan", "/rules", "/presets", "/lists", "/blocklists", "/rspamd", "/campaigns", "/accounts",
+                     "/rescan", "/rules", "/lists", "/blocklists", "/rspamd", "/campaigns", "/accounts",
                      "/settings/general", "/logs", "/settings/about"):
             self.assertIn('href="%s" class="side-link' % href, html, href)
         self.assertIn('<a href="/dashboard" class="side-link active" aria-current="page">', html)
         for path, href in (("/settings/about", "/settings/about"), ("/settings/security", "/settings/general"),
                            ("/config", "/settings/general"), ("/emails/x", "/emails"), ("/", "/dashboard"),
-                           ("/blocklists/status.json", "/blocklists"), ("/nowhere", None)):
+                           ("/blocklists/status.json", "/blocklists"), ("/presets", "/rules"), ("/nowhere", None)):
             item = web_app.nav_item_for(path)
             self.assertEqual(item["href"] if item else None, href, path)
+
+    def test_protection_navigation_and_scope(self):
+        self.select(A1)
+        expected = (
+            ("/blocklists", "Global catalog"),
+            ("/lists", "Account · One"),
+            ("/rules", "Account · One"),
+            ("/presets", "Account · One"),
+            ("/presets/new", "Global preset definition"),
+            ("/presets/phishing", "Global preset definition"),
+            ("/presets/phishing/edit", "Global preset definition"),
+            ("/presets/phishing/actions", "Account · One"),
+        )
+        for path, scope in expected:
+            html = self.c.get(path).get_data(as_text=True)
+            self.assertIn('aria-label="Protection"', html, path)
+            self.assertIn(scope, html, path)
+            self.assertIn('href="/rescan#historical-preview"', html, path)
+        self.assertIn('aria-label="Rule setup"', html)
+        self.assertIn('href="/presets" aria-current="location"', html)
+
+    def test_historical_preview_is_separate_from_apply(self):
+        self.select(A1)
+        database.set_config("retro_scan_days", "7")
+        config.reload()
+        html = self.c.get("/rescan").get_data(as_text=True)
+        self.assertIn('id="historical-preview"', html)
+        self.assertRegex(html, r'name="mode" value="dry_run"[^>]*>Preview rescan')
+        self.assertRegex(html, r'name="mode" value="apply"[^>]*data-confirm="[^"]+"[^>]*>Apply rescan')
+        self.assertIn("Apply retro-scan", html)
+
+        database.set_config("dry_run", "true")
+        config.reload()
+        html = self.c.get("/rescan").get_data(as_text=True)
+        self.assertRegex(html, r'name="mode" value="apply"[^>]* disabled>Apply rescan')
+        self.assertNotIn('action="/rescan/retro"', html)
 
     def test_top_bar_pills_toasts_and_theme(self):
         html = self.c.get("/dashboard").get_data(as_text=True)
@@ -1361,8 +1492,8 @@ class ShellTests(WebTestCase):
             html = self.c.get("/dashboard").get_data(as_text=True)
         finally:
             watchers.status = lambda: []
-        self.assertIn('<li title="idle"><span class="status-dot ok"></span><span>One</span></li>', html)
-        self.assertIn('<li title="disabled"><span class="status-dot off"></span><span>Two</span></li>', html)
+        self.assertRegex(html, r'<li title="idle"><span class="status-dot ok"[^>]*></span><span>One.*?\(idle\)')
+        self.assertRegex(html, r'<li title="disabled"><span class="status-dot off"[^>]*></span><span>Two.*?\(disabled\)')
 
     def test_scripts_are_files(self):
         # CSP script-src 'self': every <script> loads a file.

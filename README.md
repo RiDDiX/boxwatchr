@@ -33,7 +33,7 @@ Think of it like email filters on steroids, with a spam engine backing up every 
 - 17 built-in preset packs (authentication failures, phishing, spoofing, dangerous attachments, malware, scams, newsletters and more) with risk levels and a recommended set, switched on per account
 - Per-account allow and block lists, and shared blocklist feeds of disposable and abusive sender domains and of phishing and malware link hosts
 - A quarantine with release, undo and a safe preview, an audit trail that explains every decision, and a move limit per run
-- Rescans of whole folders (dry run first), retro-scans after feed updates, and campaign search across all accounts
+- Rescans of whole folders (dry run first), explicit historical rescans after feed updates, and campaign search across all accounts
 - Newsletter overview with one-click unsubscribe and cleanup, sender history, and trusted contacts from your Sent folder or a CardDAV address book
 - Notifications to webhooks, ntfy, Telegram, Matrix and e-mail, with daily or weekly digests
 - An rspamd page for thresholds, Bayes autolearn, DNS blocklists, antivirus scanners and your own rspamd config files, with a config test before anything is applied
@@ -612,7 +612,7 @@ The risk badge says how likely a pack is to catch mail you wanted:
 - **medium**: now and then. Watch the spam folder for a while after switching one on.
 - **high**: often, so the pack only flags.
 
-**Enable recommended set** switches on every low-risk pack plus Executable and script attachments and DMARC failure for the selected account. The Newsletters pack is never switched on for you.
+**Enable recommended set** lists the available packs for the selected account. It enables low-risk packs plus Executable and script attachments and DMARC failure when their requirements are met. The page lists any skipped prerequisites, including an unconfigured antivirus scanner. The Newsletters pack is never switched on for you.
 
 ### Placeholders
 
@@ -661,27 +661,23 @@ The **Feeds** page (`/blocklists`, called Blocklists before 2.4.0) manages feeds
 - **sender address**: whole sender addresses.
 - **link host**: host names that show up in links in the message body (phishing and malware sites). These only go to rspamd, see below; the rule list fields don't use them.
 
-Nine feeds are built in:
+New installations start with all optional feed subscriptions off. The catalog offers these choices:
 
-| Feed | Kind | Default |
+| Feed | Match | When to use it |
 |---|---|---|
-| Disposable email domains (disposable-email-domains) | sender domain | on |
-| StopForumSpam toxic domains | sender domain | on |
-| Burner email providers (wesbos) | sender domain | off |
-| Disposable email domains, extended (disposable/disposable-email-domains) | sender domain | off |
-| Blackbook malware domains (stamparm) | sender domain | on |
-| Block List Project scam domains | sender domain | off |
-| URLhaus malware link hosts (abuse.ch) | link host | on, refreshed every 6 hours |
-| Phishing Army link hosts | link host | off |
-| ThreatFox malware link hosts (abuse.ch) | link host | off |
+| URLhaus | Link host | Recommended for links to malware, after a successful download with your abuse.ch key. |
+| ThreatFox | Link host | Optional malware indicators. Requires an abuse.ch key. |
+| Phishing Army | Link host | Optional phishing domains. Check the [provider and upstream usage terms](https://phishing.army/license/). |
+| Disposable email domains, Burner email providers, extended disposable domains | Sender domain | Optional signals for mailboxes whose policy covers temporary email providers. |
+| StopForumSpam toxic domains | Sender domain | Optional forum-abuse signal. Review matches before enabling account rules. |
 
-The Phishing Army list is licensed CC BY-NC 4.0: free for non-commercial use only. Switch it on only if your use of boxwatchr is non-commercial.
+Upgrades preserve your feed selections. Existing Blackbook and Block List Project Scam subscriptions appear as archived because the source repositories are read-only. You can disable them in the catalog.
 
-abuse.ch (URLhaus, ThreatFox) retired its keyless downloads: the old `https://urlhaus.abuse.ch/downloads/hostfile/` and `https://threatfox.abuse.ch/downloads/hostfile/` answer 410 Gone. The exports that replaced them take the key in the URL path, `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt` and the same under `threatfox-api.abuse.ch`; get a key with a free abuse.ch account. boxwatchr puts the feed's key where a URL says `{auth_key}`, and 2.5.1 rewrites the two built-in URLs to these exports. Until a key is entered, both built-ins show "needs an auth key" and fail with that message instead of downloading.
+Choose the feeds to use for future scans, then apply the selection. The catalog applies globally. Moving or learning from a match depends on each account's rules. To review past messages, choose an account and run a preview on the Rescan page. A feed update does not enqueue a historical rescan.
 
 Each feed, built-in ones included, takes an optional auth key under **Auth key** below its URL, and a feed you add can get one right away. The URL can be changed there too, for another export file of the same feed. The key is also sent as a header, `Auth-Key` unless you change the name. Keys are stored encrypted, never shown again, masked as `***` in feed errors, and only sent as a header to the feed's own host, not to one a redirect points at. An abuse.ch feed without its own key uses the abuse.ch Auth-Key under **Settings > Processing**.
 
-Built-in feeds can be switched off but not deleted. You can add your own feed by URL. Tell boxwatchr which kind it is and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
+Built-in feeds can be switched off but not deleted. To add a custom feed, enter its URL and preview the parsed entry count. It is saved disabled until you apply the selection. Tell boxwatchr which kind it is and how often to download it (1 to 168 hours, 24 by default). Feeds are read line by line, and each line can be in any of these forms:
 
 | Form | Example |
 |---|---|
@@ -702,8 +698,8 @@ Feeds reach your mail in two ways:
 
   | Symbol | Matches | Score |
   |---|---|---|
-  | `BW_BLOCKLIST_DOMAIN` | Envelope sender domain | 8.0 |
-  | `BW_BLOCKLIST_FROM_HDR` | Domain in the `From` header | 6.0 |
+  | `BW_BLOCKLIST_DOMAIN` | Envelope or message sender domain, counted once | 8.0 |
+  | `BW_BLOCKLIST_FROM_HDR` | Domain in the `From` header, available to existing rules | 0.0 |
   | `BW_BLOCKLIST_SENDER` | Envelope sender address | 8.0 |
   | `BW_BLOCKLIST_URL` | Host of a link in the message (link host feeds) | 6.0 |
 
@@ -788,7 +784,7 @@ DNS blocklists need a recursive resolver: most of them refuse queries that come 
 
 The spam engine gets smarter when you train it. You can train it by adding a `learn_spam` or `learn_ham` action to a rule, and every email that matches that rule automatically gets submitted for training. To train on a lot of mail at once, use the [Training page](#training).
 
-rspamd only starts using the Bayes filter after it has learned at least 200 spam and 200 ham messages.
+New installations start with supervised training. Subsequent upgrades preserve the selected learning mode. Preview and retrospective scans can use the existing classifier without autolearning from its verdict. Explicitly applying a rule with a training action still trains on the matching message. The default Bayesian classifier needs 200 labeled spam and 200 labeled ham messages. Start with representative mail you have reviewed. The Rspamd page shows class counts so you can see which class still needs examples.
 
 Bayesian data is stored on your server at `data/redis/` and persists across container restarts. Redis writes it to disk within 60 seconds of any change. Redis is capped at 256 MB and set to refuse new writes when it's full instead of quietly evicting old training data.
 
@@ -902,7 +898,7 @@ The **rspamd** page lets you tune rspamd without editing files by hand.
 
 - Action thresholds: reject, add header and greylist scores. Add header has to be lower than reject, greylist can't be higher than add header.
 - Bayes: `min_learns` (how many messages of each class rspamd needs before Bayes counts), autolearn on or off, the autolearn spam and ham thresholds, and whether to keep spam and ham learns balanced.
-- DNS blocklists: untick a list to switch it off.
+- DNS blocklists: choose the lists to use. The optional Spamhaus public DBL requires an eligible deployment and a working resolver. Boxwatchr checks both a listed test domain and a negative control before enabling the public zone. Review the [provider access terms](https://www.spamhaus.org/blocklists/dnsbl-fair-use-policy/) when choosing this option.
 - Antivirus and content scanners: ClamAV, oletools, ICAP, Kaspersky Scan Engine, VirusTotal and MetaDefender. See [Antivirus and content scanners](#antivirus-and-content-scanners).
 
 **Files in local.d** lists the `.conf` and `.inc` files in `config/rspamd/local.d/` and lets you create, edit and delete your own, up to 64 KB each. The files boxwatchr writes itself (`actions.conf`, `classifier-bayes.conf`, `rbl.conf`, `antivirus.conf`, `external_services.conf` and `multimap.conf`) can only be changed through the settings above. Custom files run with rspamd's privileges, so content with `.include`, `lua_script` or `rspamd_config` is refused; put Lua into the image instead if you really need it.
@@ -1014,7 +1010,7 @@ These run as background jobs: two at a time, never two for the same account, eac
 
 A dry-run rescan first, then the same rescan with Apply, is the safe way to clean up an old mailbox with new rules. In dry run (the global switch) Apply isn't offered.
 
-**Retro-scan** re-checks the mail boxwatchr already processed in the account's watched folder over the last few days (**Retro-scan window**, 7 by default, under **Settings > Processing**; `retro_scan_days`, 0 turns it off) against the current feeds, rules and detection checks, and applies what matches now. It runs on its own for every enabled account after a blocklist feed download changed the feed's entries (checked once a minute; a "not modified" answer or the same entries again don't count, and an account that already has one waiting gets no second), and with the **Retro-scan N day(s)** button for the selected account. Spam that slipped through yesterday because its domain only reached the feed today gets caught this way.
+**Retro-scan** re-checks mail already processed in the selected account's watched folder over the configured **Retro-scan window** (7 days by default). Start historical scans on the **Rescan** page. Feed changes alone never schedule them. On upgrade, unfinished legacy retro-scans are cancelled because older jobs did not record whether an operator or a feed started them. Review the job history before starting a replacement.
 
 **Campaigns** searches the recorded mail of every account for one sender address, sender domain (subdomains included), link host, attachment SHA-256 or subject text, and lists up to 500 matches with their account and folder. **Quarantine all** (type `QUARANTINE` to confirm) moves every listed match that isn't quarantined yet to its account's spam folder, as a job, within each account's moves per run. Mail you released, reported as not spam or moved back yourself stays where it is. Link hosts and attachment hashes are recorded from 2.4.0 on, so older mail is only found by sender and subject.
 

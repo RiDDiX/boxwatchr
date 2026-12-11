@@ -38,6 +38,9 @@ backend = "redis";
 new_schema = true;
 min_tokens = 11;
 min_learns = 200;
+EOF
+    if [ "$2" = "user" ] && [ "$(cat /app/data/.rspamd-install 2>/dev/null)" = "legacy" ]; then
+        cat >> "$dir/classifier-bayes.conf" << 'EOF'
 autolearn {
     spam_threshold = 6.0;
     ham_threshold = -0.5;
@@ -45,6 +48,9 @@ autolearn {
     min_balance = 0.9;
 }
 EOF
+    else
+        printf 'autolearn = false;\n' >> "$dir/classifier-bayes.conf"
+    fi
 
     if [ "$2" = "user" ]; then
         for f in "$USER_LOCAL_D"/*.conf "$USER_LOCAL_D"/*.inc; do
@@ -53,6 +59,19 @@ EOF
             fi
         done
     fi
+    # Rspamd 4's no_stat request flag only suppresses scan counters. Keep
+    # classification available and deny learning in the classifier instead.
+    bayes="$dir/classifier-bayes.conf"
+    if ! grep -Eq '(^|[;[:space:]])learn_condition[[:space:]]*=' "$bayes"; then
+        cat >> "$bayes" << 'EOF'
+
+learn_condition = "return require('lua_bayes_learn').can_learn";
+EOF
+    fi
+    cat >> "$bayes" << 'EOF'
+
+learn_condition = "return function(task) return not task:get_request_header('Boxwatchr-Scan-Only') end";
+EOF
     cp /usr/share/boxwatchr/rspamd-local.d/worker-*.inc "$dir"/
 
     case "$RSPAMD_UI_EXPOSE" in
@@ -90,12 +109,16 @@ EOF
 # supervisord starts rspamd through here so every (re)start picks up the
 # current files in /app/config/rspamd/local.d.
 if [ "$1" = "rspamd" ]; then
+    rm -f /run/boxwatchr/rspamd-state.json
     build_rspamd_local_d /etc/rspamd/local.d user
+    fallback=false
     if ! out=$(rspamadm configtest 2>&1); then
         echo "$out" >&2
         echo "ERROR: rspamd config check failed with the files from $USER_LOCAL_D. Starting rspamd without them until the file is fixed." >&2
         build_rspamd_local_d /etc/rspamd/local.d
+        fallback=true
     fi
+    python3 -c 'import sys; from boxwatchr.rspamd_admin import prepare_runtime; prepare_runtime(sys.argv[1] == "true")' "$fallback"
     exec /usr/bin/rspamd -f -u _rspamd -g _rspamd
 fi
 
@@ -152,7 +175,7 @@ fi
 # Everything below runs as root and changes owners and modes, so none of
 # these may point somewhere else.
 for path in /app/config/rspamd /app/config/rspamd/local.d /app/config/rspamd/maps \
-            /app/data/redis /app/data/rspamd-ui-password; do
+            /app/data/redis /app/data/rspamd-ui-password /app/data/.rspamd-install; do
     if [ -L "$path" ]; then
         echo "ERROR: $path is a symbolic link. Replace it with a real directory or file."
         exit 1
@@ -167,6 +190,17 @@ if ! touch /app/data/.preflight 2>/dev/null; then
     exit 1
 fi
 rm -f /app/data/.preflight
+
+if [ ! -e /app/data/.rspamd-install ]; then
+    defaults=supervised
+    if [ -e /app/data/boxwatchr.db ] || [ -e /app/data/redis/dump.rdb ]; then
+        defaults=legacy
+    fi
+    install_tmp=$(mktemp /app/data/.rspamd-install.XXXXXX)
+    printf '%s\n' "$defaults" > "$install_tmp"
+    chmod 0644 "$install_tmp"
+    mv -f "$install_tmp" /app/data/.rspamd-install
+fi
 
 group=$(getent group "$PGID" | cut -d: -f1)
 if [ -z "$group" ]; then

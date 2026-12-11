@@ -100,8 +100,8 @@ class MigrationTests(unittest.TestCase):
 
         fresh = schema_of(fresh_path)
         migrated = schema_of(migrated_path)
-        self.assertEqual(fresh[3], 11)
-        self.assertEqual(migrated[3], 11)
+        self.assertEqual(fresh[3], 12)
+        self.assertEqual(migrated[3], 12)
         self.assertEqual(fresh[0], migrated[0])
         self.assertEqual(fresh[1], migrated[1])
         self.assertEqual(fresh[2], migrated[2])
@@ -182,9 +182,8 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(seeded, builtin_rows(migrated_path))
         self.assertEqual({r[0] for r in seeded}, {
             "builtin-disposable", "builtin-sfs-toxic", "builtin-burner", "builtin-disposable-extended",
-            "builtin-blackbook", "builtin-blp-scam", "builtin-urlhaus", "builtin-phishing-army", "builtin-threatfox"})
-        self.assertEqual({r[0] for r in seeded if r[5]}, {
-            "builtin-disposable", "builtin-sfs-toxic", "builtin-blackbook", "builtin-urlhaus"})
+            "builtin-urlhaus", "builtin-phishing-army", "builtin-threatfox"})
+        self.assertFalse(any(r[5] for r in seeded))
         self.assertEqual({(r[0], r[6]) for r in seeded if r[3] == "url_host"}, {
             ("builtin-urlhaus", 6), ("builtin-phishing-army", 24), ("builtin-threatfox", 24)})
 
@@ -207,7 +206,7 @@ class MigrationTests(unittest.TestCase):
                 database._migrate_v5_to_v6(conn)
         row = database.get_blocklist_source("builtin-disposable")
         self.assertEqual(row["enabled"], 0)
-        self.assertEqual(len(database.get_blocklist_sources()), 9)
+        self.assertEqual(len(database.get_blocklist_sources()), 7)
 
     def test_v10_adds_feed_auth_columns(self):
         support.fresh_db()
@@ -242,6 +241,37 @@ class MigrationTests(unittest.TestCase):
                          ("https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt", None, None))
         row = database.get_blocklist_source("builtin-threatfox")
         self.assertEqual((row["url"], row["last_error"]), ("https://example.org/own.txt", "x"))
+
+    def test_v12_keeps_feed_choices_and_stops_pending_legacy_retro_scans(self):
+        support.fresh_db()
+        with database._db() as conn:
+            conn.execute("PRAGMA user_version = 11")
+            conn.execute("INSERT INTO blocklist_sources (id, name, url, kind, enabled, built_in)"
+                         " VALUES ('builtin-blackbook', 'Blackbook', 'https://example.org/legacy', 'domain', 1, 1)")
+            conn.commit()
+        database.set_blocklist_source_enabled("builtin-disposable", True)
+        database.replace_blocklist_entries("builtin-blackbook", ["legacy.example"], support.now())
+        queued = database.insert_job("retro_scan", "acct", {"mode": "apply"})
+        running = database.insert_job("retro_scan", "acct", {"mode": "apply"})
+        completed = database.insert_job("retro_scan", "acct", {"mode": "apply"})
+        manual = database.insert_job("rescan", "acct", {"mode": "apply"})
+        database.update_job(running, status="running")
+        database.update_job(completed, status="done")
+
+        database.initialize()
+        self.assertTrue(database.get_blocklist_source("builtin-disposable")["enabled"])
+        self.assertTrue(database.get_blocklist_source("builtin-blackbook")["enabled"])
+        self.assertEqual(database.get_enabled_blocklist_values("domain"), ["legacy.example"])
+        database.requeue_interrupted_jobs()
+        for job_id in (queued, running):
+            job = database.get_job(job_id)
+            self.assertEqual(job["status"], "cancelled")
+            self.assertIn("Start a new retro-scan", job["error"])
+        self.assertEqual(database.get_job(completed)["status"], "done")
+        self.assertEqual(database.get_job(manual)["status"], "queued")
+        explicit = database.insert_job("retro_scan", "acct", {"mode": "apply"})
+        database.initialize()
+        self.assertEqual(database.get_job(explicit)["status"], "queued")
 
     def test_v8_takes_link_host_feeds_and_keeps_entries(self):
         support.fresh_db()

@@ -565,11 +565,11 @@ def refresh_builtins():
 
 def resync_account(account_id, account_ctx=None):
     """Re-sync every preset that is on for one account. Returns the skip messages."""
-    skipped = []
-    for row in database.get_account_presets(account_id):
-        if row["ap_enabled"]:
-            skipped += database.sync_preset_rules(account_id, row, True, row["actions_override"], account_ctx)
-    return skipped
+    selected = [row["id"] for row in database.get_account_presets(account_id) if row["ap_enabled"]]
+    if not selected:
+        return []
+    ctx = account_ctx or account_context(database.get_account(account_id))
+    return database.apply_account_presets(account_id, selected, ctx)
 
 
 def check_spam_folder(account, client, folder_names):

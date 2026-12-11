@@ -3,15 +3,11 @@
 /* ---------------- Login ---------------- */
 
 .login-page {
-    min-height: 100vh;
+    min-height: 100dvh;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 1rem;
-    background:
-        radial-gradient(900px 500px at 15% -10%, var(--bw-accent-soft), transparent 60%),
-        radial-gradient(700px 400px at 110% 110%, color-mix(in srgb, var(--bw-violet) 10%, transparent), transparent 60%),
-        var(--bw-bg);
 }
 
 .login-box {
@@ -24,8 +20,14 @@
 }
 
 .login-header {
-    padding: 1.75rem 1.75rem 0.25rem;
-    text-align: center;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1rem;
+    margin-bottom: 0.75rem;
+    border: 1px solid var(--bw-glass-border);
+    border-radius: var(--radius);
 }
 
 .login-brand {

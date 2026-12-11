@@ -75,7 +75,7 @@
 /* ---------------- Tables ---------------- */
 
 .table {
-    --bs-table-bg: transparent;
+    --bs-table-bg: var(--bw-surface);
     --bs-table-color: var(--bw-text);
     --bs-table-border-color: var(--bw-border);
     --bs-table-striped-bg: transparent;
@@ -175,6 +175,11 @@ th {
 .text-bg-info { background-color: var(--bw-info-soft) !important; color: var(--bw-info-text) !important; }
 .text-bg-secondary { background-color: var(--bw-surface-3) !important; color: var(--bw-text-muted) !important; }
 .text-bg-violet { background-color: color-mix(in srgb, var(--bw-violet) 16%, transparent) !important; color: var(--bw-violet) !important; }
+.text-secondary { color: var(--bw-text-muted) !important; }
+.text-success { color: var(--bw-success-text) !important; }
+.text-warning { color: var(--bw-warning-text) !important; }
+.text-danger { color: var(--bw-danger-text) !important; }
+.text-info { color: var(--bw-info-text) !important; }
 
 .account-badge {
     background-color: var(--c-primary);
@@ -230,8 +235,10 @@ th {
     --bs-btn-active-border-color: var(--bw-accent-hover);
     --bs-btn-disabled-bg: var(--bw-accent);
     --bs-btn-disabled-border-color: var(--bw-accent);
-    --bs-btn-color: #fff;
-    --bs-btn-hover-color: #fff;
+    --bs-btn-color: var(--bw-on-accent);
+    --bs-btn-hover-color: var(--bw-on-accent);
+    --bs-btn-active-color: var(--bw-on-accent);
+    --bs-btn-disabled-color: var(--bw-on-accent);
 }
 
 .btn-outline-primary {
@@ -327,7 +334,7 @@ th {
 }
 
 .form-control, .form-select {
-    --bs-border-color: var(--bw-border-strong);
+    --bs-border-color: var(--bw-control-border);
     background-color: var(--bw-surface);
     color: var(--bw-text);
     font-size: var(--fz-base);
@@ -347,12 +354,12 @@ th {
 
 .form-check-input {
     --bs-form-check-bg: var(--bw-surface);
-    border-color: var(--bw-border-strong);
+    border-color: var(--bw-control-border);
 }
 
 .form-check-input:checked {
-    background-color: var(--bw-accent);
-    border-color: var(--bw-accent);
+    background-color: var(--bw-selection);
+    border-color: var(--bw-selection);
 }
 
 .dropdown-menu {
@@ -422,6 +429,52 @@ kbd {
     --bs-pagination-disabled-border-color: var(--bw-border);
     --bs-pagination-active-bg: var(--bw-accent);
     --bs-pagination-active-border-color: var(--bw-accent);
+    --bs-pagination-active-color: var(--bw-on-accent);
+}
+
+.protection-tabs {
+    width: fit-content;
+    padding: 0.3rem;
+    border: 1px solid var(--bw-border);
+    border-radius: var(--radius);
+    background-color: var(--bw-surface);
+}
+
+.protection-tabs .nav-link {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
+}
+
+.protection-tabs .active {
+    font-weight: 650;
+}
+
+.protection-context {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    margin-bottom: 1rem;
+}
+
+.scope-badge {
+    background-color: var(--bw-surface-2);
+    border: 1px solid var(--bw-border-strong);
+    color: var(--bw-text);
+    max-width: 100%;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.nav-underline {
+    --bs-nav-link-color: var(--bw-text-muted);
+    --bs-nav-link-hover-color: var(--bw-text);
+    --bs-nav-underline-link-active-color: var(--bw-text);
 }
 
 .progress {
@@ -847,4 +900,10 @@ details.card > summary::after {
 
 details.card[open] > summary::after {
     transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    details.card > summary::after {
+        transition: none;
+    }
 }

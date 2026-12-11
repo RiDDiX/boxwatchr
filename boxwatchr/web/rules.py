@@ -5,7 +5,7 @@ from boxwatchr import config, rules as _rules_engine
 from boxwatchr.rules import validate_rule
 from boxwatchr.database import (
     db_connection, get_rules, get_rule, update_rule, delete_rule, move_rule_up, move_rule_down, insert_rule,
-    get_account, get_account_presets, get_presets, set_account_preset,
+    get_account, get_presets,
 )
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, resolve_account_id, _select_account_first, account_chooser, check_form_account,
@@ -145,16 +145,10 @@ def rule_delete(rule_id):
     rule_name = row["name"]
     try:
         delete_rule(rule_id, account_id)
-        if row["preset_id"]:
-            # Otherwise the preset stays "active" with no rule behind it and
-            # the next preset sync would silently bring the rule back.
-            override = next(
-                (ap["actions_override"] for ap in get_account_presets(account_id) if ap["id"] == row["preset_id"]),
-                None,
-            )
-            set_account_preset(account_id, row["preset_id"], False, override)
         _rules_engine.load_rules(account_id)
         logger.info("User deleted rule '%s'", rule_name)
+    except ValueError as exc:
+        flash(str(exc), "warning")
     except Exception as e:
         logger.error("Failed to delete rule '%s': %s", rule_name, e)
         flash("Could not delete rule '%s'. Check the logs." % rule_name, "danger")

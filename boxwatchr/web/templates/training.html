@@ -6,12 +6,11 @@
 {% block content %}
 
 <p class="text-secondary small mb-4">
-    Pick a folder on each account and submit every message in it to rspamd as
-    spam or ham. Useful when you sort spam by hand into a Spam or
-    Spamverdacht folder. The job runs in the background; the table below
-    refreshes itself. When rspamd turns a message down, the reason it gave
-    for the most recent one is shown under the progress, for example
-    "too few tokens" for very short messages.
+    Train Bayes with folders containing mail you have reviewed as spam or ham.
+    Use both classes so the classifier can start scoring. The
+    <a href="/rspamd">rspamd status</a> shows the effective threshold and learns
+    for each class. The job runs in the background and shows the latest
+    reason if rspamd turns a message down.
 </p>
 
 {% if all_accounts|length > 1 and not selected_account_id %}

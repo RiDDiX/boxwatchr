@@ -9,6 +9,21 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-11
+
+### Added
+
+- A responsive glass-style dashboard shell and a Protection area for the global feed catalog, account lists and rules.
+- A feed selection workflow with custom feed previews, provider requirements and separate historical review.
+- Rspamd protection diagnostics for Spamhaus DBL access and Bayesian training readiness.
+
+### Changed
+
+- Fresh installations start with optional feeds off. Upgrades keep previous subscriptions, including archived sources. Feed updates no longer launch historical mail jobs. Unfinished legacy retro-scan jobs are cancelled on upgrade because older versions did not record who requested them.
+- Matching the same sender domain in both the envelope and the From header contributes its score once. The historical header symbol remains available to account rules.
+- Fresh installations use supervised Bayes training. Preview and retrospective classification suppress automatic learning. The status panel reports the effective running configuration.
+- Recommended presets respect account prerequisites. Selections, generated rules and action overrides are saved together.
+
 ## [3.0.0] - 2026-12-11
 
 ### Added

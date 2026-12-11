@@ -6,7 +6,7 @@ from datetime import datetime
 from unittest import mock
 
 import support
-from boxwatchr import audit, config, database, detect, health, imap, reports, rules, spam, watchers
+from boxwatchr import audit, config, database, detect, health, imap, reports, rescan, rules, spam, watchers
 from imapclient.response_types import Address, Envelope
 
 import main
@@ -115,6 +115,7 @@ class PipelineTestCase(unittest.TestCase):
         self._baseline = config.BASELINE_NEW_ACCOUNTS
         config.DRYRUN = False
         self.rspamd_calls = 0
+        self.rspamd_scan_only = []
         self.set_rspamd(OK_RESULT)
         rules._rules["acct"] = []
 
@@ -128,9 +129,10 @@ class PipelineTestCase(unittest.TestCase):
             rules._missing_destinations.clear()
 
     def set_rspamd(self, result):
-        def fake(raw, email_id=None, sender=None, recipients=None):
+        def fake(raw, email_id=None, sender=None, recipients=None, *, scan_only=False):
             self.rspamd_calls += 1
             self.rspamd_envelope = (sender, recipients)
+            self.rspamd_scan_only.append(scan_only)
             return result
         spam.check_message = fake
 
@@ -147,6 +149,27 @@ class PipelineTestCase(unittest.TestCase):
 
 
 class ProcessEmailTests(PipelineTestCase):
+    def test_scans_and_explicit_learning_use_the_processing_mode(self):
+        self.add_rule([{"type": "learn_spam"}])
+        client = FakeClient(uids=[10])
+        data = make_message(10)[10]
+        with mock.patch.object(spam, "learn_spam", return_value="learned") as learn:
+            main.scan_message(client, 10, data, ACCOUNT, "INBOX", "live-mail")
+            learn.assert_called_once()
+            learn.reset_mock()
+            main.scan_message(client, 10, data, ACCOUNT, "INBOX", "preview-mail", preview=True)
+            learn.assert_not_called()
+            main.scan_message(client, 10, data, ACCOUNT, "INBOX", "historical-mail", historical=True)
+            learn.assert_called_once()
+            learn.reset_mock()
+            config.DRYRUN = True
+            main.scan_message(client, 10, data, ACCOUNT, "INBOX", "dry-run-mail")
+            config.DRYRUN = False
+            database.set_config("shadow_mode_global", "true")
+            main.scan_message(client, 10, data, ACCOUNT, "INBOX", "shadow-mail")
+            learn.assert_not_called()
+        self.assertEqual(self.rspamd_scan_only, [False, True, True, True, True])
+
     def test_action_failure_is_recorded_not_raised(self):
         self.add_rule([{"type": "mark_read"}, {"type": "move", "destination": "Junk"}])
         client = FakeClient(uids=[10], fail={"move"})
@@ -868,6 +891,7 @@ class ShutdownTests(unittest.TestCase):
         main._start = self._start
         health.shutdown_event.clear()
         health.exit_code = 0
+        rescan._stop.clear()
 
     def test_sigterm_exits_zero(self):
         main._handle_sigterm(15, None)

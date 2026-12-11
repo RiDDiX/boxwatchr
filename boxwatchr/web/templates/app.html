@@ -18,20 +18,21 @@
     <meta name="csrf-token" content="{{ csrf_token() }}">
 </head>
 {% set chrome = not (setup_mode or embed) %}
-<body{% if embed %} class="is-embed"{% endif %}>
+<body class="{{ 'is-embed' if embed else 'setup-page' if setup_mode else 'app-page' }}">
+{% if not embed %}<a class="skip-link visually-hidden-focusable btn btn-primary" href="#main">Skip to content</a>{% endif %}
 {% if chrome %}
 <div class="app-shell">
     {% include "_sidebar.html" %}
     <div class="app-main">
         {% include "_topbar.html" %}
-        <main class="app-content" id="main">
+        <main class="app-content" id="main" tabindex="-1">
 {% elif setup_mode %}
-<header class="bare-topbar">
+<header class="bare-topbar glass-chrome">
     <span class="sidebar-brand">{% include "_logo.html" %}boxwatchr</span>
     <span class="sidebar-version">{{ app_version }}</span>
     <button type="button" class="topbar-icon-btn ms-auto" data-theme-toggle title="Switch light/dark theme" aria-label="Switch light/dark theme"><i class="bi bi-circle-half"></i></button>
 </header>
-<main class="bare-content" id="main">
+<main class="bare-content" id="main" tabindex="-1">
 {% else %}
 <main class="embed-body" id="main">
 {% endif %}
@@ -43,6 +44,9 @@
                 {% if page_header_html %}<h1 class="page-title">{% if nav_icon %}<i class="bi {{ nav_icon }} page-title-icon"></i>{% endif %}{{ page_header_html }}</h1>{% else %}<div></div>{% endif %}
                 {% if page_actions_html %}<div class="page-actions">{{ page_actions_html }}</div>{% endif %}
             </div>
+            {% endif %}
+            {% if chrome and nav_active in ('/blocklists', '/lists', '/rules') %}
+                {% include "_protection_nav.html" %}
             {% endif %}
             {% if false %}{% block page_header %}{% endblock %}{% block page_actions %}{% endblock %}{% endif %}
             {% block content %}{% endblock %}

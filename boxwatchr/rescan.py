@@ -29,14 +29,12 @@ MODES = ("dry_run", "apply")
 WORKERS = 2
 BATCH = 100
 IDLE_WAIT = 2.0
-FEED_CHECK_SECONDS = 60.0
 SAVE_SECONDS = 2.0
 RESULT_ROWS = 500  # per list in a job result; the counts keep going
 # The campaign page shows and quarantines the same matches.
 CAMPAIGN_LIMIT = 500
 # Never rescanned unless asked for by name.
 SKIP_SPECIAL_USE = ("\\Trash", "\\Sent", "\\Drafts", "\\All", "\\Important", "\\Flagged")
-_FEED_MARK_KEY = "retro_scan_feed_mark"
 BAYES_CHECK_SECONDS = 3600.0
 HOUSEKEEPING_SECONDS = 3600.0
 
@@ -45,7 +43,6 @@ _lock = threading.Lock()  # guards _running, _workers and the _last_* timers
 _running = {}  # {job_id: Job}
 _workers = []
 _stop = threading.Event()
-_last_feed_check = 0.0
 _last_bayes_check = 0.0
 _last_housekeeping = 0.0
 
@@ -255,7 +252,6 @@ def _worker():
     while not _stop.is_set():
         job = None
         try:
-            _maybe_retro_scan()
             _maybe_check_bayes()
             _maybe_housekeeping()
             job = _claim()
@@ -409,7 +405,8 @@ def _rescan_one(job, client, account, folder, uid, uidvalidity, data, apply, bud
     try:
         # What ran on the message before is not run again; only new decisions are.
         row, info = _pipeline(client, uid, data, account, folder, email_id, uidvalidity=uidvalidity,
-                              budget=budget if apply else None, preview=not apply, done=_done_actions(existing))
+                              budget=budget if apply else None, preview=not apply, done=_done_actions(existing),
+                              historical=True)
         if info["pending"]:
             job.add("errors", {"folder": folder, "uid": uid, "error": "rspamd unavailable"})
             return
@@ -518,27 +515,6 @@ def retro_scan(account_id=None, days=None):
     return jobs
 
 
-def _maybe_retro_scan():
-    """Queue retro scans once a blocklist feed download changed its entries.
-    A 304 or an identical download leaves the mark alone."""
-    global _last_feed_check
-    with _lock:
-        if time.monotonic() - _last_feed_check < FEED_CHECK_SECONDS:
-            return
-        _last_feed_check = time.monotonic()
-    mark = database.get_config(database.BLOCKLIST_CHANGE_KEY)
-    if not mark:
-        return
-    previous = database.get_config(_FEED_MARK_KEY)
-    if previous == mark:
-        return
-    database.set_config(_FEED_MARK_KEY, mark)
-    if previous is not None:
-        queued = retro_scan()
-        if queued:
-            logger.info("Blocklist feeds got new entries, queued %s retro scan(s)", len(queued))
-
-
 def _maybe_housekeeping():
     """Once an hour: drop dashboard sessions unused for their maximum age."""
     global _last_housekeeping
@@ -561,14 +537,9 @@ def _maybe_check_bayes():
             return
         _last_bayes_check = time.monotonic()
     from boxwatchr import rspamd_admin, spam
-    learns = spam.bayes_learns(spam.get_stat())
-    if learns is None:
-        return
-    try:
-        min_learns = int(rspamd_admin.load_settings().get("min_learns") or 200)
-    except (TypeError, ValueError):
-        min_learns = 200
-    if min(learns["spam"], learns["ham"]) < min_learns:
+    bayes = rspamd_admin.bayes_status(spam.get_stat())
+    if bayes["ready"] is False:
+        learns, min_learns = bayes["learns"], bayes["min_learns"]
         audit.notify("bayes_low", None, dict(learns, min_learns=min_learns, message=(
             "Bayes has learned %s spam and %s ham messages; it is used from %s of each."
             % (learns["spam"], learns["ham"], min_learns))))
@@ -676,7 +647,8 @@ def _rerun(client, account, row, budget):
         raise LookupError("the message is no longer in %s" % folder)
     database.set_processing(True)
     try:
-        new, info = _pipeline(client, uid, data, account, folder, row["id"], uidvalidity=uidvalidity, budget=budget)
+        new, info = _pipeline(client, uid, data, account, folder, row["id"], uidvalidity=uidvalidity, budget=budget,
+                              historical=True)
         if info["pending"]:
             raise RuntimeError("rspamd is not available")
         _record(row, new, info)

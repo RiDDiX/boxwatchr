@@ -16,14 +16,12 @@ logger = get_logger("boxwatchr.database")
 
 DB_PATH = os.path.join(config.DATA_DIR, "boxwatchr.db")
 
-CURRENT_VERSION = 11
+CURRENT_VERSION = 12
 
 # config key that remembers an account's detected spam folder for the presets.
 ACCOUNT_SPAM_FOLDER_KEY = "spam_folder:%s"
 # The same for the server's \\Trash folder, remembered by the watcher.
 ACCOUNT_TRASH_FOLDER_KEY = "trash_folder:%s"
-# Changes whenever a blocklist feed download changed the entries; the retro scan waits for it.
-BLOCKLIST_CHANGE_KEY = "blocklist_change_mark"
 
 _log_queue = collections.deque()
 _email_queue = collections.deque()
@@ -602,6 +600,15 @@ def _migrate_v10_to_v11(conn):
     _apply_v11(conn)
     logger.info("Migration v10 to v11 complete")
 
+def _migrate_v11_to_v12(conn):
+    # Older jobs did not record whether the operator or a feed update started the scan.
+    cancelled = conn.execute(
+        "UPDATE jobs SET status = 'cancelled', finished_at = ?, error = ?"
+        " WHERE kind = 'retro_scan' AND status IN ('queued', 'running', 'cancelling')",
+        (_now(), "Pending retro-scan cancelled during upgrade. Start a new retro-scan to recheck past mail.")
+    ).rowcount
+    logger.info("Migration v11 to v12 complete (%s pending retro scans cancelled)", cancelled)
+
 _MIGRATIONS = [
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
@@ -613,6 +620,7 @@ _MIGRATIONS = [
     (9, _migrate_v8_to_v9),
     (10, _migrate_v9_to_v10),
     (11, _migrate_v10_to_v11),
+    (12, _migrate_v11_to_v12),
 ]
 
 def _create_schema(conn):
@@ -928,9 +936,17 @@ def update_rule(rule_id, name, match, conditions_json, actions_json, continue_pr
 def delete_rule(rule_id, account_id):
     try:
         with _db() as conn:
-            conn.execute("DELETE FROM rules WHERE id = ? AND account_id = ?", (rule_id, account_id))
-            _renumber_rule_positions(conn, account_id)
-            conn.commit()
+            with _transaction(conn):
+                row = conn.execute("SELECT preset_id FROM rules WHERE id = ? AND account_id = ?",
+                                   (rule_id, account_id)).fetchone()
+                if row and row["preset_id"]:
+                    args = (account_id, row["preset_id"])
+                    if conn.execute("SELECT 1 FROM rules WHERE account_id = ? AND preset_id = ? AND id != ?",
+                                    (*args, rule_id)).fetchone():
+                        raise ValueError("Disable this rule individually or disable its whole preset.")
+                    conn.execute("UPDATE account_presets SET enabled = 0 WHERE account_id = ? AND preset_id = ?", args)
+                conn.execute("DELETE FROM rules WHERE id = ? AND account_id = ?", (rule_id, account_id))
+                _renumber_rule_positions(conn, account_id)
     except sqlite3.Error as e:
         logger.error("Failed to delete rule %s: %s", rule_id, e)
         raise
@@ -1675,86 +1691,124 @@ def _encrypt(plaintext):
     return encrypt_password(plaintext)
 
 def add_blocklist_source(name, url, kind, refresh_hours=24, fmt="auto", enabled=True,
-                         auth_header="Auth-Key", auth_key=None):
+                         auth_header="Auth-Key", auth_key=None, download=None):
     source_id = str(uuid.uuid4())
+    encrypted_key = _encrypt(auth_key) if auth_key else None
     with _db() as conn:
-        conn.execute(
-            "INSERT INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in,"
-            " auth_header, auth_key) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            (source_id, name, url, kind, fmt, int(enabled), int(refresh_hours),
-             auth_header or "Auth-Key", _encrypt(auth_key) if auth_key else None)
-        )
-        conn.commit()
+        with _transaction(conn):
+            if download is not None:
+                _check_blocklist_url(conn, url, source_id)
+            conn.execute(
+                "INSERT INTO blocklist_sources (id, name, url, kind, format, enabled, refresh_hours, built_in,"
+                " auth_header, auth_key) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (source_id, name, url, kind, fmt, int(enabled), int(refresh_hours),
+                 auth_header or "Auth-Key", encrypted_key)
+            )
+            if download is not None:
+                _replace_blocklist_entries(conn, source_id, *download)
     return source_id
 
 def set_blocklist_source_enabled(source_id, enabled):
-    with _db() as conn:
-        conn.execute("UPDATE blocklist_sources SET enabled = ? WHERE id = ?", (int(enabled), source_id))
-        conn.commit()
+    set_blocklist_sources_enabled({source_id: enabled})
 
-def set_blocklist_source_auth(source_id, auth_header, auth_key=None, url=None):
-    """auth_key None keeps the saved key, "" clears it. url None keeps the
-    URL; a new one drops the cache headers and the last error."""
+def set_blocklist_sources_enabled(desired):
+    """Apply the submitted states together, leaving sources outside the form alone."""
     with _db() as conn:
-        conn.execute("UPDATE blocklist_sources SET auth_header = ? WHERE id = ?", (auth_header or "Auth-Key", source_id))
-        if url is not None:
-            conn.execute("UPDATE blocklist_sources SET url = ?, etag = NULL, last_modified = NULL, last_error = NULL"
-                         " WHERE id = ? AND url != ?", (url, source_id, url))
-        if auth_key is not None:
-            conn.execute("UPDATE blocklist_sources SET auth_key = ? WHERE id = ?",
-                         (_encrypt(auth_key) if auth_key else None, source_id))
-        conn.commit()
+        with _transaction(conn):
+            conn.executemany("UPDATE blocklist_sources SET enabled = ? WHERE id = ? AND enabled != ?",
+                             ((int(enabled), source_id, int(enabled)) for source_id, enabled in desired.items()))
+
+def _check_blocklist_url(conn, url, source_id):
+    if conn.execute("SELECT 1 FROM blocklist_sources WHERE url = ? AND id != ?", (url, source_id)).fetchone():
+        raise ValueError("A feed with this URL already exists.")
+
+def _blocklist_source_matches(conn, source_id, expected):
+    if expected is None:
+        return True
+    row = conn.execute("SELECT * FROM blocklist_sources WHERE id = ?", (source_id,)).fetchone()
+    return row is not None and dict(row) == dict(expected)
+
+def set_blocklist_source_auth(source_id, auth_header, auth_key=None, url=None, *, expected=None, download=None):
+    """auth_key None keeps the saved key, "" clears it. url None keeps the
+    URL. When supplied, the validated download replaces the entries atomically."""
+    encrypted_key = _encrypt(auth_key) if auth_key else None
+    with _db() as conn:
+        with _transaction(conn):
+            if not _blocklist_source_matches(conn, source_id, expected):
+                return False
+            conn.execute(
+                "UPDATE blocklist_sources SET last_status = 'pending verification', last_error = NULL,"
+                " etag = NULL, last_modified = NULL WHERE id = ? AND (auth_header != ? OR ?)",
+                (source_id, auth_header or "Auth-Key", auth_key is not None)
+            )
+            conn.execute("UPDATE blocklist_sources SET auth_header = ? WHERE id = ?",
+                         (auth_header or "Auth-Key", source_id))
+            if url is not None:
+                _check_blocklist_url(conn, url, source_id)
+                conn.execute("UPDATE blocklist_sources SET url = ?, etag = NULL, last_modified = NULL, last_error = NULL"
+                             " WHERE id = ? AND url != ?", (url, source_id, url))
+            if auth_key is not None:
+                conn.execute("UPDATE blocklist_sources SET auth_key = ? WHERE id = ?", (encrypted_key, source_id))
+            if download is not None:
+                _replace_blocklist_entries(conn, source_id, *download)
+    return True
+
+def invalidate_shared_blocklist_auth(sources):
+    with _db() as conn:
+        with _transaction(conn):
+            conn.executemany(
+                "UPDATE blocklist_sources SET last_status = 'pending verification', last_error = NULL,"
+                " etag = NULL, last_modified = NULL WHERE id = ? AND url = ? AND COALESCE(auth_key, '') = ''",
+                sources
+            )
 
 def delete_blocklist_source(source_id):
     # Entries go with it through ON DELETE CASCADE.
     with _db() as conn:
-        conn.execute("DELETE FROM blocklist_sources WHERE id = ?", (source_id,))
+        deleted = conn.execute("DELETE FROM blocklist_sources WHERE id = ? AND built_in = 0", (source_id,)).rowcount
         conn.commit()
+    return bool(deleted)
 
-def replace_blocklist_entries(source_id, values, fetched_at, status="ok", etag=None, last_modified=None):
-    """Swap all entries of one source in a single transaction and record
-    the successful fetch."""
+def replace_blocklist_entries(source_id, values, fetched_at, status="ok", etag=None, last_modified=None, *, expected=None):
+    """Swap entries for the source that was fetched, if its settings still match."""
     with _db() as conn:
         with _transaction(conn):
-            old = {row[0] for row in conn.execute("SELECT value FROM blocklist_entries WHERE source_id = ?",
-                                                  (source_id,))}
-            conn.execute("DELETE FROM blocklist_entries WHERE source_id = ?", (source_id,))
-            conn.executemany(
-                "INSERT OR IGNORE INTO blocklist_entries (source_id, value) VALUES (?, ?)",
-                ((source_id, v) for v in values)
-            )
-            count = conn.execute(
-                "SELECT COUNT(*) FROM blocklist_entries WHERE source_id = ?", (source_id,)
-            ).fetchone()[0]
-            conn.execute(
-                "UPDATE blocklist_sources SET entry_count = ?, last_fetched_at = ?, last_status = ?,"
-                " last_error = NULL, etag = ?, last_modified = ? WHERE id = ?",
-                (count, fetched_at, status, etag, last_modified, source_id)
-            )
-            if old != set(values):
-                conn.execute(
-                    "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (BLOCKLIST_CHANGE_KEY, uuid.uuid4().hex)
-                )
+            if _blocklist_source_matches(conn, source_id, expected):
+                return _replace_blocklist_entries(conn, source_id, values, fetched_at, status, etag, last_modified)
+
+def _replace_blocklist_entries(conn, source_id, values, fetched_at, status, etag, last_modified):
+    conn.execute("DELETE FROM blocklist_entries WHERE source_id = ?", (source_id,))
+    conn.executemany(
+        "INSERT OR IGNORE INTO blocklist_entries (source_id, value) VALUES (?, ?)",
+        ((source_id, v) for v in values)
+    )
+    count = conn.execute("SELECT COUNT(*) FROM blocklist_entries WHERE source_id = ?", (source_id,)).fetchone()[0]
+    conn.execute(
+        "UPDATE blocklist_sources SET entry_count = ?, last_fetched_at = ?, last_status = ?,"
+        " last_error = NULL, etag = ?, last_modified = ? WHERE id = ?",
+        (count, fetched_at, status, etag, last_modified, source_id)
+    )
     return count
 
-def record_blocklist_not_modified(source_id, fetched_at):
+def record_blocklist_not_modified(source_id, fetched_at, *, expected=None):
     with _db() as conn:
-        conn.execute(
-            "UPDATE blocklist_sources SET last_fetched_at = ?, last_status = 'not modified', last_error = NULL"
-            " WHERE id = ?",
-            (fetched_at, source_id)
-        )
-        conn.commit()
+        with _transaction(conn):
+            if not _blocklist_source_matches(conn, source_id, expected):
+                return False
+            return bool(conn.execute(
+                "UPDATE blocklist_sources SET last_fetched_at = ?, last_status = 'not modified', last_error = NULL"
+                " WHERE id = ?", (fetched_at, source_id)
+            ).rowcount)
 
-def record_blocklist_error(source_id, error):
+def record_blocklist_error(source_id, error, *, expected=None):
     # last_fetched_at stays at the last good fetch; the entries are kept.
     with _db() as conn:
-        conn.execute(
-            "UPDATE blocklist_sources SET last_status = 'error', last_error = ? WHERE id = ?",
-            (error, source_id)
-        )
-        conn.commit()
+        with _transaction(conn):
+            if not _blocklist_source_matches(conn, source_id, expected):
+                return False
+            return bool(conn.execute(
+                "UPDATE blocklist_sources SET last_status = 'error', last_error = ? WHERE id = ?", (error, source_id)
+            ).rowcount)
 
 def count_entries(source_id=None):
     with _db() as conn:
@@ -2018,9 +2072,9 @@ def insert_preset(name, description="", category="custom", rules=None, risk="med
 
 def update_preset(preset_id, name=None, description=None, category=None, rules=None, risk=None, notes=None,
                   requires=None):
-    """Change the given fields of a preset; None keeps a field as it is."""
+    """Save a definition and rebuild it on all selected accounts in one transaction."""
     try:
-        with _db() as conn:
+        with _db() as conn, _transaction(conn):
             conn.execute("""
                 UPDATE presets SET
                     name = COALESCE(?, name),
@@ -2033,7 +2087,7 @@ def update_preset(preset_id, name=None, description=None, category=None, rules=N
                 WHERE id = ?
             """, (name, description, category, None if rules is None else _json_text(rules), risk, notes,
                   None if requires is None else _json_text(requires), preset_id))
-            conn.commit()
+            return _resync_selected_preset(conn, preset_id, {})
     except sqlite3.Error as e:
         logger.error("Failed to update preset %s: %s", preset_id, e)
         raise
@@ -2062,20 +2116,44 @@ def get_account_presets(account_id):
         logger.error("Failed to fetch account presets for %s: %s", account_id, e)
         return []
 
+def _store_account_preset(conn, account_id, preset_id, enabled, actions_override):
+    conn.execute("""
+        INSERT INTO account_presets (account_id, preset_id, enabled, actions_override)
+        VALUES (?, ?, ?, ?) ON CONFLICT(account_id, preset_id) DO UPDATE SET
+            enabled = excluded.enabled, actions_override = excluded.actions_override
+    """, (account_id, preset_id, int(enabled), actions_override))
+
+
 def set_account_preset(account_id, preset_id, enabled, actions_override=None):
-    try:
-        with _db() as conn:
-            conn.execute("""
-                INSERT INTO account_presets (account_id, preset_id, enabled, actions_override)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(account_id, preset_id) DO UPDATE SET
-                    enabled = excluded.enabled,
-                    actions_override = excluded.actions_override
-            """, (account_id, preset_id, int(enabled), actions_override))
-            conn.commit()
-    except sqlite3.Error as e:
-        logger.error("Failed to set account preset %s/%s: %s", account_id, preset_id, e)
-        raise
+    """Update an account's selection and its generated rules together."""
+    ctx = {}
+    if enabled:
+        from boxwatchr.presets import account_context
+        account = get_account(account_id)
+        if account is not None:
+            ctx = account_context(account)
+    apply_account_presets(account_id, [preset_id], ctx, enabled=enabled, actions_override=actions_override)
+
+
+def apply_account_presets(account_id, preset_ids, account_ctx, *, enabled=None, actions_override=...):
+    """Update selection, overrides and generated rules together. Omitted values
+    retain the current database state, including changes by another request."""
+    skipped = []
+    with _db() as conn, _transaction(conn):
+        for preset_id in preset_ids:
+            row = conn.execute("""
+                SELECT p.*, ap.enabled AS selected, ap.actions_override FROM presets p
+                LEFT JOIN account_presets ap ON ap.preset_id = p.id AND ap.account_id = ?
+                WHERE p.id = ?
+            """, (account_id, preset_id)).fetchone()
+            if row is None:
+                raise ValueError("Preset no longer exists: %s" % preset_id)
+            desired = bool(row["selected"]) if enabled is None else enabled
+            override = row["actions_override"] if actions_override is ... else actions_override
+            _store_account_preset(conn, account_id, preset_id, desired, override)
+            skipped.extend(_sync_preset_rules(conn, account_id, dict(row), desired, override, account_ctx))
+    return skipped
+
 
 def _sync_preset_rules(conn, account_id, preset, enabled, actions_override, account_ctx):
     from boxwatchr.presets import expand_preset
@@ -2147,13 +2225,28 @@ def sync_preset_rules(account_id, preset_row, enabled, actions_override=None, ac
         from boxwatchr.presets import account_context
         account = get_account(account_id)
         account_ctx = account_context(account) if account is not None else {}
-    try:
-        with _db() as conn:
-            with _transaction(conn):
-                return _sync_preset_rules(conn, account_id, dict(preset_row), enabled, actions_override, account_ctx)
-    except sqlite3.Error as e:
-        logger.error("Failed to sync preset %s rules for account %s: %s", preset_row["id"], account_id, e)
-        raise
+    return apply_account_presets(account_id, [preset_row["id"]], account_ctx,
+                                 enabled=enabled, actions_override=actions_override)
+
+
+def _resync_selected_preset(conn, preset_id, contexts):
+    from boxwatchr.presets import account_context
+    selected = conn.execute(
+        "SELECT account_id, actions_override FROM account_presets WHERE preset_id = ? AND enabled = 1",
+        (preset_id,)).fetchall()
+    synced, skipped = [], []
+    if selected:
+        preset = dict(conn.execute("SELECT * FROM presets WHERE id = ?", (preset_id,)).fetchone())
+        for row in selected:
+            account_id = row["account_id"]
+            ctx = contexts.get(account_id)
+            if ctx is None:
+                account = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+                ctx = account_context(account, remember=False) if account is not None else {}
+            skipped.extend(_sync_preset_rules(conn, account_id, preset, True, row["actions_override"], ctx))
+            synced.append(account_id)
+    return synced, skipped
+
 
 def refresh_builtin_presets(contexts):
     """Write new or newer built-in presets and re-sync the accounts where
@@ -2166,15 +2259,8 @@ def refresh_builtin_presets(contexts):
             with _transaction(conn):
                 changed = seed_presets(conn)
                 for preset_id in changed:
-                    preset = dict(conn.execute("SELECT * FROM presets WHERE id = ?", (preset_id,)).fetchone())
-                    on = conn.execute(
-                        "SELECT account_id, actions_override FROM account_presets WHERE preset_id = ? AND enabled = 1",
-                        (preset_id,)
-                    ).fetchall()
-                    for row in on:
-                        _sync_preset_rules(conn, row["account_id"], preset, True, row["actions_override"],
-                                           contexts.get(row["account_id"]))
-                        synced.add(row["account_id"])
+                    accounts, _ = _resync_selected_preset(conn, preset_id, contexts)
+                    synced.update(accounts)
     except sqlite3.Error as e:
         logger.error("Failed to refresh the built-in presets: %s", e)
         raise

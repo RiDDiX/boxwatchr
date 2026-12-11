@@ -39,7 +39,7 @@ def _envelope_value(value):
         return value
     return None
 
-def check_message(raw_message, email_id=None, sender=None, recipients=None):
+def check_message(raw_message, email_id=None, sender=None, recipients=None, *, scan_only=False):
     """POST the raw message to rspamd /checkv2 and return the parsed result.
 
     sender and recipients are passed as the SMTP envelope (From / Rcpt
@@ -56,6 +56,14 @@ def check_message(raw_message, email_id=None, sender=None, recipients=None):
     logger.debug("Submitting message to rspamd /checkv2", extra={"email_id": email_id})
 
     headers = {"Content-Type": "text/plain"}
+    if scan_only:
+        from boxwatchr import rspamd_admin
+        if rspamd_admin.configtest_available() and not rspamd_admin.runtime_state().get("scan_guard"):
+            return _error("transient", "rspamd scan-only protection is unavailable", email_id)
+        headers["Boxwatchr-Scan-Only"] = "1"
+        headers["Flags"] = "no_stat,no_log"
+    elif queue_id := _envelope_value(email_id):
+        headers["Queue-Id"] = queue_id
     if _envelope_value(sender):
         headers["From"] = _envelope_value(sender)
     rcpts = [r for r in (_envelope_value(r) for r in (recipients or [])) if r]
@@ -188,7 +196,7 @@ def bayes_learns(stat):
     if not isinstance(stat, dict) or not isinstance(stat.get("statfiles"), list):
         return None
     counts = {"spam": 0, "ham": 0}
-    found = False
+    found = set()
     for statfile in stat["statfiles"]:
         if not isinstance(statfile, dict):
             continue
@@ -197,8 +205,8 @@ def bayes_learns(stat):
         if key is None:
             continue
         try:
-            counts[key] += int(statfile.get("revision") or 0)
+            counts[key] += int(statfile.get("revision"))
         except (TypeError, ValueError):
             continue
-        found = True
-    return counts if found else None
+        found.add(key)
+    return counts if found == counts.keys() else None

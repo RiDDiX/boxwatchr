@@ -21,6 +21,7 @@ logger = get_logger("boxwatchr.rules")
 _rules = {}  # {account_id: [rule_dicts]}
 _missing_destinations = {}  # {account_id: set of move destinations not on the server}
 _rules_lock = threading.Lock()
+_reload_lock = threading.Lock()
 
 # "keep" leaves the message where it is and ends the actions, like a move.
 TERMINAL_ACTIONS = {"move", "keep"}
@@ -141,6 +142,11 @@ def split_items(value):
     return [item.strip().lower() for item in str(value or "").split("|") if item.strip()]
 
 def load_rules(account_id=None):
+    # A slow earlier reload must never publish over a later committed change.
+    with _reload_lock:
+        return _load_rules(account_id)
+
+def _load_rules(account_id):
     if account_id is None:
         account_id = config.ACCOUNT_ID
 

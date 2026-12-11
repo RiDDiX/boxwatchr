@@ -37,7 +37,9 @@ def search(q, account_id=None):
             scope + (pattern, LIMITS["senders"]),
         ).fetchall()
     needle = q.lower()
-    pages = [item for _group, items in NAV for item in items if needle in item["label"].lower()][:LIMITS["pages"]]
+    pages = [item for _group, items in NAV for item in items]
+    pages.append({"label": "Presets", "href": "/presets"})
+    pages = [item for item in pages if needle in item["label"].lower()][:LIMITS["pages"]]
     groups = [
         {"label": "Mail", "items": [
             {"title": r["sender"] or "Unknown sender",

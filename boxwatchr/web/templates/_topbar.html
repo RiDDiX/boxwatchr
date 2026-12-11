@@ -1,15 +1,19 @@
-<header class="app-topbar">
-    <button type="button" class="topbar-icon-btn d-md-none" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation"><i class="bi bi-list"></i></button>
+<header class="app-topbar glass-chrome">
+    <button type="button" class="topbar-icon-btn d-lg-none" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation"><i class="bi bi-list" aria-hidden="true"></i></button>
     {% with menu_end = false %}{% include "_account_switch.html" %}{% endwith %}
     <form class="topbar-search" action="/emails" method="get" role="search" autocomplete="off">
-        <i class="bi bi-search"></i>
-        <input type="search" name="q" id="global-search" placeholder="Search mail, rules, pages" aria-label="Search" data-search-url="/api/search" aria-expanded="false" aria-controls="search-results">
-        <kbd>/</kbd>
-        <div class="search-results" id="search-results" role="listbox" hidden></div>
+        <i class="bi bi-search" aria-hidden="true"></i>
+        <input type="search" name="q" id="global-search" placeholder="Search mail, rules, pages" role="combobox" aria-label="Search mail, rules and pages" data-search-url="/api/search" aria-autocomplete="list" aria-expanded="false" aria-controls="search-options">
+        <kbd aria-hidden="true">/</kbd>
+        <div class="search-results" id="search-results" hidden>
+            <div id="search-options" role="listbox" aria-label="Search results"></div>
+            <div class="search-empty" hidden>No results. Press Enter to search all mail.</div>
+        </div>
+        <span class="visually-hidden" id="search-status" role="status"></span>
     </form>
     <div class="topbar-end">
-        {% if dry_run %}<a href="/settings/general" class="pill pill-danger" title="Dry run is enabled. No actions will be taken on your emails."><i class="bi bi-cone-striped"></i><span class="topbar-hide-sm">Dry run</span></a>{% endif %}
-        {% if shadow_active %}<a href="{{ '/settings/processing' if shadow_global else '/accounts' }}" class="pill pill-violet" title="{{ shadow_title }}"><i class="bi bi-eye"></i><span class="topbar-hide-sm">Shadow</span></a>{% endif %}
+        {% if dry_run %}<a href="/settings/general" class="pill pill-danger" aria-label="Dry run settings" title="Dry run is enabled. No actions will be taken on your emails."><i class="bi bi-cone-striped" aria-hidden="true"></i><span class="topbar-hide-sm">Dry run</span></a>{% endif %}
+        {% if shadow_active %}<a href="{{ '/settings/processing' if shadow_global else '/accounts' }}" class="pill pill-violet" aria-label="Shadow mode settings" title="{{ shadow_title }}"><i class="bi bi-eye" aria-hidden="true"></i><span class="topbar-hide-sm">Shadow</span></a>{% endif %}
         <button type="button" class="topbar-icon-btn" data-theme-toggle title="Switch light/dark theme" aria-label="Switch light/dark theme"><i class="bi bi-circle-half"></i></button>
         <div class="dropdown">
             <button type="button" class="topbar-icon-btn" data-bs-toggle="dropdown" aria-expanded="false" aria-label="User menu"><i class="bi bi-person-circle"></i></button>

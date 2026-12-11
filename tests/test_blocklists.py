@@ -209,8 +209,11 @@ class MapTests(unittest.TestCase):
         self.assertTrue(multimap.startswith("# Managed by boxwatchr"))
         self.assertIn('map = "file://%s/blocklist_domains.map";' % config.RSPAMD_MAPS_DIR, multimap)
         self.assertIn('map = "file://%s/blocklist_senders.map";' % config.RSPAMD_MAPS_DIR, multimap)
-        for symbol in ("BW_BLOCKLIST_DOMAIN {", "BW_BLOCKLIST_FROM_HDR {", "BW_BLOCKLIST_SENDER {"):
+        for symbol in ("BW_BLOCKLIST_DOMAIN {", "BW_BLOCKLIST_SENDER {"):
             self.assertIn(symbol, multimap)
+        self.assertIn('extract_from = "both";', multimap)
+        self.assertIn('one_shot = true;', multimap)
+        self.assertIn('score = 0.0;', multimap.split("BW_BLOCKLIST_FROM_HDR {")[1].split("}")[0])
         self.assertIn(
             'BW_BLOCKLIST_URL {\n  type = "url";\n  map = "file://%s/blocklist_urlhosts.map";\n  score = 6.0;\n'
             '  description = "Link host is on a boxwatchr blocklist feed";\n}\n' % config.RSPAMD_MAPS_DIR, multimap)
@@ -245,6 +248,12 @@ class MapTests(unittest.TestCase):
             self.assertTrue(blocklists.write_maps())
             blocklists.apply_new_multimap()
             self.assertEqual(applied, [1])
+            with open(os.path.join(config.RSPAMD_LOCAL_D, "multimap.conf"), "w") as f:
+                f.write(blocklists.multimap_conf().replace("score = 0.0;", "score = 6.0;"))
+            self.assertTrue(blocklists.write_maps())
+            blocklists.apply_new_multimap()
+            blocklists.apply_new_multimap()
+            self.assertEqual(applied, [1, 1])
         finally:
             rspamd_admin.can_restart, rspamd_admin.apply = saved
 
@@ -418,6 +427,30 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(blocklists.refresh_now(source_id), 0)
         self.assertEqual(Handler.requests, [])
         self.assertIn("needs an auth key", database.get_blocklist_source(source_id)["last_error"])
+
+    def test_in_flight_refresh_cannot_update_disabled_deleted_or_replaced_feed(self):
+        events = (
+            lambda source_id: database.set_blocklist_source_enabled(source_id, False),
+            database.delete_blocklist_source,
+            lambda source_id: database.set_blocklist_source_auth(
+                source_id, "Auth-Key", url="https://example.org/replacement",
+                download=(["new.example"], support.now(), "ok", None, None)),
+        )
+        for change in events:
+            with self.subTest(change=change):
+                source_id = database.add_blocklist_source("Local", self.base + "/list.txt", "domain")
+                row = database.get_blocklist_source(source_id)
+
+                def fetch_and_change(*_, change=change, source_id=source_id):
+                    change(source_id)
+                    return "stale.example", None, None
+
+                with mock.patch.object(blocklists, "fetch", side_effect=fetch_and_change):
+                    self.assertFalse(blocklists.refresh_source(row))
+                self.assertNotIn("stale.example", database.get_enabled_blocklist_values("domain"))
+                stored = database.get_blocklist_source(source_id)
+                if stored is not None:
+                    self.assertEqual(stored["entry_count"], int(stored["enabled"]))
 
     def test_auth_key_is_masked_in_errors(self):
         original = blocklists.fetch

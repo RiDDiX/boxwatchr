@@ -6,6 +6,8 @@
 
 {% block content %}
 
+{% if preset.id %}<p class="small text-secondary">Saving this definition updates the rules on accounts where the preset is enabled.</p>{% endif %}
+
 {% if error %}
 <div class="alert alert-danger py-2 px-3 small mb-4">{{ error }}</div>
 {% endif %}
@@ -63,7 +65,8 @@
                 <code>{newsletters_folder}</code>, <code>{own_address}</code> and <code>{own_domain}</code>
                 (rules using the last two are skipped when the account username is not an e-mail address).
             </p>
-            <textarea name="rules_json" class="form-control font-monospace small" rows="20" spellcheck="false">{{ rules_json }}</textarea>
+            <label class="form-label" for="rules-json">Rule definitions (JSON)</label>
+            <textarea id="rules-json" name="rules_json" class="form-control font-monospace small" rows="20" spellcheck="false">{{ rules_json }}</textarea>
         </div>
     </div>
 

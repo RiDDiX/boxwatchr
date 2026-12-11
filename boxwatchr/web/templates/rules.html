@@ -164,11 +164,15 @@
                     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-primary btn-sm">Run Rule</button>
                 </form>
+                {% if rule.preset_id %}
+                <a class="btn btn-outline-secondary btn-sm" href="/presets#preset-{{ rule.preset_id }}">Manage preset</a>
+                {% else %}
                 <form method="post" action="/rules/{{ rule.id }}/delete" data-rule-name="{{ rule.name }}">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
                     <button type="submit" class="btn btn-outline-danger btn-sm" title="Delete" aria-label="Delete"><i class="bi bi-trash"></i></button>
                 </form>
+                {% endif %}
             </div>
         </div>
     </div>

@@ -12,61 +12,79 @@
 
     var input = document.getElementById("global-search");
     var box = document.getElementById("search-results");
+    var options = document.getElementById("search-options");
+    var status = document.getElementById("search-status");
     var timer = null;
     var seq = 0;
     var active = -1;
 
     function items() {
-        return box ? Array.prototype.slice.call(box.querySelectorAll(".search-item")) : [];
+        return options ? Array.prototype.slice.call(options.querySelectorAll(".search-item")) : [];
     }
 
     function closeResults() {
         if (!box) return;
+        clearTimeout(timer);
+        seq += 1;
         box.hidden = true;
         input.setAttribute("aria-expanded", "false");
+        input.removeAttribute("aria-activedescendant");
+        status.textContent = "";
         active = -1;
     }
 
     function setActive(index) {
         var list = items();
-        list.forEach(function (el, i) { el.classList.toggle("active", i === index); });
+        list.forEach(function (el, i) {
+            el.classList.toggle("active", i === index);
+            el.setAttribute("aria-selected", i === index ? "true" : "false");
+        });
         active = index;
-        if (list[index]) list[index].scrollIntoView({ block: "nearest" });
+        if (list[index]) {
+            input.setAttribute("aria-activedescendant", list[index].id);
+            list[index].scrollIntoView({ block: "nearest" });
+        }
     }
 
     function render(data) {
-        box.replaceChildren();
+        options.replaceChildren();
         var groups = (data && data.groups) || [];
         var count = 0;
         groups.forEach(function (group) {
             if (!group.items || !group.items.length) return;
+            var groupEl = document.createElement("div");
+            groupEl.setAttribute("role", "group");
+            groupEl.setAttribute("aria-label", group.label);
             var label = document.createElement("div");
             label.className = "search-group";
+            label.setAttribute("aria-hidden", "true");
             label.textContent = group.label;
-            box.appendChild(label);
+            groupEl.appendChild(label);
+            options.appendChild(groupEl);
             group.items.forEach(function (item) {
                 var a = document.createElement("a");
                 a.className = "search-item";
                 a.href = item.url;
+                a.id = "search-option-" + count;
+                a.tabIndex = -1;
                 a.setAttribute("role", "option");
+                a.setAttribute("aria-selected", "false");
                 a.textContent = item.title;
                 if (item.detail) {
                     var small = document.createElement("small");
                     small.textContent = item.detail;
                     a.appendChild(small);
                 }
-                box.appendChild(a);
+                groupEl.appendChild(a);
                 count += 1;
             });
         });
-        if (!count) {
-            var empty = document.createElement("div");
-            empty.className = "search-empty";
-            empty.textContent = "Nothing found. Press Enter to search all mail.";
-            box.appendChild(empty);
-        }
+        options.hidden = count === 0;
+        var empty = box.querySelector(".search-empty");
+        empty.hidden = count > 0;
+        status.textContent = count ? count + " search results." : empty.textContent;
         box.hidden = false;
-        input.setAttribute("aria-expanded", "true");
+        input.setAttribute("aria-expanded", count ? "true" : "false");
         active = -1;
     }
 
@@ -85,11 +103,11 @@
 
     if (input && box) {
         input.addEventListener("input", function () {
-            clearTimeout(timer);
+            closeResults();
             timer = setTimeout(search, 180);
         });
         input.addEventListener("keydown", function (e) {
-            var list = items();
+            var list = box.hidden ? [] : items();
             if (e.key === "ArrowDown" && list.length) {
                 e.preventDefault();
                 setActive((active + 1) % list.length);
@@ -99,9 +117,11 @@
             } else if (e.key === "Enter" && active >= 0 && list[active]) {
                 e.preventDefault();
                 window.location.href = list[active].href;
-            } else if (e.key === "Escape") {
+            } else if (e.key === "Escape" && !box.hidden) {
+                e.preventDefault();
                 closeResults();
-                input.blur();
+            } else if (e.key === "Tab") {
+                closeResults();
             }
         });
         document.addEventListener("click", function (e) {
@@ -156,7 +176,7 @@
         } else if (key === "j" || key === "k") {
             e.preventDefault();
             moveRow(key === "j" ? 1 : -1);
-        } else if (key === "Enter") {
+        } else if (key === "Enter" && !e.target.closest("a, button, summary")) {
             var row = currentRow();
             var link = row && (row.querySelector("[data-row-link]") || row.querySelector("a[href]"));
             if (link) {

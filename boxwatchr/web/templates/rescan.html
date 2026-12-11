@@ -2,31 +2,27 @@
 {% block title %}boxwatchr / Rescan{% endblock %}
 {% block page_header %}Rescan{% endblock %}
 {% block page_actions %}
-{% if account_id %}
-<form method="post" action="/rescan/retro" class="d-inline">
+{% if account_id and not dry_run %}
+<form method="post" action="/rescan/retro" class="d-inline" data-confirm="Apply current rules to the tracked mail from the last {{ retro_days }} day(s)?">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-    <button type="submit" class="btn btn-sm btn-outline-secondary"{% if not retro_days %} disabled title="Set a retro-scan window under Settings, Processing"{% endif %}><i class="bi bi-clock-history me-1"></i>Retro-scan {{ retro_days }} day(s)</button>
+    <button type="submit" class="btn btn-sm btn-outline-secondary"{% if not retro_days %} disabled title="Set a retro-scan window under Settings, Processing"{% endif %}><i class="bi bi-clock-history me-1" aria-hidden="true"></i>Apply retro-scan{% if retro_days %} ({{ retro_days }} days){% endif %}</button>
 </form>
 {% endif %}
 {% endblock %}
 
 {% block content %}
-<p class="text-secondary small mb-3">
-    Runs the current rules, lists and feeds over mail that is already in your folders. A dry run only lists what would
-    happen; apply does it, within the account's move limit. Retro-scan re-checks the mail boxwatchr processed in the
-    last days, for example after a feed update.
-</p>
-
 {% if account_id %}
-<div class="card mb-3">
+<section class="card mb-3" id="historical-preview" aria-labelledby="historical-preview-title">
     <div class="card-body">
-        <h2 class="card-subtitle">New rescan</h2>
+        <h2 class="card-subtitle" id="historical-preview-title">Historical mail</h2>
+        <span class="badge scope-badge mb-2"><i class="bi bi-person me-1" aria-hidden="true"></i>Account · {{ selected_account_name if selected_account_id else all_accounts[0].name }}</span>
+        <p class="small text-secondary">Choose folders and an optional start date to check existing mail against your current rules, lists and feeds. Preview shows which actions would run. Apply runs those actions within the account’s move limit.</p>
         <form method="post" action="/rescan/start" class="row g-3">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-            <div class="col-12 col-lg-6">
-                <div class="form-label">Folders</div>
+            <fieldset class="col-12 col-lg-6">
+                <legend class="form-label">Folders</legend>
                 {% if folders %}
                 <div class="rescan-folders border rounded p-2 overflow-auto">
                     {% for f in folders %}
@@ -36,28 +32,23 @@
                     </div>
                     {% endfor %}
                 </div>
-                <div class="form-text">None ticked: every folder except Trash, Sent and Drafts.</div>
+                <div class="form-text">Leave folders unchecked to scan all eligible folders. Trash, Sent, Drafts and All Mail are excluded from this default.</div>
                 {% else %}
-                <p class="small text-warning mb-0">The folder list could not be read from the server. Without a selection every folder except Trash, Sent and Drafts is scanned.</p>
+                <p class="small text-warning mb-0">The server’s folder list is unavailable. The scan will use all eligible folders except Trash, Sent, Drafts and All Mail.</p>
                 {% endif %}
-            </div>
+            </fieldset>
             <div class="col-12 col-lg-6">
-                <div class="form-label">Mode</div>
-                <div class="form-check">
-                    <input class="form-check-input" type="radio" name="mode" value="dry_run" id="mode-dry" checked>
-                    <label class="form-check-label" for="mode-dry">Dry run: list what would happen</label>
-                </div>
-                <div class="form-check mb-3">
-                    <input class="form-check-input" type="radio" name="mode" value="apply" id="mode-apply"{% if dry_run %} disabled{% endif %}>
-                    <label class="form-check-label" for="mode-apply">Apply: move, flag and learn{% if dry_run %} (off while dry run is on){% endif %}</label>
-                </div>
                 <label class="form-label" for="since">Only mail since (optional)</label>
                 <input type="date" id="since" name="since" class="form-control form-control-sm w-auto mb-3">
-                <button type="submit" class="btn btn-primary btn-sm">Start</button>
+                <div class="d-flex flex-wrap gap-2">
+                    <button type="submit" name="mode" value="dry_run" class="btn btn-primary btn-sm">Preview rescan</button>
+                    <button type="submit" name="mode" value="apply" class="btn btn-outline-warning btn-sm" data-confirm="Apply current rules to mail in the selected folders and date range?"{% if dry_run %} disabled{% endif %}>Apply rescan</button>
+                </div>
+                {% if dry_run %}<p class="form-text mb-0">Apply is unavailable while system dry run is on.</p>{% endif %}
             </div>
         </form>
     </div>
-</div>
+</section>
 {% endif %}
 
 {% if job %}

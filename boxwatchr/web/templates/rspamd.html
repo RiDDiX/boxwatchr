@@ -32,13 +32,17 @@
 <div class="card mb-4">
     <div class="card-body">
         <h2 class="card-subtitle">Status</h2>
+        {% if status.runtime.fallback %}
+        <p class="alert alert-warning small">rspamd rejected the local overrides and is running with built-in configuration. Run the configuration test to see what needs fixing.</p>
+        {% endif %}
         <div class="row g-3 small">
             <div class="col-12 col-md-6">
-                <table class="table table-sm mb-0">
+                <table class="table table-sm text-break mb-0">
                     <tbody>
                         <tr><td class="detail-label">Controller</td><td>{% if status.ping %}<span class="badge text-bg-success">responding</span>{% else %}<span class="badge text-bg-danger">not responding</span>{% endif %}</td></tr>
                         <tr><td class="detail-label">DNS resolver</td><td>{% if dns_ok %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">failing</span> <span class="text-secondary">set the DNS_FORWARDERS container variable, see the README</span>{% endif %}</td></tr>
-                        <tr><td class="detail-label">Installed version</td><td>{{ status.version or "unknown" }}</td></tr>
+                        <tr><td class="detail-label">Running version</td><td>{{ status.version or "unknown" }}</td></tr>
+                        {% if status.installed_version %}<tr><td class="detail-label">Installed package</td><td>{{ status.installed_version }}</td></tr>{% endif %}
                         <tr><td class="detail-label">Latest release</td><td>
                             {% if not status.check_for_updates %}update check disabled in Config
                             {% elif status.latest %}{{ status.latest }}{% if status.update_available %} <span class="badge text-bg-warning">update available</span>{% endif %}
@@ -47,7 +51,24 @@
                         <tr><td class="detail-label">Uptime</td><td>{{ status.uptime or "-" }}</td></tr>
                         <tr><td class="detail-label">Scanned</td><td>{{ status.scanned if status.scanned is not none else "-" }}</td></tr>
                         <tr><td class="detail-label">Learned</td><td>{{ status.learned if status.learned is not none else "-" }}</td></tr>
-                        <tr><td class="detail-label">Bayes learns</td><td>{% if status.learns %}spam {{ status.learns.spam }}, ham {{ status.learns.ham }}{% else %}-{% endif %}</td></tr>
+                        <tr><td class="detail-label">Bayes learns</td><td>{% if status.bayes.learns %}spam {{ status.bayes.learns.spam }}, ham {{ status.bayes.learns.ham }}{% else %}unknown{% endif %}</td></tr>
+                        <tr><td class="detail-label">Bayes readiness</td><td>
+                            {% if status.bayes.ready is sameas true %}Ready
+                            {% elif status.bayes.ready is sameas false %}Needs {{ status.bayes.min_learns }} spam and {{ status.bayes.min_learns }} ham learns
+                            {% else %}unknown{% endif %}
+                            {% if status.bayes.mode is sameas true %}<span class="text-secondary">· Autolearn enabled</span>
+                            {% elif status.bayes.mode is sameas false %}<span class="text-secondary">· Supervised training</span>{% endif %}
+                        </td></tr>
+                        <tr><td class="detail-label">Spamhaus DBL</td><td>
+                            {% if status.runtime.dbl == "public" %}Enabled, resolver passed at last start
+                            {% elif status.runtime.dbl == "custom" %}Configured by a local override
+                            {% elif status.runtime.dbl == "blocked" %}<span class="text-warning">Disabled.</span> {{ status.runtime.dbl_error }}
+                            {% elif status.runtime.dbl == "off" %}Disabled
+                            {% else %}unknown{% endif %}
+                        </td></tr>
+                        {% if status.runtime and not status.runtime.scan_guard %}
+                        <tr><td class="detail-label">Historical scans</td><td class="text-warning">Paused because the active classifiers have no scan-only guard.</td></tr>
+                        {% endif %}
                     </tbody>
                 </table>
                 {% if status.update_available %}
@@ -112,7 +133,7 @@
             <div class="col-12 col-md-4">
                 <label class="form-label" for="min_learns">Bayes min_learns</label>
                 <input type="number" min="1" max="10000" id="min_learns" name="min_learns" value="{{ settings.min_learns }}" class="form-control" required>
-                <div class="form-text">Messages of each class rspamd needs before Bayes scores anything.</div>
+                <div class="form-text">Learns of each class before Bayes can score mail. Use <a href="/training">Training</a> to learn from manually sorted folders.</div>
             </div>
             <div class="col-12 col-md-4">
                 <label class="form-label" for="spam_threshold">Autolearn as spam from score</label>
@@ -125,7 +146,7 @@
             <div class="col-12">
                 <div class="form-check form-check-inline">
                     <input class="form-check-input" type="checkbox" id="autolearn" name="autolearn" value="1"{% if settings.autolearn %} checked{% endif %}>
-                    <label class="form-check-label" for="autolearn">Autolearn</label>
+                    <label class="form-check-label" for="autolearn">Autolearn from live mail</label>
                 </div>
                 <div class="form-check form-check-inline">
                     <input class="form-check-input" type="checkbox" id="check_balance" name="check_balance" value="1"{% if settings.check_balance %} checked{% endif %}>
@@ -135,16 +156,26 @@
         </div>
         <h3 class="h6 fw-semibold mt-4 mb-2">DNS block lists</h3>
         <p class="small text-secondary mb-2">Unticked lists are switched off in <code>rbl.conf</code>.</p>
+        {% if foreign_rbl %}
+        <p class="small text-warning">The hand-written <code>rbl.conf</code> controls these lists.</p>
+        {% endif %}
         <div class="row g-1 mb-3">
             {% for name in rbl_names %}
             <div class="col-6 col-md-4 col-lg-3">
                 <div class="form-check">
                     <input class="form-check-input" type="checkbox" id="rbl-{{ name }}" name="rbl" value="{{ name }}"{% if name not in settings.disabled_rbls %} checked{% endif %}>
-                    <label class="form-check-label small" for="rbl-{{ name }}">{{ name }}</label>
+                    <label class="form-check-label text-break small" for="rbl-{{ name }}">{{ name }}</label>
                 </div>
             </div>
             {% endfor %}
         </div>
+        <label class="form-label small" for="dbl-mode">Spamhaus DBL access</label>
+        <select class="form-select form-select-sm mb-1" id="dbl-mode" name="dbl_mode"{% if foreign_rbl %} disabled{% endif %}>
+            <option value="off"{% if settings.dbl_mode == "off" %} selected{% endif %}>Disabled</option>
+            <option value="public"{% if settings.dbl_mode == "public" %} selected{% endif %}>Enable public DBL · I meet Spamhaus eligibility requirements</option>
+            {% if legacy_dbl %}<option value="preserve"{% if settings.dbl_mode == "preserve" %} selected{% endif %}>Keep existing public DBL settings</option>{% endif %}
+        </select>
+        <p class="form-text">Public access requires eligible low-volume, non-commercial use and an accepted DNS resolver. Apply tests both a listed and an unlisted test domain before enabling the built-in Rspamd check. DQS subscribers can configure it in their own <code>rbl.conf</code>. <a href="https://www.spamhaus.org/blocklists/dnsbl-fair-use-policy/">Spamhaus DNSBL Fair Use Policy</a></p>
         <button type="submit" class="btn btn-primary btn-sm">Save</button>
     </div>
 </div>
@@ -267,7 +298,7 @@
                 <tr>
                     <td><code>{{ f.name }}</code>
                         {% if f.managed %}<span class="badge text-bg-secondary fw-normal">boxwatchr</span>{% endif %}
-                        {% if f.foreign %}<div class="small text-warning">Not written by boxwatchr. {% if f.name == "multimap.conf" %}boxwatchr leaves it alone, so the blocklist feeds are not passed to rspamd.{% else %}Saving the settings replaces it and keeps a copy as {{ f.name }}.bak.{% endif %}</div>{% endif %}
+                        {% if f.foreign %}<div class="small text-warning">Custom configuration. {% if f.name == "multimap.conf" %}The blocklist feeds require the managed multimap configuration.{% elif f.name == "rbl.conf" %}This file controls DNS block lists.{% else %}Saving the settings replaces it and keeps a copy as {{ f.name }}.bak.{% endif %}</div>{% endif %}
                     </td>
                     <td class="small text-secondary">{{ "{:,}".format(f.size) }} bytes</td>
                     <td class="text-end">

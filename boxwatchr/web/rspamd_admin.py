@@ -48,7 +48,9 @@ def _render(code=200, settings=None, errors=(), result=None, editor=None):
                       for scanner, entry in saved["antivirus"].items()
                       for key, value in entry.items() if key in _SECRET_KEYS},
         icap_products=rspamd_admin.ICAP_PRODUCTS,
-        rbl_names=rspamd_admin.RBL_NAMES,
+        rbl_names=[name for name in rspamd_admin.RBL_NAMES if name != "DBL"],
+        legacy_dbl=saved["dbl_mode"] == "preserve",
+        foreign_rbl=rspamd_admin.foreign_rbl_file(),
         files=rspamd_admin.list_custom_files(),
         local_d=config.RSPAMD_LOCAL_D,
         errors=errors,
@@ -92,7 +94,8 @@ def rspamd_settings_save():
     raw["autolearn"] = request.form.get("autolearn") == "1"
     raw["check_balance"] = request.form.get("check_balance") == "1"
     enabled = set(request.form.getlist("rbl"))
-    raw["disabled_rbls"] = [name for name in rspamd_admin.RBL_NAMES if name not in enabled]
+    raw["disabled_rbls"] = [name for name in rspamd_admin.RBL_NAMES if name != "DBL" and name not in enabled]
+    raw["dbl_mode"] = request.form.get("dbl_mode", rspamd_admin.load_settings()["dbl_mode"])
     raw["antivirus"] = _antivirus_form(request.form)
 
     ok, errors, output = rspamd_admin.save_settings(raw)
@@ -102,6 +105,8 @@ def rspamd_settings_save():
     for name in rspamd_admin.foreign_scanner_files():
         flash("%s in local.d was not written by boxwatchr, so it was left alone. The scanners on this page "
               "are not used until you remove it." % name, "warning")
+    if rspamd_admin.foreign_rbl_file():
+        flash("The hand-written rbl.conf controls DNS block lists.", "warning")
     if not rspamd_admin.configtest_available():
         flash("Settings saved. %s" % output, "warning")
     else:

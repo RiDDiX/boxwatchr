@@ -4,28 +4,53 @@
 
 {% block page_header %}Presets{% endblock %}
 {% block page_actions %}
-<form method="post" action="/presets/recommended" data-confirm="Enable every low-risk preset plus the executable attachments and DMARC presets for {{ account_name }}?">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-    <button type="submit" class="btn btn-primary btn-sm">Enable recommended set</button>
-</form>
 <a href="/presets/new" class="btn btn-outline-secondary btn-sm">New preset</a>
 {% endblock %}
 
 {% block content %}
 
-<p class="small text-secondary mb-2">
-    Presets are ready-made rule sets. Enabling one adds its rules to this account as
-    <code>[Preset] name: rule</code>; they stay in place when the preset is updated.
-    <code>{spam_folder}</code> is this account's spam folder, found on the server.
-</p>
-<p class="small text-secondary mb-4">
-    Risk says how often a preset catches mail you wanted:
-    <span class="badge {{ risk_badges.low }}">low</span> {{ risk_hints.low }}
-    <span class="badge {{ risk_badges.medium }}">medium</span> {{ risk_hints.medium }}
-    <span class="badge {{ risk_badges.high }}">high</span> {{ risk_hints.high }}
-    The recommended set enables every low-risk built-in preset plus executable attachments and DMARC failures.
-</p>
+{% if recommended_ready or recommended_blocked %}
+<section class="card mb-3" aria-labelledby="recommended-title">
+    <div class="card-header">
+        <h2 class="h6 mb-0" id="recommended-title">Recommended presets</h2>
+        <form method="post" action="/presets/recommended" data-confirm="Enable {{ recommended_ready|length }} recommended preset(s) for {{ account_name }}?">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
+            <button type="submit" class="btn btn-primary btn-sm"{% if not recommended_ready %} disabled{% endif %}>Enable recommended set</button>
+        </form>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            {% if recommended_ready %}
+            <div class="{{ 'col-md-6' if recommended_blocked else 'col-12' }}">
+                <h3 class="h6 text-success">Ready to enable</h3>
+                <ul class="small mb-0 ps-3">
+                    {% for name in recommended_ready %}<li>{{ name }}</li>{% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+            {% if recommended_blocked %}
+            <div class="{{ 'col-md-6' if recommended_ready else 'col-12' }}">
+                <h3 class="h6 text-warning">Requires setup</h3>
+                <ul class="small mb-0 ps-3">
+                    {% for name, reason in recommended_blocked %}<li><strong>{{ name }}</strong><div class="text-secondary">{{ reason }}</div></li>{% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</section>
+{% endif %}
+
+<details class="small mb-3">
+    <summary>How presets and risk levels work</summary>
+    <p class="text-secondary mt-2 mb-2">Enabling a preset adds ready-made rules to this account. The rules stay in place when a preset is updated. <code>{spam_folder}</code> uses this account's spam folder.</p>
+    <ul class="text-secondary list-unstyled mb-0">
+        {% for risk in ('low', 'medium', 'high') %}
+        <li class="mb-1"><span class="badge {{ risk_badges[risk] }}">{{ risk }} risk</span> {{ risk_hints[risk] }}</li>
+        {% endfor %}
+    </ul>
+</details>
 
 {% if not categories %}
 <div class="card">
@@ -40,23 +65,25 @@
 <div class="row g-3">
     {% for preset in presets %}
     <div class="col-12 col-xl-6">
-        <div class="card h-100{% if preset.enabled %} border-success{% endif %}" data-preset="{{ preset.id }}">
+        <div class="card h-100{% if preset.enabled %} border-success{% endif %}" id="preset-{{ preset.id }}" data-preset="{{ preset.id }}">
             <div class="card-body">
                 <div class="d-flex align-items-start justify-content-between gap-2">
-                    <div>
+                    <div class="min-w-0 text-break">
                         <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
-                            <a href="/presets/{{ preset.id }}" class="fw-semibold text-decoration-none">{{ preset.name }}</a>
+                            <h3 class="h6 mb-0"><a href="/presets/{{ preset.id }}">{{ preset.name }}</a></h3>
                             <span class="badge {{ risk_badges.get(preset.risk, 'text-bg-secondary') }}" title="{{ risk_hints.get(preset.risk, '') }}">{{ preset.risk }} risk</span>
                             {% if not preset.built_in %}<span class="badge text-bg-secondary">custom</span>{% endif %}
                             {% if preset.update_available %}<span class="badge text-bg-info" title="A newer version ships with this boxwatchr release and is installed on the next start.">update available</span>{% endif %}
                             {% if preset.enabled %}<span class="badge text-bg-success">active</span>{% endif %}
+                            {% if preset.unmet %}<span class="badge text-bg-warning">Requires setup</span>{% endif %}
                         </div>
                         <p class="small text-secondary mb-1">{{ preset.description }}</p>
                     </div>
                     <form method="post" action="/presets/{{ preset.id }}/toggle" class="flex-shrink-0">
                         <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-                        <button type="submit" class="btn btn-sm {% if preset.enabled %}btn-outline-warning{% else %}btn-outline-success{% endif %}">
+                        <input type="hidden" name="enabled" value="{{ '0' if preset.enabled else '1' }}">
+                        <button type="submit" class="btn btn-sm {% if preset.enabled %}btn-outline-warning{% else %}btn-outline-success{% endif %}" aria-label="{{ 'Disable' if preset.enabled else 'Enable' }} {{ preset.name }}">
                             {% if preset.enabled %}Disable{% else %}Enable{% endif %}
                         </button>
                     </form>
@@ -92,10 +119,10 @@
                 <div class="small text-secondary mt-2"><i class="bi bi-flag me-1"></i>Flag only on this account: never moves or learns.</div>
                 {% endif %}
                 <div class="d-flex gap-2 mt-3 flex-wrap">
-                    <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit</a>
-                    <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Actions</a>
+                    <a href="/presets/{{ preset.id }}/edit" class="btn btn-outline-secondary btn-sm">Edit definition</a>
+                    <a href="/presets/{{ preset.id }}/actions" class="btn btn-outline-secondary btn-sm">Account actions</a>
                     {% if not preset.built_in %}
-                    <form method="post" action="/presets/{{ preset.id }}/delete" data-confirm="Delete preset {{ preset.name }}?">
+                    <form method="post" action="/presets/{{ preset.id }}/delete" data-confirm="Delete {{ preset.name }} and remove its rules from every account?">
                         <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
                     </form>

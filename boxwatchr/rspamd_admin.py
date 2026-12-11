@@ -29,6 +29,11 @@ logger = get_logger("boxwatchr.rspamd_admin")
 ENTRYPOINT = "/docker-entrypoint.sh"
 SUPERVISORCTL = "supervisorctl"
 RSPAMD_VERSION_FILE = "/app/RSPAMD_VERSION"
+RSPAMD_STATE_FILE = "/run/boxwatchr/rspamd-state.json"
+_SCAN_GUARD = "return function(task) return not task:get_request_header('Boxwatchr-Scan-Only') end"
+_DBL_PUBLIC_ZONE = "dbl.spamhaus.org"
+_DBL_MODES = ("off", "public", "preserve")
+_DBL_MODE_LINE = "# Spamhaus DBL mode: "
 RELEASES_URL = "https://api.github.com/repos/rspamd/rspamd/releases/latest"
 UPDATE_NOTE = (
     "rspamd ships inside the boxwatchr image. To update, pull or rebuild the image; "
@@ -98,11 +103,12 @@ DEFAULT_SETTINGS = {
     "add_header": 6.0,
     "greylist": 4.0,
     "min_learns": 200,
-    "autolearn": True,
+    "autolearn": False,
     "spam_threshold": 6.0,
     "ham_threshold": -0.5,
     "check_balance": True,
     "disabled_rbls": [],
+    "dbl_mode": "off",
     "antivirus": ANTIVIRUS_DEFAULTS,
 }
 
@@ -141,6 +147,10 @@ def _read(path):
 
 def _local_path(name):
     return os.path.join(config.RSPAMD_LOCAL_D, name)
+
+
+def _legacy_defaults():
+    return (_read(os.path.join(config.DATA_DIR, ".rspamd-install")) or "").strip() == "legacy"
 
 
 # ---------------------------------------------------------------------------
@@ -210,19 +220,25 @@ def get_status():
     stat = spam.get_stat()
     stat = stat if isinstance(stat, dict) else None
     ping = _controller_get("/ping")
-    installed = (stat or {}).get("version") or (_read(RSPAMD_VERSION_FILE) or "").strip() or None
+    version = (stat or {}).get("version")
+    if version and stat.get("dev"):
+        version += "-dev"
+    installed = (_read(RSPAMD_VERSION_FILE) or "").strip() or None
     latest = latest_release()
-    installed_tuple = _version_tuple(installed)
+    installed_tuple = _version_tuple(version or installed)
     latest_tuple = _version_tuple(latest)
     actions = (stat or {}).get("actions")
     return {
         "reachable": stat is not None,
         "ping": ping is not None and "pong" in ping.text,
-        "version": installed,
+        "version": version,
+        "installed_version": installed,
         "uptime": _duration((stat or {}).get("uptime")),
         "scanned": (stat or {}).get("scanned"),
         "learned": (stat or {}).get("learned"),
         "learns": spam.bayes_learns(stat),
+        "bayes": bayes_status(stat),
+        "runtime": runtime_state() if stat is not None else {},
         "actions": sorted(actions.items()) if isinstance(actions, dict) else [],
         "maps": boxwatchr_maps(),
         "latest": latest,
@@ -230,6 +246,119 @@ def get_status():
         "update_available": bool(installed_tuple and latest_tuple and latest_tuple > installed_tuple),
         "update_note": UPDATE_NOTE,
     }
+
+
+def runtime_state():
+    try:
+        state = json.loads(_read(RSPAMD_STATE_FILE) or "{}")
+    except ValueError:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def bayes_status(stat):
+    """Report the threshold of the active classifier and its Redis learn counts."""
+    stat = stat if isinstance(stat, dict) else {}
+    state = runtime_state() if stat else {}
+    learns = spam.bayes_learns(stat)
+    classifiers = [
+        entry["classifier"]
+        for entry in (stat or {}).get("statfiles") or []
+        if isinstance(entry, dict) and entry.get("symbol") in ("BAYES_SPAM", "BAYES_HAM")
+        and isinstance(entry.get("classifier"), dict)
+    ]
+    thresholds = {entry["min_learns"] for entry in classifiers if isinstance(entry.get("min_learns"), int)}
+    min_learns = next(iter(thresholds)) if len(thresholds) == 1 else None
+    if not thresholds:
+        min_learns = state.get("min_learns")
+    ready = None
+    if learns is not None and min_learns is not None and not any(entry.get("per_user") for entry in classifiers):
+        ready = min(learns.values()) >= min_learns
+    return {
+        "min_learns": min_learns,
+        "learns": learns,
+        "ready": ready,
+        "mode": state.get("autolearn"),
+    }
+
+
+def _dbl_resolver_error():
+    """Probe the published DBL listed and unlisted names through Rspamd's resolver."""
+    for domain, expected in (("dbltest.com", (0, {"127.0.1.2"})), ("example.com", (3, set()))):
+        response, records = netcheck.dns_a_records(domain + "." + _DBL_PUBLIC_ZONE)
+        if (response, records) == expected:
+            continue
+        if "127.255.255.254" in records:
+            return "Spamhaus refused the public resolver."
+        if "127.255.255.255" in records:
+            return "Spamhaus refused queries because its usage limit was exceeded."
+        if any(addr.startswith("127.255.255.") for addr in records):
+            return "Spamhaus returned a provider error."
+        if response is None:
+            return "The resolver did not return a usable DBL answer."
+        if response not in (0, 3):
+            return "The resolver returned a DNS error during the DBL test."
+        return "The resolver returned an unexpected answer for the DBL %s test." % (
+            "listed" if domain == "dbltest.com" else "unlisted")
+    return None
+
+
+def _effective_config(section):
+    code, output = _run(["rspamadm", "configdump", "-j", section], CONFIGTEST_TIMEOUT)
+    if code == 0:
+        # Warnings may precede the JSON. They may also contain credentials from custom overrides.
+        start = output.find("\n{")
+        try:
+            value = json.loads(output[start + 1:] if start >= 0 else output)
+            if isinstance(value, dict):
+                return value
+        except ValueError:
+            pass
+    return {}
+
+
+def _runtime_dbl(local_d, fallback):
+    path = os.path.join(local_d, "rbl.conf")
+    local = _read(path) or ""
+    mode = next((line[len(_DBL_MODE_LINE):] for line in local.splitlines() if line.startswith(_DBL_MODE_LINE)), None)
+    rbl = _effective_config("rbl")
+    dbl = (rbl.get("rbls") or {}).get("DBL") or {}
+    if rbl.get("enabled") is False or dbl.get("enabled") is False:
+        return "off", None
+    if not dbl:
+        return "unknown", None
+    if dbl.get("rbl") != _DBL_PUBLIC_ZONE:
+        return "custom", None
+    if mode == "public" or mode == "preserve" or (mode is None and _legacy_defaults() and not fallback):
+        error = _dbl_resolver_error()
+        if error is None:
+            return "public", None
+    else:
+        error = None
+    gate = os.path.join(local_d, ".boxwatchr-dbl-gate")
+    write_atomic(gate, "rbls { DBL { enabled = false; } }\n")
+    write_atomic(path, local + '\n.include(priority=2,duplicate=merge) "%s"\n' % gate)
+    return ("blocked", error) if error else ("off", None)
+
+
+def prepare_runtime(fallback):
+    """Record the effective configuration prepared for the next worker."""
+    dbl, dbl_error = _runtime_dbl("/etc/rspamd/local.d", fallback)
+    classifiers = _effective_config("classifier")
+    bayes = classifiers.get("bayes") or {}
+    scan_guard = bool(classifiers)
+    for entries in classifiers.values():
+        for entry in entries if isinstance(entries, list) else [entries]:
+            conditions = entry.get("learn_condition", []) if isinstance(entry, dict) else []
+            scan_guard &= _SCAN_GUARD in (conditions if isinstance(conditions, list) else [conditions])
+    autolearn = bayes.get("autolearn", False) if isinstance(bayes, dict) and bayes else None
+    min_learns = bayes.get("min_learns") if isinstance(bayes, dict) else None
+    write_atomic(RSPAMD_STATE_FILE, json.dumps({
+        "fallback": fallback, "dbl": dbl, "dbl_error": dbl_error, "scan_guard": scan_guard,
+        "min_learns": min_learns, "autolearn": bool(autolearn) if autolearn is not None else None,
+    }))
+    if dbl_error:
+        logger.warning("Spamhaus DBL disabled: %s", dbl_error)
 
 
 def latest_release():
@@ -428,6 +557,11 @@ def validate_settings(raw, *, legacy=False):
         errors.append("Unknown RBL name(s): %s" % ", ".join(unknown))
     else:
         settings["disabled_rbls"] = [n for n in RBL_NAMES if n in disabled]
+    dbl_mode = raw.get("dbl_mode", DEFAULT_SETTINGS["dbl_mode"])
+    if dbl_mode not in _DBL_MODES:
+        errors.append("Pick a Spamhaus DBL access option.")
+    else:
+        settings["dbl_mode"] = "off" if "DBL" in (settings.get("disabled_rbls") or []) else dbl_mode
 
     if {"reject", "add_header"} <= settings.keys() and settings["add_header"] >= settings["reject"]:
         errors.append("The add header threshold must be lower than the reject threshold.")
@@ -466,17 +600,21 @@ def _decrypt(value, where):
 
 def load_settings():
     """Saved settings, or the defaults when nothing valid is saved."""
+    defaults = copy.deepcopy(DEFAULT_SETTINGS)
+    if _legacy_defaults():
+        defaults.update(autolearn=True, dbl_mode="preserve")
     try:
         stored = _with_secrets(json.loads(get_config("rspamd_settings", "") or "{}"), _decrypt)
     except Exception as e:
         logger.warning("Could not read the saved rspamd settings, using defaults: %s", e)
         stored = {}
     if not isinstance(stored, dict) or not stored:
-        return copy.deepcopy(DEFAULT_SETTINGS)
-    settings, errors = validate_settings(dict(DEFAULT_SETTINGS, **stored), legacy=True)
+        return defaults
+    stored.setdefault("dbl_mode", "preserve")
+    settings, errors = validate_settings(dict(defaults, **stored), legacy=True)
     if errors:
         logger.warning("Saved rspamd settings are invalid, using defaults: %s", " ".join(errors))
-        return copy.deepcopy(DEFAULT_SETTINGS)
+        return defaults
     return settings
 
 
@@ -550,9 +688,16 @@ def render_files(settings):
         "min_learns = %d;\n"
     ) % settings["min_learns"] + autolearn
     rbl = None
-    if settings["disabled_rbls"]:
-        rbl = header + "rbls {\n" + "".join(
-            "  %s { enabled = false; }\n" % name for name in settings["disabled_rbls"]) + "}\n"
+    disabled = list(settings["disabled_rbls"])
+    mode = settings["dbl_mode"]
+    default_mode = "preserve" if _legacy_defaults() else "off"
+    if mode == "off" and mode != default_mode and "DBL" not in disabled:
+        disabled.append("DBL")
+    if mode != default_mode:
+        rbl = header + _DBL_MODE_LINE + mode + "\n"
+    if disabled:
+        rbl = (rbl or header) + "rbls {\n" + "".join(
+            "  %s { enabled = false; }\n" % name for name in disabled) + "}\n"
     antivirus, external = render_antivirus(settings.get("antivirus"))
     return {"actions.conf": actions, "classifier-bayes.conf": bayes, "rbl.conf": rbl,
             "antivirus.conf": header + antivirus, "external_services.conf": header + external}
@@ -607,6 +752,10 @@ def foreign_scanner_files():
             if not (_read(_local_path(name)) or MANAGED_HEADER).startswith(MANAGED_HEADER)]
 
 
+def foreign_rbl_file():
+    return not (_read(_local_path("rbl.conf")) or MANAGED_HEADER).startswith(MANAGED_HEADER)
+
+
 def _leave_scanner_files(files):
     """Take out of files the scanner files boxwatchr must not write: one the
     user wrote stays as it is, like multimap.conf, and one that would only
@@ -618,6 +767,8 @@ def _leave_scanner_files(files):
     for name in SCANNER_FILES:
         if files.get(name) == _HEADER_LINE + _SCANNERS_OFF and _read(_local_path(name)) is None:
             del files[name]
+    if foreign_rbl_file():
+        files.pop("rbl.conf", None)
     return files
 
 
@@ -658,6 +809,8 @@ def save_settings(raw):
     settings, errors = validate_settings(raw)
     if errors:
         return False, errors, ""
+    if settings["dbl_mode"] == "preserve" and load_settings()["dbl_mode"] != "preserve":
+        return False, ["Confirm eligibility before enabling the Spamhaus public DBL."], ""
     try:
         stored = json.dumps(_with_secrets(settings, lambda value, _where: crypto.encrypt_password(value)))
     except RuntimeError as e:
@@ -759,6 +912,9 @@ def _restart():
     lines = output.splitlines()
     ok = any(line.rstrip().endswith(": started") for line in lines) \
         and not any("spawn error" in line or "abnormal termination" in line for line in lines)
+    if ok and runtime_state().get("fallback"):
+        ok = False
+        output += "\nrspamd started using built-in configuration after rejecting the local overrides."
     logger.info("rspamd restart: %s (exit code %s)", "done" if ok else "failed", code)
     return ok, _tail(output)
 

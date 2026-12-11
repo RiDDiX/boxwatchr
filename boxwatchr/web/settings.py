@@ -4,7 +4,7 @@ import platform
 import re
 import sqlite3
 from flask import abort, flash, redirect, render_template, request, url_for
-from boxwatchr import config, database, netcheck, spam
+from boxwatchr import blocklists, config, database, netcheck, spam
 from boxwatchr.database import bulk_set_config, get_config
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _days, _LEVELS, APP_VERSION, logger
 
@@ -198,11 +198,14 @@ def settings_processing_save():
     values = {key: "true" if form.get(key) == "1" else "false" for key, _label, _hint in PROCESSING_FLAGS}
     values.update({"retro_scan_days": str(retro_days), "llm_url": llm_url, "llm_model": llm_model})
     values.update({key: form.get(key, "").strip() for key, _label in LOOKUP_KEYS})
+    previous_abuse_key = config.get("hash_mb_key")
     config.save(values)
     # A blank field keeps a saved key; removing one is its own checkbox.
     cleared = {key: "" for key, _label in LOOKUP_KEYS if form.get("clear_" + key) == "1"}
     if cleared:
         bulk_set_config(cleared)
+    if config.get("hash_mb_key") != previous_abuse_key:
+        blocklists.shared_auth_changed()
     config.reload()
     logger.info("Processing settings saved")
     flash("Settings saved.", "success")

@@ -19,7 +19,7 @@
                 }
                 data.sources.forEach(function (s) {
                     var cell = root.querySelector("[data-status-for=\"" + CSS.escape(s.id) + "\"]");
-                    if (cell) cell.textContent = s.running ? "refreshing..." : (s.last_status || "not fetched yet");
+                    if (cell) cell.textContent = s.running ? "Refreshing…" : s.display_status;
                 });
                 setTimeout(poll, 3000);
             })

@@ -1,0 +1,29 @@
+<nav class="nav nav-pills protection-tabs mb-3" aria-label="Protection">
+    {% for href, label, icon in [
+        ('/blocklists', 'Feed catalog', 'bi-rss'),
+        ('/lists', 'My allow/block entries', 'bi-list-check'),
+        ('/rules', 'Rules', 'bi-funnel')
+    ] %}
+    <a class="nav-link{% if nav_active == href %} active{% endif %}" href="{{ href }}"{% if nav_active == href %} aria-current="{{ 'page' if request.path == href else 'location' }}"{% endif %}>
+        <i class="bi {{ icon }}" aria-hidden="true"></i>{{ label }}
+    </a>
+    {% endfor %}
+</nav>
+{% if nav_active == '/rules' %}
+<nav class="nav nav-underline mb-3" aria-label="Rule setup">
+    {% for href, label in [('/rules', 'Manage rules'), ('/presets', 'Presets')] %}
+    {% set current = request.path == href or request.path.startswith(href ~ '/') %}
+    <a class="nav-link{% if current %} active{% endif %}" href="{{ href }}"{% if current %} aria-current="{{ 'page' if request.path == href else 'location' }}"{% endif %}>{{ label }}</a>
+    {% endfor %}
+</nav>
+{% endif %}
+<div class="protection-context">
+    {% if nav_active == '/blocklists' %}
+    <span class="badge scope-badge"><i class="bi bi-globe2 me-1" aria-hidden="true"></i>Global catalog</span>
+    {% elif request.endpoint in ('preset_new', 'preset_edit', 'preset_detail') %}
+    <span class="badge scope-badge"><i class="bi bi-globe2 me-1" aria-hidden="true"></i>Global preset definition</span>
+    {% elif resolved_account_id %}
+    <span class="badge scope-badge"><i class="bi bi-person me-1" aria-hidden="true"></i>Account · {{ selected_account_name if selected_account_id else all_accounts[0].name }}</span>
+    {% endif %}
+    <a class="btn btn-outline-secondary btn-sm" href="/rescan#historical-preview"><i class="bi bi-clock-history me-1" aria-hidden="true"></i>Preview historical mail</a>
+</div>

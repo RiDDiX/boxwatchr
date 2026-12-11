@@ -1,10 +1,12 @@
 import json
 import os
 import socket
+import struct
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import support
 from boxwatchr import config, database, netcheck, rspamd_admin, spam
@@ -15,7 +17,7 @@ HEADER = "# Managed by boxwatchr. Edit these values on the rspamd page; changes 
 def form(**overrides):
     raw = {
         "reject": "15", "add_header": "6", "greylist": "4", "min_learns": "200",
-        "spam_threshold": "6", "ham_threshold": "-0.5", "autolearn": True, "check_balance": True,
+        "spam_threshold": "6", "ham_threshold": "-0.5", "autolearn": False, "check_balance": True,
         "disabled_rbls": [],
     }
     raw.update(overrides)
@@ -89,14 +91,26 @@ class SettingsTests(AdminTestCase):
             "new_schema = true;\n"
             "min_tokens = 11;\n"
             "min_learns = 200;\n"
-            "autolearn {\n"
-            "    spam_threshold = 6.0;\n"
-            "    ham_threshold = -0.5;\n"
-            "    check_balance = true;\n"
-            "    min_balance = 0.9;\n"
-            "}\n"
+            "autolearn = false;\n"
         ))
         self.assertIsNone(files["rbl.conf"])
+
+    def test_existing_learning_and_dbl_choices(self):
+        with mock.patch.object(rspamd_admin, "_legacy_defaults", return_value=True):
+            settings = rspamd_admin.load_settings()
+            self.assertTrue(settings["autolearn"])
+            self.assertEqual(settings["dbl_mode"], "preserve")
+            self.assertIn("min_balance = 0.9", rspamd_admin.render_files(settings)["classifier-bayes.conf"])
+            self.assertTrue(rspamd_admin.save_settings(form(dbl_mode="off"))[0])
+            self.assertFalse(rspamd_admin.load_settings()["autolearn"])
+            self.assertIn("DBL { enabled = false; }", self.read("rbl.conf"))
+
+    def test_dbl_preserves_manual_provider_configuration(self):
+        manual = 'rbls { DBL { rbl = "key.dbl.dq.spamhaus.net"; } }\n'
+        with open(os.path.join(config.RSPAMD_LOCAL_D, "rbl.conf"), "w") as f:
+            f.write(manual)
+        self.assertTrue(rspamd_admin.save_settings(form(dbl_mode="public"))[0])
+        self.assertEqual(self.read("rbl.conf"), manual)
 
     def test_render_custom(self):
         settings, errors = rspamd_admin.validate_settings(form(
@@ -506,6 +520,13 @@ class StatusTests(unittest.TestCase):
             sent.clear()
             spam.check_message(b"x")
             self.assertEqual(sent, {"Content-Type": "text/plain"})
+            sent.clear()
+            spam.check_message(b"x", email_id="live-message")
+            self.assertEqual(sent["Queue-Id"], "live-message")
+            sent.clear()
+            spam.check_message(b"x", email_id="historical-message", scan_only=True)
+            self.assertEqual(sent, {"Content-Type": "text/plain", "Boxwatchr-Scan-Only": "1",
+                                    "Flags": "no_stat,no_log"})
         finally:
             spam.requests.Session.request = original
 
@@ -519,6 +540,35 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(spam.bayes_learns(stat), {"spam": 12, "ham": 8})
         self.assertIsNone(spam.bayes_learns(None))
         self.assertIsNone(spam.bayes_learns({"statfiles": []}))
+
+    def test_bayes_threshold_is_reported_by_running_classifier(self):
+        stat = {"statfiles": [
+            {"symbol": "BAYES_SPAM", "revision": 200, "classifier": {"min_learns": 200}},
+            {"symbol": "BAYES_HAM", "revision": 199, "classifier": {"min_learns": 200}},
+        ]}
+        self.assertFalse(rspamd_admin.bayes_status(stat)["ready"])
+        stat["statfiles"][1]["revision"] += 1
+        self.assertTrue(rspamd_admin.bayes_status(stat)["ready"])
+        self.assertIsNone(rspamd_admin.bayes_status(None)["ready"])
+
+    def test_dbl_resolver_requires_positive_and_negative_controls(self):
+        for responses, expected in (
+            ([(0, {"127.0.1.2"}), (3, set())], None),
+            ([(0, {"127.0.1.2"}), (0, {"127.0.1.2"})], "unlisted test"),
+            ([(0, {"127.255.255.254"})], "refused the public resolver"),
+            ([(0, {"127.0.1.2", "127.255.255.255"})], "usage limit"),
+            ([(2, set())], "DNS error"),
+            ([(None, set())], "usable DBL answer"),
+        ):
+            with self.subTest(responses=responses):
+                with mock.patch.object(netcheck, "dns_a_records", side_effect=responses) as query:
+                    error = rspamd_admin._dbl_resolver_error()
+                self.assertEqual(query.call_args_list[0].args, ("dbltest.com.dbl.spamhaus.org",))
+                if expected is None:
+                    self.assertIsNone(error)
+                    self.assertEqual(query.call_args_list[1].args, ("example.com.dbl.spamhaus.org",))
+                else:
+                    self.assertIn(expected, error)
 
 
 class DnsProbeTests(unittest.TestCase):
@@ -537,6 +587,15 @@ class DnsProbeTests(unittest.TestCase):
         if reply is not None:
             threading.Thread(target=run, daemon=True).start()
         return sock.getsockname()
+
+    def test_reads_compressed_a_answer(self):
+        def reply(query):
+            header = query[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+            answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + b"\x7f\x00\x01\x02"
+            return header + query[12:] + answer
+
+        self.assertEqual(netcheck.dns_a_records("dbltest.com.dbl.spamhaus.org", server=self.serve(reply)),
+                         (0, {"127.0.1.2"}))
 
     def test_query_format(self):
         query = netcheck._dns_query("maps.rspamd.com", 0x1234)
