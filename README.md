@@ -1324,6 +1324,8 @@ The optional ClamAV container keeps its signatures in the Docker volume `clamav-
 
 **The dashboard won't load**
 
+If your browser shows `ERR_CONNECTION_RESET`, check the address bar first. Since 3.0.0, port 8143 requires HTTPS. Change `http://` to `https://` in your dashboard URL, keep the same hostname and port, and update your bookmark. On the Docker host, open `https://localhost:8143`. For certificate setup or access from another computer, see [After starting](#after-starting).
+
 Give it a minute after first startup. rspamd and the DNS resolver take a moment to initialize. Check `docker compose logs boxwatchr -f` to follow what's happening. If you upgraded from an older version, check your port mapping (see [Upgrading from an older version](#upgrading-from-an-older-version)).
 
 **The setup wizard says the setup token is wrong**
