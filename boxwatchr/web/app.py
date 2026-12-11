@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import secrets
+import ssl
 import threading
 import logging
 import uuid
@@ -13,7 +14,7 @@ from flask import Flask, abort, flash, jsonify, make_response, redirect, render_
 from werkzeug.middleware.proxy_fix import ProxyFix
 from boxwatchr import config, imap, watchers
 from boxwatchr.crypto import encrypt_password, decrypt_password
-from boxwatchr.database import get_config, set_config, bulk_set_config, upsert_account, get_first_account, get_all_accounts, get_account
+from boxwatchr.database import get_config, set_config, bulk_set_config, write_account, get_all_accounts, get_account
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.web")
@@ -29,7 +30,7 @@ app = Flask(__name__, template_folder="templates")
 
 _LOGS_PAGE_SIZE = 100
 _LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"]
-_TLS_MODES = ["ssl", "starttls", "none"]
+_TLS_MODES = imap.TLS_MODES
 
 _PBKDF2_ITERATIONS = 600000
 _LEGACY_PBKDF2_ITERATIONS = 260000
@@ -226,53 +227,35 @@ def _days(form, key):
     except ValueError:
         return 0
 
-def _save_app_config(form):
-    host = form.get("imap_host", "").strip()
-    port = form.get("imap_port", "993").strip()
-    username = form.get("imap_username", "").strip()
-    new_password = form.get("imap_password", "")
-    folder = form.get("imap_folder", "").strip()
-    tls_mode = form.get("tls_mode", "ssl").strip()
-    if tls_mode not in _TLS_MODES:
-        tls_mode = "ssl"
-
-    existing_account = get_first_account()
-    existing_encrypted = existing_account["password"] if (existing_account and not new_password) else ""
-
-    try:
-        port_int = int(port)
-    except ValueError:
-        port_int = 993
-
-    account_id = config.ACCOUNT_ID if config.ACCOUNT_ID else str(uuid.uuid4())
-    account_name = form.get("account_name", "Default").strip() or "Default"
-    encrypted_password = encrypt_password(new_password) if new_password else existing_encrypted
-
-    upsert_account(
-        account_id=account_id,
-        name=account_name,
-        host=host,
-        port=port_int,
-        username=username,
-        password=encrypted_password,
-        folder=folder,
-        poll_interval=60,
-        tls_mode=tls_mode,
-    )
+def _save_app_config(conn, form, *, mailbox=True):
+    if mailbox:
+        existing = conn.execute("SELECT id FROM accounts ORDER BY created_at, rowid LIMIT 1").fetchone()
+        write_account(
+            conn,
+            account_id=existing["id"] if existing else str(uuid.uuid4()),
+            name=form.get("account_name", "Default").strip() or "Default",
+            host=form["imap_host"].strip(),
+            port=int(form.get("imap_port", "993")),
+            username=form["imap_username"].strip(),
+            password=encrypt_password(form["imap_password"]),
+            folder=form["imap_folder"].strip(),
+            poll_interval=60,
+            tls_mode=form.get("tls_mode", "ssl").strip(),
+        )
 
     log_level = form.get("log_level", "INFO").strip().upper()
     if log_level not in _LEVELS:
         log_level = "INFO"
 
-    dry_run = form.get("dry_run") == "true"
+    dry_run = not mailbox or form.get("dry_run") == "true"
     check_for_updates = form.get("check_for_updates") != "false"
 
     disable_password = form.get("disable_password") == "1"
     new_web_password_raw = form.get("web_password", "")
-    if disable_password:
-        web_password_stored = ""
-    elif new_web_password_raw:
+    if new_web_password_raw and (not disable_password or not mailbox):
         web_password_stored = _hash_password(new_web_password_raw)
+    elif disable_password:
+        web_password_stored = ""
     else:
         web_password_stored = config.WEB_PASSWORD
 
@@ -283,7 +266,8 @@ def _save_app_config(form):
         "db_prune_days": str(_days(form, "db_prune_days")),
         "email_prune_days": str(_days(form, "email_prune_days")),
         "check_for_updates": "true" if check_for_updates else "false",
-    })
+        "setup_complete": "true",
+    }, conn=conn)
 
     return web_password_stored
 
@@ -497,14 +481,18 @@ def _security_headers(response):
 def index():
     return redirect(url_for("dashboard"))
 
-def _run_server():
+def _dashboard_server():
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     logging.getLogger("werkzeug").propagate = False
     logging.getLogger("flask").setLevel(logging.ERROR)
     logging.getLogger("flask").propagate = False
     from werkzeug.serving import make_server
-    server = make_server("0.0.0.0", config.WEB_PORT, app, threaded=True)
-    server.serve_forever()
+    if bool(os.environ.get("WEB_TLS_CERT")) != bool(os.environ.get("WEB_TLS_KEY")):
+        raise ValueError("Set WEB_TLS_CERT and WEB_TLS_KEY together.")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain(config.WEB_TLS_CERT, config.WEB_TLS_KEY)
+    return make_server("0.0.0.0", config.WEB_PORT, app, threaded=True, ssl_context=tls)
 
 def _setup_token_path():
     return os.path.join(config.DATA_DIR, "setup-token")
@@ -530,13 +518,13 @@ def init_app():
     app.secret_key = _get_or_create_session_secret()
     app.config.update(
         SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SAMESITE="Strict",
-        SESSION_COOKIE_SECURE=bool(config.SECURE_COOKIES),
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=True,
         PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,
     )
     if config.TRUST_PROXY and not isinstance(app.wsgi_app, ProxyFix):
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=0, x_host=0)
     import boxwatchr.web.login  # noqa: F401
     import boxwatchr.web.setup  # noqa: F401
     import boxwatchr.web.config  # noqa: F401
@@ -560,8 +548,9 @@ def init_app():
 
 def start_dashboard():
     init_app()
+    server = _dashboard_server()
     if not config.SETUP_COMPLETE:
         _ensure_setup_token()
-    t = threading.Thread(target=_run_server, daemon=True, name="web-server")
+    t = threading.Thread(target=server.serve_forever, daemon=True, name="web-server")
     t.start()
     logger.debug("Web server started on port %s", config.WEB_PORT)

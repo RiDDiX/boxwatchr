@@ -5,13 +5,13 @@ from boxwatchr.web.app import app, _require_auth, _require_csrf, logger
 from boxwatchr.web.settings import GROUPS
 
 _FIELD_LABELS = {
-    "url": "Webhook URL",
-    "server": "ntfy server (blank for ntfy.sh)",
+    "url": "Webhook HTTPS URL",
+    "server": "ntfy HTTPS server (blank for ntfy.sh)",
     "topic": "Topic",
     "token": "Access token",
     "bot_token": "Bot token",
     "chat_id": "Chat ID",
-    "homeserver": "Homeserver",
+    "homeserver": "HTTPS homeserver",
     "room": "Room ID or alias",
     "user": "User",
     "password": "Password",
@@ -20,7 +20,6 @@ _FIELD_LABELS = {
 _KIND_LABELS = {"webhook": "Webhook (JSON POST)", "ntfy": "ntfy", "telegram": "Telegram", "matrix": "Matrix",
                 "email": "E-mail"}
 _CADENCES = ("off", "daily", "weekly")
-_TLS = ("starttls", "ssl", "none")
 _ADDRESS_RE = re.compile(r"^[^@\s,]+@[^@\s,]+$")
 
 
@@ -53,7 +52,7 @@ def render_notifications(code=200, form_channel=None):
         events=notify.EVENTS,
         form_channel=form_channel,
         cadences=_CADENCES,
-        tls_modes=_TLS,
+        tls_modes=notify.SMTP_TLS_MODES,
         digest={"cadence": config.get("digest_cadence"), "to": config.get("digest_to")},
         smtp={key: config.get("smtp_" + key) for key in ("host", "port", "tls", "user", "from")},
         smtp_password_saved=bool(config.get("smtp_password")),
@@ -142,8 +141,8 @@ def notification_smtp():
     port = form.get("smtp_port", "").strip()
     sender = form.get("smtp_from", "").strip()
     errors = []
-    if tls not in _TLS:
-        errors.append("Pick an encryption mode.")
+    if tls not in notify.SMTP_TLS_MODES:
+        errors.append("Select STARTTLS or SSL.")
     if port and (not port.isdigit() or not 0 < int(port) < 65536):
         errors.append("The port must be a number from 1 to 65535.")
     if sender and not _ADDRESS_RE.match(sender.rsplit("<", 1)[-1].rstrip(">")):

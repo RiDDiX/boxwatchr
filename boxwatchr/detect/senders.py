@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET  # noqa: S405 - DOCTYPE and entities are refu
 from datetime import timezone
 from email import message_from_bytes
 from email.utils import getaddresses, parsedate_to_datetime
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import requests
 
@@ -264,17 +264,15 @@ def scan_sent_folder(account, client, job=None):
 
 # ---- CardDAV ----
 
-def _check_url(url):
-    parts = urlsplit(url or "")
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("The CardDAV address must start with http:// or https://.")
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    if netcheck.is_local_target(parts.hostname, port):
+def check_carddav_url(url):
+    origin = netcheck.https_origin(netcheck.require_https(url))
+    if netcheck.is_local_target(*origin):
         raise ValueError("The CardDAV address points at this container.")
+    return origin
 
 
 def _request(method, url, user, password, body, depth):
-    _check_url(url)
+    check_carddav_url(url)
     response = requests.request(
         method, url, data=body.encode("utf-8"), auth=(user, password) if user else None,
         headers={"Depth": depth, "Content-Type": "application/xml; charset=utf-8"},
@@ -282,7 +280,7 @@ def _request(method, url, user, password, body, depth):
     )
     with response:
         if response.status_code != 207:
-            raise ValueError("The CardDAV server answered %s %s." % (response.status_code, response.reason))
+            raise ValueError("The CardDAV server answered HTTP %s." % response.status_code)
         content = bytearray()
         for chunk in response.iter_content(65536):
             content += chunk
@@ -330,14 +328,20 @@ def _cards(content):
     return "\n".join(node.text or "" for node in root.iter(_CARD + "address-data"))
 
 
-def _address_books(url, user, password):
+def _address_books(url, user, password, origin):
     """Child collections of url that are address books (url is a home set)."""
     root = _multistatus(_request("PROPFIND", url, user, password, _PROPFIND_BODY, "1"))
     books = []
     for response in root.iter(_DAV + "response"):
         href = response.findtext(_DAV + "href") or ""
         if response.find(".//%sresourcetype/%saddressbook" % (_DAV, _CARD)) is not None and href:
-            books.append(urljoin(url, href))
+            try:
+                book = urljoin(url, href)
+            except ValueError:
+                raise ValueError("The CardDAV server returned an invalid address book URL.") from None
+            if netcheck.https_origin(netcheck.require_https(book)) != origin:
+                raise ValueError("Use the direct address book URL. The CardDAV server listed a different origin.")
+            books.append(book)
     return books
 
 
@@ -349,14 +353,14 @@ def import_carddav(account, url, user, password, job=None):
     if not account_id:
         raise ValueError("Pick an account.")
     url = (url or "").strip()
-    _check_url(url)
+    origin = check_carddav_url(url)
     found = {}
     try:
         try:
             found.update(parse_vcards(_cards(_request("REPORT", url, user, password, _REPORT_BODY, "1"))))
         except ValueError:
             pass  # not an address book itself; look for the ones below it
-        books = [] if found else _address_books(url, user, password)
+        books = [] if found else _address_books(url, user, password, origin)
         _progress(job, 0, len(books))
         for done, book in enumerate(books, 1):
             if _cancelled(job):
@@ -364,8 +368,9 @@ def import_carddav(account, url, user, password, job=None):
             found.update(parse_vcards(_cards(_request("REPORT", book, user, password, _REPORT_BODY, "1"))))
             _progress(job, done, len(books))
     except requests.RequestException as e:
-        warn_once("carddav", "CardDAV import failed: %s", e)
-        raise ValueError("Could not reach the CardDAV server: %s" % type(e).__name__) from None
+        error = netcheck.request_error(e)
+        warn_once("carddav", "CardDAV import failed: %s", error)
+        raise ValueError(error) from None
     with database.db_connection() as conn:
         stored = _store_trusted(conn, account_id, found, "carddav")
         conn.commit()

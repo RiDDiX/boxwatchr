@@ -9,6 +9,30 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-11
+
+### Added
+
+- Provider-first mailbox setup for Gmail, Outlook / Microsoft 365 and providers configured by admins through `IMAP_OAUTH_PROVIDERS`. Manual IMAP supports verified implicit TLS and STARTTLS.
+- First-run browser sign-in lets admins finish dashboard setup in dry run before adding a mailbox. Interrupted mailbox sign-in can be resumed from Accounts.
+
+### Changed
+
+- The dashboard has translucent navigation and responsive provider cards that respect the browser's reduced-transparency preference.
+- The dashboard serves HTTPS on port 8143 and Compose publishes it on loopback by default. The Thunderbird report add-on is now version 2.0 and requires HTTPS.
+- The optional ClamAV and olefy services use local Unix sockets. Boxwatchr reaches the optional Ollama service through a verified HTTPS proxy. The proxy's HTTP connection to Ollama stays on loopback inside their shared network namespace.
+
+### Security
+
+- IMAP OAuth grants and refreshes are committed atomically only if the account and app settings still match. Mailbox authentication uses the provider's configured IMAP host over verified TLS. OAuth token exchange and OIDC sign-in use verified HTTPS and reject redirects on credential-bearing requests.
+- Rspamd scanning, training and controller requests use verified HTTPS. SMTP requires implicit TLS or mandatory STARTTLS. HTTP integrations such as webhooks, feeds and CardDAV require HTTPS.
+- Updated `filelock` to 4.3.0 to address multiple security advisories. [Upstream release](https://github.com/tox-dev/filelock/releases/tag/4.3.0)
+
+### Upgrade notes
+
+- Update dashboard and API URLs, proxy upstreams, and OAuth and OIDC callback registrations to HTTPS. Verify the generated loopback certificate for local use or supply your own certificate and CA trust for remote access. Update the Thunderbird add-on and its saved server URL.
+- Migrate plaintext IMAP, SMTP and integration settings to supported TLS options. Update optional scanner and Ollama settings to the Compose socket paths and HTTPS URL. See [the upgrade instructions](README.md#upgrading-from-an-older-version).
+
 ## [2.6.0] - 2026-11-08
 
 ### Fixed

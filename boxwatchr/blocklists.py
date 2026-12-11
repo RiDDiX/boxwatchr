@@ -240,28 +240,20 @@ def parse(text, kind):
 # Fetching
 # ---------------------------------------------------------------------------
 
-def check_url(url, public=False):
+def check_url(url, public=False, *, userinfo=False):
     """Error message for a feed URL boxwatchr will not fetch, or None.
     public: every address of the host must be a public one (URLs from mail)."""
     try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return "That is not a valid URL."
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        return "Only http:// and https:// URLs are supported."
-    port = port or (443 if parts.scheme == "https" else 80)
+        parts = netcheck.require_https(url, userinfo=userinfo)
+    except ValueError as e:
+        return str(e)
+    host, port = netcheck.https_origin(parts)
     if public:
-        if not netcheck.is_public_target(parts.hostname, port):
-            return "%s does not resolve to a public address." % parts.hostname
-    elif netcheck.is_local_target(parts.hostname, port):
-        return "%s points at this machine or a link-local address." % parts.hostname
+        if not netcheck.is_public_target(host, port):
+            return "The URL does not resolve to a public address."
+    elif netcheck.is_local_target(host, port):
+        return "The URL points at this machine or a link-local address."
     return None
-
-
-def _origin(url):
-    parts = urlsplit(url)
-    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
 def fetch(url, etag=None, last_modified=None, headers=None):
@@ -270,26 +262,35 @@ def fetch(url, etag=None, last_modified=None, headers=None):
     headers (an auth key) are only sent to the origin of the feed URL, never
     to another host a redirect points at."""
     extra = dict(headers or {})
-    origin = _origin(url)
+    origin = None
     headers = {"User-Agent": "boxwatchr/%s" % __version__}
     if etag:
-        headers["If-None-Match"] = etag
+        extra["If-None-Match"] = etag
     if last_modified:
-        headers["If-Modified-Since"] = last_modified
+        extra["If-Modified-Since"] = last_modified
     deadline = time.monotonic() + FETCH_TIMEOUT
     too_slow = "the download took longer than %s seconds" % FETCH_TIMEOUT
     for _ in range(MAX_REDIRECTS + 1):
         # Checked on every hop so a redirect cannot lead to a local address.
-        error = check_url(url)
+        error = check_url(url, userinfo=True)
         if error:
             raise FetchError(error)
+        parts = urlsplit(url)
+        current = netcheck.https_origin(parts)
+        if origin is None:
+            origin = current
+        elif current != origin and parts.username is not None:
+            raise FetchError("The feed redirected to a different origin with credentials in the URL.")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise FetchError(too_slow)
-        sent = dict(headers, **extra) if _origin(url) == origin else headers
+        sent = dict(headers, **extra) if current == origin else headers
         with requests.get(url, headers=sent, timeout=remaining, stream=True, allow_redirects=False) as response:
             if response.is_redirect:
-                url = urljoin(url, response.headers.get("Location", ""))
+                try:
+                    url = urljoin(url, response.headers["Location"])
+                except ValueError:
+                    raise FetchError("The feed returned an invalid redirect.") from None
                 continue
             if response.status_code == 304:
                 return None
@@ -306,7 +307,7 @@ def fetch(url, etag=None, last_modified=None, headers=None):
                 try:
                     chunk = response.raw.read1(65536, decode_content=True)
                 except urllib3.exceptions.HTTPError as e:
-                    raise FetchError(str(e) or e.__class__.__name__) from e
+                    raise FetchError("The feed download was interrupted (%s)." % type(e).__name__) from None
                 if not chunk:
                     break
                 size += len(chunk)
@@ -348,7 +349,7 @@ def feed_auth(row):
         key = crypto.decrypt_password(row["auth_key"] or "")
     except Exception:
         key = ""
-    host = urlsplit(row["url"]).hostname or ""
+    host = netcheck.require_https(row["url"], userinfo=True).hostname
     if not key and (host == "abuse.ch" or host.endswith(".abuse.ch")):
         # abuse.ch takes the same Auth-Key for all its services.
         key = config.get("hash_mb_key") or ""
@@ -359,12 +360,11 @@ def refresh_source(row):
     """Fetch, parse and store one source. Returns True when its entries were
     replaced. Never raises; failures end up in last_error."""
     source_id = row["id"]
-    key = ""
     with _state_lock:
         _running.add(source_id)
     try:
-        key, headers = feed_auth(row)
         try:
+            key, headers = feed_auth(row)
             # Feeds such as the abuse.ch exports take the key in the path.
             url = row["url"]
             if "{auth_key}" in url:
@@ -372,8 +372,11 @@ def refresh_source(row):
                     raise FetchError(NEEDS_KEY)
                 url = url.replace("{auth_key}", quote(key, safe=""))
             result = fetch(url, row["etag"], row["last_modified"], headers)
-        except (FetchError, requests.exceptions.RequestException) as e:
-            _record_failure(row, _mask(str(e) or e.__class__.__name__, key))
+        except requests.RequestException as e:
+            _record_failure(row, netcheck.request_error(e))
+            return False
+        except (FetchError, ValueError) as e:
+            _record_failure(row, str(e))
             return False
         if result is None:
             database.record_blocklist_not_modified(source_id, _stamp(_now()))
@@ -406,18 +409,11 @@ def refresh_source(row):
         logger.info("Blocklist '%s' updated: %s entries", row["name"], count)
         return True
     except Exception as e:
-        _record_failure(row, _mask("unexpected error: %s" % e, key))
+        _record_failure(row, "Unexpected feed error (%s)." % type(e).__name__)
         return False
     finally:
         with _state_lock:
             _running.discard(source_id)
-
-
-def _mask(error, key):
-    # requests puts the URL, and with it a key in the path, into its errors.
-    if key:
-        error = error.replace(key, "***").replace(quote(key, safe=""), "***")
-    return error
 
 
 def is_due(row, now=None):

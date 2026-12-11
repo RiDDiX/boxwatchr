@@ -115,8 +115,10 @@ def senders_carddav():
     if account_id is None:
         return _select_account_first()
     url = request.form.get("url", "").strip()
-    if not url:
-        flash("Enter the address book URL.", "danger")
+    try:
+        detect_senders.check_carddav_url(url)
+    except ValueError as e:
+        flash(str(e), "danger")
         return redirect(url_for("senders_view"))
     # The jobs table keeps the password encrypted and drops it after the run.
     if start("carddav_import", account_id, {"url": url, "user": request.form.get("user", ""),

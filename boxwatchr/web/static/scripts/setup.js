@@ -23,7 +23,7 @@
 
         fetch("/api/test-imap", {
             method: "POST",
-            headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector("[name='_csrf_token']").value },
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": testBtn.form.elements._csrf_token.value },
             body: JSON.stringify({
                 host: document.getElementById("imap_host").value,
                 port: document.getElementById("imap_port").value,

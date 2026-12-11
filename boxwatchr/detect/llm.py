@@ -7,9 +7,11 @@ import json
 
 import requests
 
+from boxwatchr import config, netcheck
 from boxwatchr.detect.common import decode_words, enabled, setting, source_down, source_failed, source_ok, time_left, warn_once
 
-DEFAULT_URL = "http://ollama:11434"
+DEFAULT_URL = "https://ollama-tls:11443"
+_OLLAMA_CA = "/run/ollama-tls/cert.pem"
 TIMEOUT = (5, 20)  # connect, read
 TEXT_CHARS = 2000
 VERDICTS = ("spam", "ham", "unsure")
@@ -53,13 +55,28 @@ def ask(headers, text):
         warn_once("llm", "LLM check is on but no model is set")
         return "", ""
     prompt = _PROMPT % (_unmarked(headers), _unmarked(text[:TEXT_CHARS]))
+    error = None
     try:
-        response = requests.post(url, json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
-                                 timeout=TIMEOUT)
-        response.raise_for_status()
-        answer = response.json().get("response", "")
-    except (requests.RequestException, ValueError, AttributeError) as e:
-        warn_once("llm", "LLM check failed: %s", e)
+        parts = netcheck.require_https(url, userinfo=True)
+    except ValueError as e:
+        error = str(e)
+    if not error:
+        try:
+            verify = config.LLM_CA_BUNDLE or (_OLLAMA_CA if parts.hostname == "ollama-tls" else True)
+            response = requests.post(url, json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
+                                     timeout=TIMEOUT, allow_redirects=False, verify=verify)
+            if not 200 <= response.status_code < 300:
+                error = "The LLM server answered HTTP %s. Use the direct HTTPS URL." % response.status_code
+            else:
+                answer = response.json().get("response", "")
+        except requests.RequestException as e:
+            error = netcheck.request_error(e)
+        except OSError:
+            error = "The LLM CA bundle could not be loaded. Check its path and permissions."
+        except (ValueError, AttributeError):
+            error = "The LLM server did not return a valid response."
+    if error:
+        warn_once("llm", "LLM check failed: %s", error)
         source_failed("llm")
         return "", ""
     source_ok("llm")
@@ -75,6 +92,6 @@ def enrich(ctx, mail):
                             for name in _HEADERS if mail.header(name))
         verdict, reason = ask(headers, mail.text)
     except Exception as e:
-        warn_once("llm", "LLM check failed: %s", e)
+        warn_once("llm", "LLM check failed (%s).", type(e).__name__)
         return {}
     return {"llm_verdict": verdict, "llm_reason": reason}

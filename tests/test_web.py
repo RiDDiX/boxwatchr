@@ -20,7 +20,7 @@ from boxwatchr.web.app import app, init_app  # noqa: E402
 init_app()
 
 from boxwatchr.web import login as login_web, rule_form as rule_form_web, rules as rules_web  # noqa: E402
-from boxwatchr.web import setup as setup_web, training as training_web  # noqa: E402
+from boxwatchr.web import setup as setup_web  # noqa: E402
 from boxwatchr.web import presets as presets_web, report_api, rspamd_admin as rspamd_web  # noqa: E402
 from boxwatchr import presets, rspamd_admin  # noqa: E402
 from boxwatchr import newsletters, oauth2, oidc, rescan, sessions, totp  # noqa: E402
@@ -56,11 +56,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class FakeIMAP:
     calls = []
 
-    def __init__(self, host, port=None, ssl=True, timeout=None):
-        FakeIMAP.calls.append({"host": host, "port": port, "ssl": ssl, "timeout": timeout})
+    def __init__(self, host, port=None, ssl=True, ssl_context=None, timeout=None):
+        FakeIMAP.calls.append({"host": host, "port": port, "ssl": ssl, "ssl_context": ssl_context, "timeout": timeout})
 
-    def starttls(self):
-        pass
+    def starttls(self, ssl_context=None):
+        FakeIMAP.calls[-1]["ssl_context"] = ssl_context
 
     def login(self, username, password):
         FakeIMAP.calls[-1]["password"] = password
@@ -174,6 +174,26 @@ class PageTests(WebTestCase):
             self.assertIn("/rspamd-ui/", text, name)
             self.assertNotRegex(text, r"(location|Location) /rspamd/", name)
 
+    def test_proxy_cannot_override_the_actual_transport_or_host(self):
+        def capture(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            request_info = "%s://%s %s" % (
+                environ["wsgi.url_scheme"], environ["HTTP_HOST"], environ["REMOTE_ADDR"],
+            )
+            return [request_info.encode()]
+
+        with mock.patch.object(config, "TRUST_PROXY", True), mock.patch.object(app, "wsgi_app", capture):
+            init_app()
+            client = app.test_client()
+            response = client.get("/", base_url="https://mail.example", headers={
+                "X-Forwarded-Proto": "http",
+                "X-Forwarded-Host": "other.example",
+                "X-Forwarded-For": "192.0.2.10",
+            })
+        self.assertEqual(response.get_data(as_text=True), "https://mail.example 192.0.2.10")
+        self.assertTrue(app.config["SESSION_COOKIE_SECURE"])
+        self.assertEqual(app.config["SESSION_COOKIE_SAMESITE"], "Lax")
+
 
 class AccountSelectionTests(WebTestCase):
     def test_navbar_dropdown_has_a_form_per_account(self):
@@ -255,6 +275,24 @@ class SettingsTests(WebTestCase):
         self.assertIn('name="email_prune_days" class="form-control" value="90"', html)
         self.assertIn("0 keeps every email record", html)
 
+    def test_processing_and_notifications_refuse_plaintext_settings(self):
+        r = self.post("/settings/processing", llm_url="http://ollama.example", llm_model="llama3.2")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("https://", r.get_data(as_text=True))
+        self.assertEqual(config.get("llm_url"), "")
+
+        r = self.post("/settings/notifications/smtp", smtp_host="smtp.example", smtp_tls="none")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Select STARTTLS or SSL", r.get_data(as_text=True))
+        self.assertEqual(config.get("smtp_tls"), "starttls")
+
+    def test_oidc_provider_change_drops_the_old_client_secret(self):
+        config.save({"oidc_issuer": "https://old.example", "oidc_client_id": "same-id", "oidc_client_secret": "old"})
+        r = self.post("/settings/security/oidc", issuer="https://new.example", client_id="same-id", allowed_emails="u@example.org")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(config.get("oidc_issuer"), "https://new.example")
+        self.assertEqual(config.get("oidc_client_secret"), "")
+
     def test_rspamd_page_shows_dns_state(self):
         self.assertIn('DNS resolver</td><td><span class="badge text-bg-success">ok', self.c.get("/rspamd").get_data(as_text=True))
         DNS_OK[0] = False
@@ -276,6 +314,55 @@ class CsrfTests(WebTestCase):
         database.set_config("setup_token", "abc")
         self.assertFalse(setup_web._setup_token_valid("é"))
         self.assertTrue(setup_web._setup_token_valid(" abc "))
+
+
+class FirstRunSetupTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        support.fresh_db()
+        database.set_config("setup_token", "first-run-token")
+        config.reload()
+        self.tok = csrf(self.c, "/setup")
+
+    def test_browser_setup_creates_authenticated_dashboard_without_an_imap_account(self):
+        form = {"browser_setup": "1", "setup_token": "first-run-token"}
+        self.assertEqual(self.post("/setup", browser_setup="1", setup_token="wrong", web_password="p").status_code, 400)
+        self.assertEqual(self.post("/setup", **form).status_code, 400)
+        self.assertEqual(database.get_config("setup_token"), "first-run-token")
+        response = self.post("/setup", **form, web_password="dashboard-password", disable_password="1")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["Location"], "/accounts/new")
+        self.assertIsNone(database.get_config("setup_token"))
+        self.assertEqual(database.get_all_accounts(), [])
+        self.assertNotEqual(database.get_config("web_password"), "dashboard-password")
+        self.assertEqual(self.c.get("/accounts/new").status_code, 200)
+        self.assertEqual(app.test_client().get("/accounts/new").headers["Location"], "/login")
+        config.reload()
+        self.assertTrue(config.SETUP_COMPLETE)
+        self.assertTrue(config.DRYRUN)
+        self.assertEqual(self.c.get("/setup").headers["Location"], "/dashboard")
+        self.tok = csrf(self.c, "/accounts/new")
+        response = self.post("/accounts/new", account_options="1", connection="google",
+                             imap_username="mailbox@example.com", oauth_client_id="app", oauth_client_secret="secret")
+        self.assertEqual(response.status_code, 303)
+        self.assertTrue(response.headers["Location"].startswith("https://accounts.google.com/"))
+
+    def test_manual_setup_keeps_starttls_and_consumes_the_setup_token(self):
+        decrypt = crypto.decrypt_password
+
+        def guarded_decrypt(value):
+            self.assertFalse(config.SETUP_COMPLETE and not config.WEB_PASSWORD)
+            return decrypt(value)
+
+        with mock.patch.object(crypto, "decrypt_password", side_effect=guarded_decrypt):
+            response = self.post("/setup", setup_token="first-run-token", imap_host="192.0.2.10",
+                                 imap_port="143", tls_mode="starttls", imap_username="user",
+                                 imap_password="pass", imap_folder="INBOX", web_password="dashboard-password")
+        self.assertEqual(response.status_code, 302)
+        row = database.get_first_account()
+        self.assertEqual((row["host"], row["port"], row["tls_mode"], row["auth_type"]),
+                         ("192.0.2.10", 143, "starttls", "password"))
+        self.assertIsNone(database.get_config("setup_token"))
 
 
 class LoginLimitTests(WebTestCase):
@@ -363,10 +450,10 @@ class AccountTests(WebTestCase):
         self.assertEqual(len(database.get_all_accounts()), before + 2)
 
     def test_test_imap_stored_password_only_for_the_stored_server(self):
-        payload = {"host": "192.0.2.10", "port": 993, "tls_mode": "ssl", "username": "u",
+        payload = {"host": "192.0.2.10", "port": 993, "tls_mode": "ssl", "username": "u@example.com",
                    "use_stored": True, "account_id": A1}
-        with mock.patch("imapclient.IMAPClient", FakeIMAP):
-            for change in ({"host": "192.0.2.99"}, {"port": 143}, {"tls_mode": "starttls"}):
+        with mock.patch.object(imap, "IMAPClient", FakeIMAP):
+            for change in ({"host": "192.0.2.99"}, {"port": 143}, {"tls_mode": "starttls"}, {"username": "other"}):
                 r = self.c.post("/api/test-imap", json=dict(payload, **change), headers={"X-CSRF-Token": self.tok})
                 self.assertFalse(r.get_json()["success"], change)
                 self.assertIn("Enter the password", r.get_json()["error"])
@@ -524,7 +611,7 @@ class RuleImportTests(WebTestCase):
 
 class TrainingTests(WebTestCase):
     def test_folder_lookup_uses_short_timeout(self):
-        with mock.patch.object(training_web, "IMAPClient", FakeIMAP):
+        with mock.patch.object(imap, "IMAPClient", FakeIMAP):
             r = self.c.get("/training/folders/%s" % A1)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json(), {"folders": ["INBOX", "Junk"]})
@@ -532,7 +619,7 @@ class TrainingTests(WebTestCase):
         self.assertEqual(self.c.get("/training/folders/nope").status_code, 404)
 
     def test_unreachable_server(self):
-        with mock.patch.object(training_web, "IMAPClient", side_effect=OSError("refused")):
+        with mock.patch.object(imap, "IMAPClient", side_effect=OSError("refused")):
             self.assertEqual(self.c.get("/training/folders/%s" % A1).status_code, 502)
 
 
@@ -1166,9 +1253,9 @@ class RspamdAntivirusTests(WebTestCase):
     def test_validation_errors(self):
         key = "a" * 64
         cases = (
-            ({"av_clamav_enabled": "1", "av_clamav_servers": 'clamav:3310"; .include "/etc/passwd'}, "ClamAV servers must be host:port"),
-            ({"av_clamav_enabled": "1", "av_clamav_servers": ""}, "ClamAV servers must be host:port"),
-            ({"av_oletools_enabled": "1", "av_oletools_servers": "olefy"}, "oletools servers must be host:port"),
+            ({"av_clamav_enabled": "1", "av_clamav_servers": 'clamav:3310"; .include "/etc/passwd'}, "ClamAV servers must be absolute Unix socket paths"),
+            ({"av_clamav_enabled": "1", "av_clamav_servers": ""}, "ClamAV servers must be absolute Unix socket paths"),
+            ({"av_oletools_enabled": "1", "av_oletools_servers": "olefy"}, "oletools servers must be absolute Unix socket paths"),
             ({"av_virustotal_enabled": "1", "av_virustotal_apikey": ""}, "VirusTotal needs an API key."),
             ({"av_kaspersky_se_enabled": "1", "av_kaspersky_se_servers": "kse:9999",
               "av_kaspersky_se_auth_string": "a\"b"}, "contains characters that are not allowed"),
@@ -1192,7 +1279,7 @@ class RspamdAntivirusTests(WebTestCase):
         mine = 'clamav { servers = "10.0.0.9:3310"; }\n'
         with open(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf"), "w") as f:
             f.write(mine)
-        r = self.post("/rspamd/settings", **self.form(av_clamav_enabled="1", av_clamav_servers="clamav:3310"))
+        r = self.post("/rspamd/settings", **self.form(av_clamav_enabled="1", av_clamav_servers="/run/clamav/clamd.sock"))
         self.assertEqual(r.status_code, 302)
         self.assertIn("antivirus.conf in local.d was not written by boxwatchr", self.flashes("/rspamd"))
         with open(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf")) as f:
@@ -1201,7 +1288,7 @@ class RspamdAntivirusTests(WebTestCase):
 
     def test_secrets_are_kept_and_never_echoed(self):
         key = "0123456789abcdef" * 4
-        fields = {"av_clamav_enabled": "1", "av_clamav_servers": "clamav:3310",
+        fields = {"av_clamav_enabled": "1", "av_clamav_servers": "/run/clamav/clamd.sock",
                   "av_icap_product": "kaspersky", "av_icap_scheme": "av/respmod", "av_icap_servers": "kse:1344",
                   "av_virustotal_enabled": "1", "av_virustotal_apikey": key, "av_virustotal_minimum_engines": "5"}
         self.assertEqual(self.post("/rspamd/settings", **self.form(**fields)).status_code, 302)
@@ -1213,7 +1300,7 @@ class RspamdAntivirusTests(WebTestCase):
         html = self.c.get("/rspamd").get_data(as_text=True)
         self.assertNotIn(key, html)
         self.assertIn('placeholder="saved, ends in ...cdef"', html)
-        self.assertIn('value="clamav:3310"', html)
+        self.assertIn('value="/run/clamav/clamd.sock"', html)
         self.assertIn('<option value="kaspersky" data-scheme="av/respmod" selected>', html)
         # A blank key field keeps the stored key.
         fields["av_virustotal_apikey"] = ""
@@ -1645,6 +1732,9 @@ class SessionTests(WebTestCase):
         with mock.patch.object(oidc, "enabled", return_value=True), \
                 mock.patch.object(oidc, "callback", return_value="me@example.com") as callback:
             self.assertIn('href="/login/oidc"', client.get("/login").get_data(as_text=True))
+            error = client.get("/login/oidc/callback?error=denied&error_description=private-provider-message")
+            self.assertEqual(error.status_code, 400)
+            self.assertNotIn("private-provider-message", error.get_data(as_text=True))
             r = client.get("/login/oidc/callback?code=c&state=s")
             callback.assert_called_once_with("c", "s")
             self.assertIn('content="0;url=/dashboard"', r.get_data(as_text=True))
@@ -1693,7 +1783,7 @@ class OAuthAccountTests(WebTestCase):
         self.assertEqual(r.status_code, 302)
         row = database.get_account(A1)
         self.assertEqual((row["auth_type"], row["oauth_provider"]), ("oauth2", "microsoft"))
-        self.assertIn("Connect with microsoft", self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True))
+        self.assertIn("Connect with Outlook / Microsoft 365", self.c.get("/accounts/%s/edit" % A1).get_data(as_text=True))
         self.assertEqual(self.post("/oauth2/google/start", account_id=A1).status_code, 302)  # wrong provider
         self.assertEqual(self.post("/oauth2/nope/start", account_id=A1).status_code, 404)
         r = self.post("/oauth2/microsoft/start", account_id=A1)
@@ -1705,14 +1795,16 @@ class OAuthAccountTests(WebTestCase):
         self.assertEqual(query["code_challenge_method"], ["S256"])
         state = query["state"][0]
 
-        anon = app.test_client()  # the provider's redirect carries no Strict cookie
+        anon = app.test_client()  # callbacks can arrive without a browser session
         self.assertEqual(anon.get("/oauth2/callback?state=bogus&code=x").status_code, 400)
         with mock.patch.object(oauth2, "exchange") as exchange, mock.patch.object(watchers, "restart") as restart:
             r = anon.get("/oauth2/callback?state=%s&code=the-code" % state)
         self.assertEqual(r.status_code, 200)
         self.assertNotIn("Set-Cookie", r.headers)
         self.assertIn('url=/accounts/%s/edit#sign-in' % A1, r.get_data(as_text=True))
-        self.assertEqual(exchange.call_args.args[1:3], ("the-code", "http://localhost/oauth2/callback"))
+        entry, code = exchange.call_args.args
+        self.assertEqual((entry["account_id"], entry["redirect_uri"], code),
+                         (A1, "http://localhost/oauth2/callback", "the-code"))
         restart.assert_called_once_with(A1)
         # The state works once.
         self.assertEqual(anon.get("/oauth2/callback?state=%s&code=x" % state).status_code, 400)
@@ -1756,6 +1848,56 @@ class OAuthAccountTests(WebTestCase):
         self.assertIn("#sign-in", r.headers["Location"])
         r = self.post("/accounts/new", **self.form(account_name="Four", imap_host="192.0.2.40"))
         self.assertIn("Password is required", r.get_data(as_text=True))
+
+    def test_new_browser_sign_in_persists_pinned_account_and_reuses_draft(self):
+        config.save({"oauth_google_client_id": "g-app", "oauth_microsoft_client_id": "ms-app"})
+        for provider, host in (("google", "imap.gmail.com"), ("microsoft", "outlook.office365.com")):
+            with self.subTest(provider=provider):
+                initial = {row["id"] for row in database.get_all_accounts()}
+                html = self.c.get("/accounts/new").get_data(as_text=True)
+                draft = re.search(r'name="draft" value="([^"]+)"', html).group(1)
+                form = {"account_options": "1", "draft": draft, "connection": provider,
+                        "imap_username": "me@example.com", "imap_host": "untrusted.example",
+                        "imap_port": "143", "tls_mode": "none", "token_url": "https://untrusted.example/"}
+                response = self.post("/accounts/new", **form)
+                self.assertEqual(response.status_code, 303)
+                location = response.headers["Location"]
+                self.assertTrue(location.startswith(oauth2.endpoint(provider, "authorize_url") + "?"))
+                query = parse_qs(urlparse(location).query)
+                self.assertEqual(query["login_hint"], ["me@example.com"])
+                rows = [r for r in database.get_all_accounts() if r["id"] not in initial]
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual((row["host"], row["port"], row["tls_mode"], row["password"]), (host, 993, "ssl", ""))
+                response = self.c.get("/oauth2/callback", query_string={"state": query["state"][0],
+                                      "error": "access_denied", "error_description": "sensitive provider text"})
+                html = response.get_data(as_text=True)
+                self.assertIn("Sign-in was canceled.", html)
+                self.assertNotIn("sensitive provider text", html)
+                self.assertIn("/accounts/%s/edit#sign-in" % row["id"], html)
+                self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+                self.assertEqual(self.post("/accounts/new", **form).status_code, 303)
+                self.assertEqual(len(database.get_all_accounts()), len(initial) + 1)
+
+    def test_new_browser_sign_in_rejects_bad_email_and_guides_missing_app(self):
+        initial = len(database.get_all_accounts())
+        form = {"account_options": "1", "connection": "google"}
+        response = self.post("/accounts/new", imap_username="bad", **form)
+        self.assertIn("Enter a valid mailbox email address.", response.get_data(as_text=True))
+        self.assertEqual(len(database.get_all_accounts()), initial)
+        response = self.post("/accounts/new", imap_username="me@example.com", **form)
+        self.assertEqual(response.status_code, 302)
+        pending = self.c.get(response.headers["Location"]).get_data(as_text=True)
+        self.assertIn("Configure an OAuth2 app for Gmail", pending)
+        self.assertIn("/settings/security#oauth-apps", pending)
+        self.assertEqual(len(database.get_all_accounts()), initial + 1)
+
+    def test_oauth_registration_failure_rolls_back_account(self):
+        before = len(database.get_all_accounts())
+        response = self.post("/accounts/new", account_options="1", connection="google",
+                             imap_username="me@example.com", oauth_client_secret="without-a-client")
+        self.assertIn("Enter the OAuth2 client ID with its client secret.", response.get_data(as_text=True))
+        self.assertEqual(len(database.get_all_accounts()), before)
 
 
 if __name__ == "__main__":

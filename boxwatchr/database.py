@@ -819,16 +819,17 @@ def set_config(key, value):
         logger.error("Failed to write config key %r: %s", key, e)
         raise
 
-def bulk_set_config(items_dict):
+def bulk_set_config(items_dict, *, conn=None):
     try:
-        with _db() as conn:
-            for key, value in items_dict.items():
-                conn.execute(
-                    "INSERT INTO config (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, str(value))
-                )
-            conn.commit()
+        if conn is None:
+            with _db() as connection, _transaction(connection):
+                bulk_set_config(items_dict, conn=connection)
+            return
+        conn.executemany(
+            "INSERT INTO config (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ((key, str(value)) for key, value in items_dict.items()),
+        )
     except sqlite3.Error as e:
         logger.error("Failed to bulk-write config: %s", e)
         raise
@@ -842,26 +843,30 @@ def get_first_account():
         return None
 
 def upsert_account(account_id, name, host, port, username, password, folder, poll_interval, tls_mode):
-    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _db() as conn:
-            conn.execute("""
-                INSERT INTO accounts (id, name, host, port, username, password, folder, poll_interval, tls_mode, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    host = excluded.host,
-                    port = excluded.port,
-                    username = excluded.username,
-                    password = excluded.password,
-                    folder = excluded.folder,
-                    poll_interval = excluded.poll_interval,
-                    tls_mode = excluded.tls_mode
-            """, (account_id, name, host, port, username, password, folder, poll_interval, tls_mode, created_at))
+            write_account(conn, account_id, name, host, port, username, password, folder, poll_interval, tls_mode)
             conn.commit()
     except sqlite3.Error as e:
         logger.error("Failed to upsert account: %s", e)
         raise
+
+
+def write_account(conn, account_id, name, host, port, username, password, folder, poll_interval, tls_mode):
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("""
+        INSERT INTO accounts (id, name, host, port, username, password, folder, poll_interval, tls_mode, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            host = excluded.host,
+            port = excluded.port,
+            username = excluded.username,
+            password = excluded.password,
+            folder = excluded.folder,
+            poll_interval = excluded.poll_interval,
+            tls_mode = excluded.tls_mode
+    """, (account_id, name, host, port, username, password, folder, poll_interval, tls_mode, created_at))
 
 def get_rules(account_id):
     try:
@@ -2180,15 +2185,17 @@ def refresh_builtin_presets(contexts):
 # Reporting: report folders, API tokens, folder positions
 # ---------------------------------------------------------------------------
 
-def set_account_report_settings(account_id, spam_folder, ham_folder, blocklist=True):
+def set_account_report_settings(account_id, spam_folder, ham_folder, blocklist=True, *, conn=None):
     """Report folders of an account ("" turns one off, NULL means never
     set) and whether reported senders go on its block / allow list."""
-    with _db() as conn:
-        conn.execute(
-            "UPDATE accounts SET report_spam_folder = ?, report_ham_folder = ?, report_blocklist = ? WHERE id = ?",
-            (spam_folder, ham_folder, int(bool(blocklist)), account_id)
-        )
-        conn.commit()
+    if conn is None:
+        with _db() as connection, _transaction(connection):
+            set_account_report_settings(account_id, spam_folder, ham_folder, blocklist, conn=connection)
+        return
+    conn.execute(
+        "UPDATE accounts SET report_spam_folder = ?, report_ham_folder = ?, report_blocklist = ? WHERE id = ?",
+        (spam_folder, ham_folder, int(bool(blocklist)), account_id)
+    )
 
 update_account_report_settings = set_account_report_settings
 

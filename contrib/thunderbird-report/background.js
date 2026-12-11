@@ -40,6 +40,8 @@ async function report(message, kind, settings) {
   for (let attempt = 0; ; attempt++) {
     const resp = await fetch(`${settings.url}/api/report?kind=${kind}`, {
       method: "POST",
+      redirect: "error",
+      credentials: "omit",
       headers: {
         Authorization: `Bearer ${settings.token}`,
         "Content-Type": "message/rfc822",
@@ -71,6 +73,11 @@ messenger.menus.onClicked.addListener(async (info) => {
   const settings = await messenger.storage.local.get(["url", "token"]);
   if (!settings.url || !settings.token) {
     await notify("Set the boxwatchr address and API token in the add-on options first.");
+    await messenger.runtime.openOptionsPage();
+    return;
+  }
+  if (!settings.url.startsWith("https://")) {
+    await notify("Update the boxwatchr address to HTTPS in the add-on options.");
     await messenger.runtime.openOptionsPage();
     return;
   }

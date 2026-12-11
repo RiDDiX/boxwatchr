@@ -1,5 +1,6 @@
 # Local development: builds the image from source and mounts the code read-only.
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# Open https://localhost:8143 after trusting the generated data/web-tls/cert.pem.
 # WITH_OCR=true in the shell or in .env next to this file adds tesseract.
 services:
   boxwatchr:

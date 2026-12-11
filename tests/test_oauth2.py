@@ -30,8 +30,8 @@ class FakeTokenEndpoint:
         self.responses = list(responses)
         self.calls = []
 
-    def __call__(self, url, data=None, timeout=None):
-        self.calls.append({"url": url, "data": dict(data), "timeout": timeout})
+    def __call__(self, url, data=None, timeout=None, allow_redirects=True):
+        self.calls.append({"url": url, "data": dict(data), "timeout": timeout, "allow_redirects": allow_redirects})
         return self.responses.pop(0)
 
 
@@ -44,26 +44,35 @@ def stored_tokens():
 class OAuth2Tests(unittest.TestCase):
     def setUp(self):
         support.fresh_db()
-        with database.db_connection() as conn:
-            database._add_column(conn, "accounts", "auth_type", "TEXT NOT NULL DEFAULT 'password'")
-            database._add_column(conn, "accounts", "oauth_provider", "TEXT")
-            database._add_column(conn, "accounts", "oauth_tokens", "TEXT")
-            conn.commit()
         support.add_account("acc1")
         with oauth2._pending_lock:
             oauth2._pending.clear()
 
+    def configure(self, account_id, provider, client_id="", secret=""):
+        host, _ = oauth2.imap_settings(provider)
+        settings = {"host": host, "username": "u@example.com", "port": 993, "tls_mode": "ssl"}
+        with database.db_connection() as conn, database._transaction(conn):
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            tokens = oauth2.registration(row, settings, provider, client_id, secret)
+            conn.execute("UPDATE accounts SET host = ?, username = ?, tls_mode = 'ssl', port = 993, "
+                         "auth_type = 'oauth2', oauth_provider = ?, oauth_tokens = ? WHERE id = ?",
+                         (host, settings["username"], provider, tokens, account_id))
+
+    def pending(self, account=ACCOUNT):
+        oauth2.authorize_url(account, "https://bw.example/oauth2/callback", "pending")
+        return oauth2.pop_state("pending")
+
     def sign_in(self, expires_in=3600):
-        oauth2.save_client("acc1", "microsoft", "client-1", "s3cret")
+        self.configure("acc1", "microsoft", "client-1", "s3cret")
         endpoint = FakeTokenEndpoint(FakeResponse(200, {
             "access_token": "at-1", "refresh_token": "rt-1", "expires_in": expires_in,
         }))
         with mock.patch("boxwatchr.oauth2.requests.post", endpoint):
-            oauth2.exchange(ACCOUNT, "code-1", "https://bw.example/oauth2/callback", "verifier-1")
+            oauth2.exchange(self.pending(), "code-1")
         return endpoint
 
     def test_authorize_url_uses_pkce(self):
-        oauth2.save_client("acc1", "google", "client-g")
+        self.configure("acc1", "google", "client-g")
         url = oauth2.authorize_url(ACCOUNT, "https://bw.example/oauth2/callback", "state-1")
         parts = urlsplit(url)
         self.assertEqual("%s://%s%s" % (parts.scheme, parts.netloc, parts.path), oauth2.PROVIDERS["google"]["authorize_url"])
@@ -83,16 +92,14 @@ class OAuth2Tests(unittest.TestCase):
         self.assertIsNone(oauth2.pop_state(None))
 
     def test_expired_state(self):
-        oauth2.save_client("acc1", "microsoft", "client-1")
+        self.configure("acc1", "microsoft", "client-1")
         oauth2.authorize_url(ACCOUNT, "https://bw.example/cb", "old")
         with oauth2._pending_lock:
             oauth2._pending["old"]["expires"] = time.monotonic() - 1
         self.assertIsNone(oauth2.pop_state("old"))
 
     def test_client_id_from_config(self):
-        with database.db_connection() as conn:
-            conn.execute("UPDATE accounts SET oauth_provider = 'microsoft' WHERE id = 'acc1'")
-            conn.commit()
+        self.configure("acc1", "microsoft")
         with self.assertRaises(oauth2.OAuth2Error):
             oauth2.authorize_url(ACCOUNT, "https://bw.example/cb", "s")
         config.save({"oauth_microsoft_client_id": "from-config"})
@@ -105,9 +112,10 @@ class OAuth2Tests(unittest.TestCase):
         call = endpoint.calls[0]
         self.assertEqual(call["url"], "https://login.microsoftonline.com/common/oauth2/v2.0/token")
         self.assertEqual(call["data"]["grant_type"], "authorization_code")
-        self.assertEqual(call["data"]["code_verifier"], "verifier-1")
+        self.assertGreaterEqual(len(call["data"]["code_verifier"]), 43)
         self.assertEqual(call["data"]["client_secret"], "s3cret")
         self.assertEqual(call["timeout"], oauth2.TIMEOUT)
+        self.assertFalse(call["allow_redirects"])
 
         raw, auth_type = stored_tokens()
         self.assertEqual(auth_type, "oauth2")
@@ -118,10 +126,10 @@ class OAuth2Tests(unittest.TestCase):
         self.assertTrue(oauth2.signed_in("acc1"))
 
     def test_exchange_without_refresh_token_fails(self):
-        oauth2.save_client("acc1", "google", "client-g", "sec")
+        self.configure("acc1", "google", "client-g", "sec")
         endpoint = FakeTokenEndpoint(FakeResponse(200, {"access_token": "at", "expires_in": 3600}))
         with mock.patch("boxwatchr.oauth2.requests.post", endpoint), self.assertRaises(oauth2.OAuth2Error):
-            oauth2.exchange(ACCOUNT, "code", "https://bw.example/cb", "v")
+            oauth2.exchange(self.pending(), "code")
         self.assertFalse(oauth2.signed_in("acc1"))
 
     def test_access_token_cached_until_close_to_expiry(self):
@@ -154,15 +162,15 @@ class OAuth2Tests(unittest.TestCase):
     def test_hung_refresh_blocks_only_its_account(self):
         support.add_account("acc2")
         for account_id in ("acc1", "acc2"):
-            oauth2.save_client(account_id, "microsoft", "client-1")
+            self.configure(account_id, "microsoft", "client-1")
             endpoint = FakeTokenEndpoint(FakeResponse(200, {
                 "access_token": "old", "refresh_token": "rt-" + account_id, "expires_in": 10,
             }))
             with mock.patch("boxwatchr.oauth2.requests.post", endpoint):
-                oauth2.exchange({"id": account_id}, "code", "https://bw.example/cb", "verifier")
+                oauth2.exchange(self.pending({"id": account_id}), "code")
         release = threading.Event()
 
-        def post(url, data=None, timeout=None):
+        def post(url, data=None, timeout=None, allow_redirects=True):
             if data["refresh_token"] == "rt-acc1":
                 release.wait(5)
             return FakeResponse(200, {"access_token": "new-" + data["refresh_token"], "expires_in": 3600})
@@ -184,25 +192,85 @@ class OAuth2Tests(unittest.TestCase):
         self.sign_in(expires_in=10)
         endpoint = FakeTokenEndpoint(FakeResponse(400, {"error": "invalid_grant", "error_description": "AADSTS70000: expired\nTrace"}))
         with mock.patch("boxwatchr.oauth2.requests.post", endpoint):
-            with self.assertRaises(oauth2.OAuth2Error) as raised:
+            with self.assertRaises(oauth2.SignInRequired) as raised:
                 oauth2.access_token(ACCOUNT)
-        self.assertEqual(str(raised.exception), "AADSTS70000: expired")
+        self.assertNotIn("AADSTS70000", str(raised.exception))
 
     def test_not_signed_in(self):
-        oauth2.save_client("acc1", "microsoft", "client-1")
+        self.configure("acc1", "microsoft", "client-1")
         with self.assertRaises(oauth2.OAuth2Error):
             oauth2.access_token(ACCOUNT)
         with self.assertRaises(oauth2.OAuth2Error):
-            oauth2.save_client("acc1", "yahoo", "x")
+            self.configure("acc1", "yahoo", "x")
 
     def test_new_client_drops_tokens(self):
         self.sign_in()
-        oauth2.save_client("acc1", "microsoft", "client-1")
+        self.configure("acc1", "microsoft", "client-1")
         self.assertTrue(oauth2.signed_in("acc1"))
-        oauth2.save_client("acc1", "microsoft", "client-2")
+        self.configure("acc1", "microsoft", "client-2")
         self.assertFalse(oauth2.signed_in("acc1"))
         tokens = json.loads(decrypt_password(stored_tokens()[0]))
         self.assertEqual(tokens, {"client_id": "client-2"})
+
+    def test_state_rejects_an_account_or_app_change_before_exchange(self):
+        for field in ("provider", "username", "tenant", "client_id", "client_secret"):
+            with self.subTest(field=field):
+                config.save({"oauth_microsoft_tenant": "common"})
+                self.configure("acc1", "microsoft", "original", "original-secret")
+                entry = self.pending()
+                if field == "provider":
+                    self.configure("acc1", "google", "original", "original-secret")
+                elif field == "username":
+                    with database.db_connection() as conn, database._transaction(conn):
+                        conn.execute("UPDATE accounts SET username = ? WHERE id = ?", ("other@example.com", "acc1"))
+                elif field == "tenant":
+                    config.save({"oauth_microsoft_tenant": "organizations"})
+                elif field == "client_id":
+                    self.configure("acc1", "microsoft", "different", "original-secret")
+                else:
+                    self.configure("acc1", "microsoft", "original", "different-secret")
+                with mock.patch.object(oauth2.requests, "post") as post, self.assertRaises(oauth2.SignInRequired):
+                    oauth2.exchange(entry, "code")
+                post.assert_not_called()
+
+    def test_exchange_cannot_restore_an_account_changed_during_request(self):
+        self.configure("acc1", "google", "client-g", "sec")
+        entry = self.pending()
+
+        def post(*args, **kwargs):
+            with database.db_connection() as conn, database._transaction(conn):
+                conn.execute("UPDATE accounts SET auth_type = 'password', oauth_provider = NULL, oauth_tokens = NULL")
+            return FakeResponse(200, {"access_token": "at", "refresh_token": "rt"})
+
+        with mock.patch.object(oauth2.requests, "post", side_effect=post), self.assertRaises(oauth2.SignInRequired):
+            oauth2.exchange(entry, "code")
+        self.assertEqual(stored_tokens(), (None, "password"))
+
+    def test_refresh_cannot_update_credentials_after_global_app_changes(self):
+        config.save({"oauth_google_client_id": "client-g", "oauth_google_client_secret": "original"})
+        self.configure("acc1", "google")
+        endpoint = FakeTokenEndpoint(FakeResponse(200, {"access_token": "old", "refresh_token": "rt", "expires_in": 10}))
+        with mock.patch.object(oauth2.requests, "post", endpoint):
+            oauth2.exchange(self.pending(), "code")
+        old = stored_tokens()
+
+        def post(*args, **kwargs):
+            config.save({"oauth_google_client_secret": "changed"})
+            return FakeResponse(200, {"access_token": "new", "refresh_token": "rt-new"})
+
+        with mock.patch.object(oauth2.requests, "post", side_effect=post), self.assertRaises(oauth2.SignInRequired):
+            oauth2.access_token(ACCOUNT)
+        self.assertEqual(stored_tokens(), old)
+        self.assertFalse(oauth2.signed_in("acc1"))
+
+    def test_operator_registry_requires_fixed_https_endpoints(self):
+        provider = {"label": "Mail", "authorize_url": "https://login.example/oauth",
+                    "token_url": "https://login.example/token", "scope": "imap offline_access",
+                    "imap_host": "mail.example", "mechanism": "OAUTHBEARER"}
+        self.assertEqual(oauth2._deployment_providers(json.dumps({"other": provider})), {"other": provider})
+        for invalid in ("http://login.example/oauth", "https://x@login.example/token", "https://login.example/token#secret"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "IMAP_OAUTH_PROVIDERS"):
+                oauth2._deployment_providers(json.dumps({"other": dict(provider, token_url=invalid)}))
 
 
 if __name__ == "__main__":

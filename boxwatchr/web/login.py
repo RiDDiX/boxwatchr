@@ -142,8 +142,7 @@ def login_oidc_callback():
     if not config.SETUP_COMPLETE or not config.WEB_PASSWORD or not _oidc_enabled():
         abort(404)
     if request.args.get("error"):
-        detail = request.args.get("error_description") or request.args.get("error")
-        return _page("The provider refused the sign-in: %s" % detail[:300], code=400)
+        return _page("The provider refused the sign-in. Start a new sign-in or check the provider settings.", code=400)
     try:
         oidc.callback(request.args.get("code", ""), request.args.get("state", ""))
     except oidc.OIDCError as e:

@@ -1,9 +1,11 @@
+import json
 import time
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import support
+import requests
 from authlib.integrations.requests_client import OAuth2Session
 from boxwatchr import config, oidc
 
@@ -51,7 +53,7 @@ class OidcTests(unittest.TestCase):
 
         patches = [
             mock.patch("boxwatchr.oidc.requests.get", fake_get),
-            mock.patch("boxwatchr.oidc.blocklists.check_url", lambda url, public=False: None),
+            mock.patch("boxwatchr.oidc.netcheck.is_local_target", return_value=False),
         ]
         for patch in patches:
             patch.start()
@@ -169,7 +171,7 @@ class OidcTests(unittest.TestCase):
 
     def test_discovery_redirects_must_be_public(self):
         oidc._discovery.update(issuer=None, at=0.0, metadata=None)
-        answers = [FakeResponse({}, 302, "http://10.0.0.5/meta"), FakeResponse(dict(METADATA))]
+        answers = [FakeResponse({}, 302, "https://10.0.0.5/meta"), FakeResponse(dict(METADATA))]
         checked = []
 
         def check_url(url, public=False):
@@ -180,7 +182,71 @@ class OidcTests(unittest.TestCase):
             with self.assertRaises(oidc.OIDCError):
                 oidc.login_url("https://bw.example/cb")
         self.assertEqual(checked, [(ISSUER + "/.well-known/openid-configuration", False),
-                                   ("http://10.0.0.5/meta", True)])
+                                   ("https://10.0.0.5/meta", True)])
+
+    def test_discovery_and_advertised_endpoints_require_https(self):
+        config.save({"oidc_issuer": "http://idp.example/realms/home?secret=hidden"})
+        with self.assertRaisesRegex(oidc.OIDCError, "https://") as caught:
+            self.login()
+        self.assertNotIn("hidden", str(caught.exception))
+        self.assertEqual(self.discovery_calls, [])
+        config.save({"oidc_issuer": ISSUER})
+        with mock.patch.object(oidc.requests, "get", return_value=FakeResponse({}, 302, "http://idp.example/file")) as get:
+            with self.assertRaisesRegex(oidc.OIDCError, "https://"):
+                self.login()
+            self.assertEqual(get.call_count, 1)
+        for key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri"):
+            with self.subTest(key=key), mock.patch.object(oidc.requests, "get", return_value=FakeResponse(
+                    dict(METADATA, **{key: "http://idp.example/file?secret=hidden"}))):
+                with self.assertRaisesRegex(oidc.OIDCError, key) as caught:
+                    self.login()
+                self.assertNotIn("hidden", str(caught.exception))
+
+    def test_authlib_refuses_redirects_from_token_and_userinfo(self):
+        def response(status, data):
+            result = requests.Response()
+            result.status_code = status
+            result._content = json.dumps(data).encode()
+            if status == 307:
+                result.headers["Location"] = "https://elsewhere.example/endpoint"
+            return result
+
+        token = {"access_token": "private-token", "token_type": "Bearer"}
+        for statuses in ((307,), (200, 307)):
+            query, _url = self.login()
+            answers = [response(status, token) for status in statuses]
+
+            def deliver(prepared, answers=answers, **_kwargs):
+                answer = answers.pop(0)
+                answer.request = prepared
+                answer.url = prepared.url
+                return answer
+
+            with self.subTest(statuses=statuses), \
+                    mock.patch.object(requests.adapters.HTTPAdapter, "send", side_effect=deliver) as send:
+                with self.assertRaisesRegex(oidc.OIDCError, "HTTP 307"):
+                    oidc.callback("private-code", query["state"])
+                self.assertEqual(send.call_count, len(statuses))
+                sent = [call.args[0] for call in send.call_args_list]
+                self.assertTrue(all(call.kwargs["verify"] for call in send.call_args_list))
+                self.assertEqual(sent[0].url, METADATA["token_endpoint"])
+                self.assertIn("code=private-code", sent[0].body)
+                if len(sent) == 2:
+                    self.assertEqual(sent[1].url, METADATA["userinfo_endpoint"])
+                    self.assertEqual(sent[1].headers["Authorization"], "Bearer private-token")
+
+    def test_callback_keeps_the_endpoints_used_to_start_sign_in(self):
+        tokens = self.fake_provider({"email": "admin@example.org"})
+        query, _url = self.login()
+        oidc._discovery["metadata"] = dict(METADATA, token_endpoint="https://other.example/token")
+        oidc.callback("code", query["state"])
+        self.assertEqual(tokens[0][0], METADATA["token_endpoint"])
+
+        query, _url = self.login()
+        config.save({"oidc_client_id": "new-client"})
+        with self.assertRaisesRegex(oidc.OIDCError, "settings changed"):
+            oidc.callback("code", query["state"])
+        self.assertEqual(len(tokens), 1)
 
     def test_pending_states_are_capped(self):
         for _ in range(oidc.MAX_PENDING + 20):

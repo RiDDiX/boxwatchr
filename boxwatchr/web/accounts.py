@@ -4,12 +4,14 @@ import secrets
 import uuid
 from urllib.parse import urlparse
 from flask import render_template, request, redirect, url_for, abort, session, flash
+from itsdangerous import BadSignature, URLSafeSerializer
 from boxwatchr import config, database, imap, oauth2, presets, rules, watchers
 from boxwatchr.crypto import encrypt_password
 from boxwatchr.database import (
-    db_connection, get_all_accounts, get_account, upsert_account, delete_account, update_account_enabled,
+    db_connection, get_all_accounts, get_account, delete_account, update_account_enabled,
 )
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _check_csrf, get_account_dict, _TLS_MODES, KEY_MISSING_MESSAGE, logger
+from boxwatchr.web.oauth_routes import start_sign_in
 from boxwatchr.web.setup import _is_local_target
 
 AUTH_TYPES = ("password", "oauth2")
@@ -55,6 +57,7 @@ def accounts_list():
             "shadow": row["shadow"],
             "auth_type": row["auth_type"],
             "oauth_provider": row["oauth_provider"],
+            "oauth_pending": row["auth_type"] == "oauth2" and not oauth2.signed_in(row["id"]),
             "keyword_reports": row["keyword_reports"],
             "max_moves_per_run": row["max_moves_per_run"],
         })
@@ -68,38 +71,42 @@ def account_new():
     account = {"name": "", "host": "", "port": 993, "username": "", "folder": "INBOX", "tls_mode": "ssl", "poll_interval": 60}
     folders = []
 
-    options = dict(database.ACCOUNT_OPTION_DEFAULTS, own_domains="")
+    options = dict(database.ACCOUNT_OPTION_DEFAULTS, own_domains="", auth_type="oauth2", oauth_provider="google")
+    drafts = URLSafeSerializer(app.secret_key, salt="new-mail-account")
+    draft = drafts.dumps(str(uuid.uuid4()))
     if request.method == "POST":
         _check_csrf()
-        account, error = _validate_account_form(request.form, is_new=True, default_poll=60)
-        options, options_error = _options_from_form(request.form, folders, options)
-        error = error or options_error
+        initial = dict(database.ACCOUNT_OPTION_DEFAULTS, own_domains="")
+        options, options_error = _options_from_form(request.form, folders, initial)
+        account, error = _validate_account_form(request.form, options, is_new=True)
+        error = options_error or error
+        if request.form.get("draft"):
+            draft = request.form["draft"]
+        try:
+            account_id = drafts.loads(draft)
+        except BadSignature:
+            abort(400)
         if not error:
             try:
-                password = request.form.get("imap_password", "")
-                encrypted = encrypt_password(password) if password else ""
+                with db_connection() as conn, database._transaction(conn):
+                    existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+                    if existing is None:
+                        _save_account(conn, account_id, None, account, options)
             except RuntimeError:
                 error = KEY_MISSING_MESSAGE
+            except oauth2.OAuth2Error as exc:
+                error = str(exc)
         if not error:
-            account_id = str(uuid.uuid4())
-            upsert_account(
-                account_id=account_id,
-                name=account["name"],
-                host=account["host"],
-                port=account["port"],
-                username=account["username"],
-                password=encrypted,
-                folder=account["folder"],
-                poll_interval=account["poll_interval"],
-                tls_mode=account["tls_mode"],
-            )
-            _save_options(account_id, options, request.form)
+            if existing is not None:
+                if (existing["auth_type"] == options["auth_type"] == "oauth2"
+                        and existing["oauth_provider"] == options["oauth_provider"]
+                        and existing["username"] == account["username"]):
+                    return start_sign_in(existing)
+                return redirect(url_for("account_edit", account_id=account_id))
             config.reload()
             logger.info("User created account '%s'", account["name"])
             if options["auth_type"] == "oauth2":
-                _sync_watchers("Account '%s' created. Connect it with %s next." % (
-                    account["name"], options["oauth_provider"]))
-                return redirect(url_for("account_edit", account_id=account_id) + "#sign-in")
+                return start_sign_in(get_account(account_id))
             _sync_watchers("Account '%s' created. Watcher started." % account["name"])
             return redirect(url_for("accounts_list"))
 
@@ -113,8 +120,8 @@ def account_new():
         folders=folders,
         detected=_detected_folders(None, folders),
         tls_modes=_TLS_MODES,
-        auth_types=AUTH_TYPES,
-        providers=list(oauth2.PROVIDERS),
+        providers=oauth2.PROVIDERS,
+        draft=draft,
         is_new=True,
     )
 
@@ -136,7 +143,7 @@ def _report_view(row, folders):
     }
 
 
-def _save_report_settings(account_id, form, folders, watch_folder, spam_folder):
+def _save_report_settings(conn, account_id, form, folders, watch_folder, spam_folder):
     """Store the report folders from the form. Returns an error message or None.
     Skipped when the form had no folder list to choose from."""
     if "report_spam_folder" not in form:
@@ -153,7 +160,7 @@ def _save_report_settings(account_id, form, folders, watch_folder, spam_folder):
     if report_ham and report_ham == spam_folder:
         return ("The not-spam report folder can't be the spam folder (%s): everything filed there "
                 "would be reported as not spam." % spam_folder)
-    database.set_account_report_settings(account_id, report_spam, report_ham, form.get("report_blocklist") == "1")
+    database.set_account_report_settings(account_id, report_spam, report_ham, form.get("report_blocklist") == "1", conn=conn)
     return None
 
 
@@ -171,36 +178,25 @@ def account_edit(account_id):
 
     if request.method == "POST":
         _check_csrf()
-        account, error = _validate_account_form(request.form, is_new=False, default_poll=row["poll_interval"],
-                                                auth_type=row["auth_type"])
-        account["id"] = account_id
         options, options_error = _options_from_form(request.form, folders, options)
-        error = error or options_error
-        new_password = request.form.get("imap_password", "")
-        if not error and not new_password and options["auth_type"] == "password" and _server_changed(row, account):
-            # The stored password must not follow the account to another server.
-            error = "Enter the password again when changing the host, port or TLS mode."
+        account, error = _validate_account_form(request.form, options, default_poll=row["poll_interval"])
+        account["id"] = account_id
+        error = options_error or error
         if not error:
             try:
-                encrypted = encrypt_password(new_password) if new_password else row["password"]
+                with db_connection() as conn, database._transaction(conn):
+                    current = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+                    if current is None:
+                        abort(404)
+                    error = _save_report_settings(conn, account_id, request.form, folders, account["folder"],
+                                                  _spam_folder(row, folders))
+                    if not error:
+                        _save_account(conn, account_id, current, account, options)
             except RuntimeError:
                 error = KEY_MISSING_MESSAGE
+            except oauth2.OAuth2Error as exc:
+                error = str(exc)
         if not error:
-            error = _save_report_settings(account_id, request.form, folders, account["folder"],
-                                          _spam_folder(row, folders))
-        if not error:
-            upsert_account(
-                account_id=account_id,
-                name=account["name"],
-                host=account["host"],
-                port=account["port"],
-                username=account["username"],
-                password=encrypted,
-                folder=account["folder"],
-                poll_interval=account["poll_interval"],
-                tls_mode=account["tls_mode"],
-            )
-            _save_options(account_id, options, request.form)
             config.reload()
             logger.info("User updated account '%s'", account["name"])
             if account["username"] != row["username"]:
@@ -210,6 +206,8 @@ def account_edit(account_id):
                 _restart_for_options(row, get_account(account_id))
             else:
                 _sync_watchers("Account '%s' saved. It is disabled, so no watcher runs." % account["name"])
+            if options["auth_type"] == "oauth2" and request.form.get("connect") == "1":
+                return start_sign_in(get_account(account_id))
             return redirect(url_for("accounts_list"))
 
     return _edit_page(row, account, folders, error, options=options)
@@ -281,8 +279,7 @@ def _edit_page(row, account, folders, error=None, new_token=None, options=None):
         folders=folders,
         detected=_detected_folders(row["id"], folders),
         tls_modes=_TLS_MODES,
-        auth_types=AUTH_TYPES,
-        providers=list(oauth2.PROVIDERS),
+        providers=oauth2.PROVIDERS,
         oauth_connected=oauth2.signed_in(row["id"]),
         is_new=False,
         report=report,
@@ -405,36 +402,40 @@ def _server_changed(row, account):
     )
 
 
-def _validate_account_form(form, is_new=False, default_poll=60, auth_type="password"):
+def _validate_account_form(form, options, is_new=False, default_poll=60):
     account = {
         "name": form.get("account_name", "").strip() or "Default",
         "host": form.get("imap_host", "").strip(),
         "port": form.get("imap_port", "993").strip(),
         "username": form.get("imap_username", "").strip(),
-        "folder": form.get("imap_folder", "").strip(),
+        "folder": form.get("imap_folder", "INBOX" if is_new else "").strip(),
         "tls_mode": form.get("tls_mode", "ssl").strip(),
         "poll_interval": form.get("poll_interval", str(default_poll)).strip(),
     }
-    if account["tls_mode"] not in _TLS_MODES:
-        account["tls_mode"] = "ssl"
-
     errors = []
-    if not account["host"]:
-        errors.append("IMAP host is required.")
-    try:
-        account["port"] = int(account["port"])
-        if not 1 <= account["port"] <= 65535:
-            raise ValueError
-    except ValueError:
-        errors.append("Port must be between 1 and 65535.")
-    if account["host"] and not errors and _is_local_target(account["host"], account["port"]):
-        errors.append("%s points at this machine or a link-local address. Set ALLOW_LOCAL_IMAP=true to allow it." % account["host"])
-    if not account["username"]:
-        errors.append("Username is required.")
-    if form.get("account_options") == "1":
-        auth_type = form.get("auth_type", "password")
-    if is_new and auth_type != "oauth2" and not form.get("imap_password", ""):
-        errors.append("Password is required for new accounts.")
+    if options["auth_type"] == "oauth2":
+        if options["oauth_provider"]:
+            account["host"], _ = oauth2.imap_settings(options["oauth_provider"])
+        account.update(port=993, tls_mode="ssl")
+        if not oauth2.valid_email(account["username"]):
+            errors.append("Enter a valid mailbox email address.")
+    else:
+        if account["tls_mode"] not in _TLS_MODES:
+            errors.append("Choose SSL or STARTTLS for IMAP.")
+        if not account["host"]:
+            errors.append("IMAP host is required.")
+        try:
+            account["port"] = int(account["port"])
+            if not 1 <= account["port"] <= 65535:
+                raise ValueError
+        except ValueError:
+            errors.append("Port must be between 1 and 65535.")
+        if account["host"] and not errors and _is_local_target(account["host"], account["port"]):
+            errors.append("%s points at this machine or a link-local address. Set ALLOW_LOCAL_IMAP=true to allow it." % account["host"])
+        if not account["username"]:
+            errors.append("Username is required.")
+        if is_new and not form.get("imap_password", ""):
+            errors.append("Password is required for new accounts.")
     if not account["folder"]:
         errors.append("Watch folder is required.")
     try:
@@ -468,11 +469,13 @@ def _options_from_form(form, folders, current):
         return current, None
     errors = []
     options = dict(current)
-    options["auth_type"] = form.get("auth_type", "password")
+    connection = form.get("connection")
+    options["auth_type"] = ("password" if connection == "password" else "oauth2") if connection else form.get("auth_type", "password")
     if options["auth_type"] not in AUTH_TYPES:
+        errors.append("Choose a supported sign-in method.")
         options["auth_type"] = "password"
-    provider = form.get("oauth_provider", "")
-    options["oauth_provider"] = provider if provider in oauth2.PROVIDERS else None
+    provider = connection or form.get("oauth_provider", "")
+    options["oauth_provider"] = provider if options["auth_type"] == "oauth2" and provider in oauth2.PROVIDERS else None
     if options["auth_type"] == "oauth2" and not options["oauth_provider"]:
         errors.append("Pick the OAuth2 provider.")
     for key in ("sent_folder", "trash_folder"):
@@ -503,30 +506,32 @@ def _options_from_form(form, folders, current):
     return options, " ".join(errors) if errors else None
 
 
-def _save_options(account_id, options, form):
-    if form.get("account_options") != "1":
-        return
-    domains = [d for d in options["own_domains"].split(", ") if d]
-    with db_connection() as conn:
-        conn.execute(
-            "UPDATE accounts SET sent_folder = ?, trash_folder = ?, own_domains = ?, authserv_id = ?,"
-            " keyword_reports = ?, shadow = ?, max_moves_per_run = ?, trash_first = ?, auth_type = ? WHERE id = ?",
-            (options["sent_folder"], options["trash_folder"], json.dumps(domains) if domains else None,
-             options["authserv_id"], options["keyword_reports"], options["shadow"], options["max_moves_per_run"],
-             options["trash_first"], options["auth_type"], account_id),
-        )
-        conn.commit()
-    if options["auth_type"] == "oauth2" and options["oauth_provider"]:
-        client_id = form.get("oauth_client_id", "").strip()
-        if client_id:
-            oauth2.save_client(account_id, options["oauth_provider"], client_id,
-                               form.get("oauth_client_secret", "").strip())
+def _save_account(conn, account_id, row, account, options):
+    provider = options["oauth_provider"]
+    tokens = None
+    password = ""
+    if options["auth_type"] == "oauth2":
+        if row and row["oauth_provider"] == provider and row["tls_mode"] == "ssl" and row["port"] == 993:
+            if row["host"].lower() in oauth2.PROVIDERS[provider].get("imap_aliases", ()):
+                account["host"] = row["host"]
+        tokens = oauth2.registration(row, account, provider, request.form.get("oauth_client_id", "").strip(),
+                                     request.form.get("oauth_client_secret", "").strip())
+    else:
+        new_password = request.form.get("imap_password", "")
+        if new_password:
+            password = encrypt_password(new_password)
+        elif not row or row["auth_type"] != "password" or _server_changed(row, account):
+            raise oauth2.OAuth2Error("Enter the password again when changing the host, port, TLS mode or sign-in method.")
         else:
-            # The app registration from the config keys oauth_<provider>_client_id;
-            # tokens of another provider are useless.
-            with db_connection() as conn:
-                conn.execute(
-                    "UPDATE accounts SET oauth_tokens = CASE WHEN oauth_provider IS ? THEN oauth_tokens END,"
-                    " oauth_provider = ? WHERE id = ?",
-                    (options["oauth_provider"], options["oauth_provider"], account_id))
-                conn.commit()
+            password = row["password"]
+    database.write_account(conn, account_id, password=password, **{key: account[key] for key in
+                           ("name", "host", "port", "username", "folder", "poll_interval", "tls_mode")})
+    domains = options["own_domains"].split(", ") if options["own_domains"] else None
+    conn.execute(
+        "UPDATE accounts SET sent_folder = ?, trash_folder = ?, own_domains = ?, authserv_id = ?,"
+        " keyword_reports = ?, shadow = ?, max_moves_per_run = ?, trash_first = ?, auth_type = ?,"
+        " oauth_provider = ?, oauth_tokens = ? WHERE id = ?",
+        (options["sent_folder"], options["trash_folder"], json.dumps(domains) if domains else None,
+         options["authserv_id"], options["keyword_reports"], options["shadow"], options["max_moves_per_run"],
+         options["trash_first"], options["auth_type"], provider, tokens, account_id),
+    )

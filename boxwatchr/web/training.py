@@ -1,7 +1,6 @@
 import concurrent.futures
 from flask import render_template, request, redirect, url_for, flash, jsonify
-from imapclient import IMAPClient
-from boxwatchr import config, training
+from boxwatchr import config, imap, training
 from boxwatchr.database import get_all_accounts
 from boxwatchr.web.app import (
     app, _require_auth, _require_csrf, _account_name, _utc_to_local, resolve_account_id, check_form_account,
@@ -17,12 +16,8 @@ def _list_folders(account):
     # Own short socket timeout instead of imap.connect's 60 s, so a dead
     # server can't keep the few pool workers busy long after the page gave up.
     try:
-        client = IMAPClient(account["host"], port=account["port"], ssl=account["tls_mode"] == "ssl",
-                            timeout=_CONNECT_TIMEOUT)
+        client = imap.connect(account=account, timeout=_CONNECT_TIMEOUT)
         try:
-            if account["tls_mode"] == "starttls":
-                client.starttls()
-            client.login(account["username"], account["password"])
             return sorted(name for _flags, _delimiter, name in client.list_folders())
         finally:
             try:

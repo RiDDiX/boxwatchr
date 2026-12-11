@@ -3,9 +3,8 @@ import os
 import platform
 import re
 import sqlite3
-from urllib.parse import urlsplit
 from flask import abort, flash, redirect, render_template, request, url_for
-from boxwatchr import config, database, spam
+from boxwatchr import config, database, netcheck, spam
 from boxwatchr.database import bulk_set_config, get_config
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _days, _LEVELS, APP_VERSION, logger
 
@@ -181,8 +180,11 @@ def settings_processing_save():
         errors.append("Retro-scan days must be a number from 0 to 365.")
         retro_days = 7
     llm_url = form.get("llm_url", "").strip()
-    if llm_url and (urlsplit(llm_url).scheme not in ("http", "https") or not urlsplit(llm_url).hostname):
-        errors.append("The LLM URL must start with http:// or https://.")
+    if llm_url:
+        try:
+            netcheck.require_https(llm_url, userinfo=True)
+        except ValueError as e:
+            errors.append(str(e))
     llm_model = form.get("llm_model", "").strip()
     if llm_model and not _MODEL_RE.match(llm_model):
         errors.append("The model name may only contain letters, digits and . _ : / -")

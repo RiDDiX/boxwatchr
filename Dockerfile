@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gpg \
     libzbar0t64 \
+    openssl \
     python3 \
     python3-pip \
     redis-server \
@@ -86,15 +87,14 @@ COPY VERSION .
 ARG WEB_PORT=8143
 ENV WEB_PORT=${WEB_PORT}
 
-# boxwatchr web dashboard. The rspamd web UI (11334) listens on 127.0.0.1
+# HTTPS dashboard. The HTTPS rspamd web UI (11334) listens on 127.0.0.1
 # inside the container unless RSPAMD_UI_EXPOSE=true is set.
 EXPOSE ${WEB_PORT}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD redis-cli ping | grep -q PONG \
-        && curl -sf http://127.0.0.1:11334/ping > /dev/null \
-        && curl -sf "http://127.0.0.1:${WEB_PORT}/" > /dev/null \
-        && python3 -c "import socket; socket.create_connection(('127.0.0.1', 5335), 2).close()"
+        && curl --noproxy '*' --cacert /app/data/rspamd-tls/cert.pem -sf https://127.0.0.1:11334/ping > /dev/null \
+        && python3 -c "from boxwatchr.health import service_check; raise SystemExit(bool(service_check()))"
 
 # Run the startup script which prepares users and directories and launches supervisord.
 CMD ["/docker-entrypoint.sh"]

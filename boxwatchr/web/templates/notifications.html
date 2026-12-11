@@ -128,8 +128,9 @@
                         <input type="text" id="smtp_port" name="smtp_port" class="form-control form-control-sm" value="{{ smtp.port }}" inputmode="numeric"></div>
                     <div class="col-12 col-sm-4"><label class="form-label small" for="smtp_tls">Encryption</label>
                         <select id="smtp_tls" name="smtp_tls" class="form-select form-select-sm">
+                            {% if smtp.tls not in tls_modes %}<option value="" disabled selected>Select STARTTLS or SSL</option>{% endif %}
                             {% for t in tls_modes %}<option value="{{ t }}"{% if t == smtp.tls %} selected{% endif %}>{{ t }}</option>{% endfor %}
-                        </select></div>
+                        </select><div class="form-text">The SMTP certificate must be trusted.</div></div>
                     <div class="col-12 col-sm-8"><label class="form-label small" for="smtp_from">Sender address</label>
                         <input type="text" id="smtp_from" name="smtp_from" class="form-control form-control-sm" value="{{ smtp['from'] }}"></div>
                     <div class="col-12 col-sm-6"><label class="form-label small" for="smtp_user">User</label>

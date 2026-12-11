@@ -4,7 +4,7 @@ import unittest
 
 import requests
 import support
-from boxwatchr import database
+from boxwatchr import config, database
 from boxwatchr.detect import common, llm
 from boxwatchr.detect.common import Mail
 
@@ -61,12 +61,14 @@ class LlmTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_asks_ollama(self):
-        self.enable("http://ollama:11434/")
+        self.enable("https://ollama.example/")
         result = llm.enrich({}, Mail({"raw_message": RAW}))
         self.assertEqual(result, {"llm_verdict": "spam", "llm_reason": "Prize scam."})
         url, kwargs = self.calls[0]
-        self.assertEqual(url, "http://ollama:11434/api/generate")
+        self.assertEqual(url, "https://ollama.example/api/generate")
         self.assertEqual(kwargs["timeout"], llm.TIMEOUT)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertTrue(kwargs["verify"])
         body = kwargs["json"]
         self.assertEqual((body["model"], body["stream"], body["format"]), ("llama3.2", False, "json"))
         self.assertIn("From: Böse <x@evil.example>", body["prompt"])
@@ -90,6 +92,16 @@ class LlmTests(unittest.TestCase):
         self.enable()
         llm.enrich({}, Mail({"raw_message": RAW}))
         self.assertEqual(self.calls[0][0], llm.DEFAULT_URL + "/api/generate")
+        self.assertEqual(self.calls[0][1]["verify"], config.LLM_CA_BUNDLE or "/run/ollama-tls/cert.pem")
+
+    def test_plaintext_and_redirected_prompts_are_refused(self):
+        self.enable("http://ollama.example/")
+        self.assertEqual(llm.ask("Subject: hi", "message"), ("", ""))
+        self.assertEqual(self.calls, [])
+        self.enable("https://ollama.example/")
+        self.answer = FakeResponse(307, {"response": '{"verdict": "ham"}'})
+        self.assertEqual(llm.ask("Subject: hi", "message"), ("", ""))
+        self.assertEqual(len(self.calls), 1)
 
     def test_failures_give_no_verdict(self):
         self.enable()

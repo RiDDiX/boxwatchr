@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 import requests
 import support
@@ -57,6 +58,23 @@ class NrdTests(unittest.TestCase):
         self.assertEqual(nrd.lookup("www.example.co.uk"), "2001-02-03 04:05:06")
         self.assertEqual(self.urls, ["https://rdap.org/domain/example.co.uk"])
         self.assertGreater(nrd.age_days("example.co.uk"), 9000)
+
+    def test_rdap_follows_public_https_redirects_only(self):
+        redirect = requests.Response()
+        redirect.status_code = 302
+        redirect._content_consumed = True
+        redirect.headers["Location"] = "https://registry.example/domain/example.org"
+        result = FakeResponse(200, rdap("2001-02-03T04:05:06Z"))
+        with mock.patch.object(nrd.netcheck, "is_public_target", return_value=True), \
+                mock.patch.object(nrd.requests, "get", side_effect=[redirect, result]) as get:
+            self.assertEqual(nrd._fetch("example.org"), ("2001-02-03 04:05:06", ""))
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(get.call_args.args[0], redirect.headers["Location"])
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        redirect.headers["Location"] = "http://registry.example/domain/example.org"
+        with mock.patch.object(nrd.requests, "get", return_value=redirect) as get:
+            self.assertEqual(nrd._fetch("example.org"), ("", "unreachable"))
+            self.assertEqual(get.call_count, 1)
 
     def test_not_found_is_cached_a_month_errors_a_day(self):
         self.answer = FakeResponse(404)

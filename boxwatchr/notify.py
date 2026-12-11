@@ -10,6 +10,7 @@ digest when digest_cadence asks for one.
 import json
 import logging
 import queue
+import re
 import smtplib
 import ssl
 import threading
@@ -26,6 +27,8 @@ from boxwatchr.crypto import decrypt_password, encrypt_password
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.notify")
+# Apprise includes service URLs and payloads in some log messages.
+logging.getLogger("apprise").disabled = True
 
 EVENTS = {
     "watcher_down": "A mailbox watcher stopped",
@@ -48,6 +51,8 @@ KINDS = {
     "email": ("to",),
 }
 SECRET_FIELDS = {"url", "token", "bot_token", "password"}
+SMTP_TLS_MODES = ("starttls", "ssl")
+_TELEGRAM_TOKEN = re.compile(r"(?:bot)?[0-9]+:[A-Za-z0-9_-]+", re.IGNORECASE | re.ASCII)
 
 # Seconds between two messages for the same event and account.
 RATE_LIMITS = {
@@ -114,7 +119,7 @@ def channels():
 
 def _url_error(url):
     from boxwatchr.blocklists import check_url
-    return check_url(url)
+    return check_url(url, userinfo=True)
 
 
 def check_channel(kind, cfg):
@@ -128,14 +133,19 @@ def check_channel(kind, cfg):
             return "Enter the ntfy topic."
         return _url_error(cfg.get("server") or "https://ntfy.sh")
     if kind == "telegram":
-        return None if cfg.get("bot_token") and cfg.get("chat_id") else "Enter the bot token and the chat id."
+        return (None if _TELEGRAM_TOKEN.fullmatch(cfg.get("bot_token") or "") and cfg.get("chat_id")
+                else "Enter a valid Telegram bot token and the chat ID.")
     if kind == "matrix":
         if not cfg.get("homeserver") or not cfg.get("room"):
             return "Enter the homeserver and the room."
         if not cfg.get("token") and not (cfg.get("user") and cfg.get("password")):
             return "Enter an access token, or a user and password."
         server = cfg["homeserver"] if "://" in cfg["homeserver"] else "https://" + cfg["homeserver"]
-        return _url_error(server)
+        error = _url_error(server)
+        if error:
+            return error
+        if "@" in urlsplit(server).netloc:
+            return "Use the separate Matrix user and password or access token fields."
     if kind == "email":
         return None if cfg.get("to") or config.get("digest_to") else "Enter the address to send to."
     return None
@@ -191,24 +201,22 @@ def _apprise_url(kind, cfg, event=None, account_id=None):
         query = [("-" + k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)]
         if event:
             query += [(":event", event), (":account_id", account_id or "")]
-        scheme = "jsons" if parts.scheme == "https" else "json"
-        return "%s://%s%s?%s" % (scheme, parts.netloc, parts.path or "/", urlencode(query))
+        return "jsons://%s%s?%s" % (parts.netloc, parts.path or "/", urlencode(query))
     if kind == "ntfy":
         parts = urlsplit(cfg.get("server") or "https://ntfy.sh")
-        url = "%s://%s/%s" % ("ntfy" if parts.scheme == "http" else "ntfys", parts.netloc, quote(cfg["topic"], safe=""))
+        url = "ntfys://%s/%s" % (parts.netloc, quote(cfg["topic"], safe=""))
         return url + ("?" + urlencode({"token": cfg["token"]}) if cfg.get("token") else "")
     if kind == "telegram":
         return "tgram://%s/%s" % (cfg["bot_token"], quote(cfg["chat_id"], safe="-@"))
     if kind == "matrix":
         server = cfg["homeserver"]
-        scheme = "matrix" if server.startswith("http://") else "matrixs"
         host = urlsplit(server if "://" in server else "https://" + server).netloc
         if cfg.get("token"):
             auth = quote(cfg["token"], safe="")
         else:
             auth = "%s:%s" % (quote(cfg["user"], safe=""), quote(cfg["password"], safe=""))
-        return "%s://%s@%s/%s" % (scheme, auth, host, quote(cfg["room"], safe=""))
-    raise NotifyError("unknown channel type %r" % kind)
+        return "matrixs://%s@%s/%s?discovery=no" % (auth, host, quote(cfg["room"], safe=""))
+    raise NotifyError("Unknown notification channel type.")
 
 
 def _send(kind, cfg, title, body, event=None, account_id=None):
@@ -220,15 +228,12 @@ def _send(kind, cfg, title, body, event=None, account_id=None):
         raise NotifyError(error)
     url = _apprise_url(kind, cfg, event, account_id)
     # check_channel only saw the configured host; a redirect could lead anywhere.
-    url += ("&" if "?" in url else "?") + "redirect=no"
+    url += ("&" if "?" in url else "?") + "verify=yes&redirect=no"
     sender = apprise.Apprise()
-    if not sender.add(url):
+    if not sender.add([url]):
         raise NotifyError("the channel settings are not valid")
-    with apprise.LogCapture(level=logging.WARNING) as output:
-        ok = sender.notify(title=title, body=body)
-    if not ok:
-        lines = [line for line in output.getvalue().splitlines() if line.strip()]
-        raise NotifyError(lines[-1].split(" - ", 2)[-1] if lines else "delivery failed")
+    if not sender.notify(title=title, body=body):
+        raise NotifyError("Delivery failed. Check the HTTPS endpoint, its certificate and channel credentials.")
 
 
 def _record(channel_id, error):
@@ -250,12 +255,14 @@ def _deliver_to(row, title, body, event=None, account_id=None, retry=True):
             _send(row["kind"], _decrypt_config(row["config"]), title, body, event, account_id)
             error = None
             break
+        except NotifyError as e:
+            error = str(e)
         except Exception as e:
-            error = str(e) or e.__class__.__name__
-            if attempt + 1 < attempts and _stop.wait(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]):
-                break
+            error = "Notification delivery failed (%s)." % type(e).__name__
+        if attempt + 1 < attempts and _stop.wait(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]):
+            break
     if error:
-        logger.warning("Notification %r to %s failed: %s", title, row["name"], error)
+        logger.warning("Notification to %s failed: %s", row["name"], error)
     _record(row["id"], error)
     return error
 
@@ -292,6 +299,8 @@ def send_mail(to, subject, body):
     if not to:
         raise NotifyError("no recipient")
     tls = config.get("smtp_tls")
+    if tls not in SMTP_TLS_MODES:
+        raise NotifyError("Select STARTTLS or SSL in SMTP settings to send mail.")
     try:
         # Header values with a line break raise ValueError here.
         message = EmailMessage()
@@ -311,8 +320,14 @@ def send_mail(to, subject, body):
             if config.get("smtp_user"):
                 smtp.login(config.get("smtp_user"), config.get("smtp_password"))
             smtp.send_message(message)
+    except ssl.SSLCertVerificationError:
+        raise NotifyError("SMTP certificate verification failed. Check the server name and certificate.") from None
+    except smtplib.SMTPNotSupportedError:
+        raise NotifyError("The SMTP server does not support the required STARTTLS or authentication.") from None
+    except smtplib.SMTPAuthenticationError:
+        raise NotifyError("SMTP authentication failed. Check the credentials.") from None
     except (OSError, smtplib.SMTPException, ValueError) as e:
-        raise NotifyError("SMTP: %s" % (str(e) or e.__class__.__name__)) from e
+        raise NotifyError("SMTP delivery failed (%s). Check the server and port." % type(e).__name__) from None
 
 
 # ---------------------------------------------------------------------------

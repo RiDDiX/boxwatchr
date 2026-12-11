@@ -78,7 +78,7 @@ mkdir -p boxwatchr/config boxwatchr/data
 docker run -d \
   --name boxwatchr \
   --restart unless-stopped \
-  -p 8143:8143 \
+  -p 127.0.0.1:8143:8143 \
   -v /path/to/config:/app/config \
   -v /path/to/data:/app/data \
   -e PUID=1000 \
@@ -100,7 +100,7 @@ services:
     container_name: boxwatchr
     restart: unless-stopped
     ports:
-      - "8143:8143"
+      - "${BOXWATCHR_BIND:-127.0.0.1}:8143:8143"
       # rspamd web UI, see "rspamd web interface" below
       # - "127.0.0.1:11334:11334"
     volumes:
@@ -111,7 +111,7 @@ services:
         required: false
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) in this repository is the same file plus a healthcheck, the optional ClamAV and olefy scanners, which only start with `docker compose --profile av up -d` (see [Antivirus and content scanners](#antivirus-and-content-scanners)), and an optional local language model, which only starts with `docker compose --profile llm up -d` (see [OCR and a local LLM](#ocr-and-a-local-llm)).
+The [`docker-compose.yml`](docker-compose.yml) in this repository also includes the optional ClamAV and olefy scanners, which only start with `docker compose --profile av up -d` (see [Antivirus and content scanners](#antivirus-and-content-scanners)), and an optional local language model, which only starts with `docker compose --profile llm up -d` (see [OCR and a local LLM](#ocr-and-a-local-llm)).
 
 Optionally create `config/.env` to set environment variables. [`config/.env.example`](config/.env.example) has every option with a short explanation. The common ones:
 
@@ -130,11 +130,11 @@ docker compose up -d
 
 ### After starting
 
-By default the web dashboard runs on port **8143**. The first startup takes up to a minute while rspamd and the DNS resolver initialize. Then open:
+The dashboard serves HTTPS on port **8143**. Give the first startup up to a minute while rspamd and the DNS resolver initialize. The example publishes to loopback. On a remote Docker host, tunnel it with `ssh -N -L 8143:127.0.0.1:8143 user@your-server` and open `https://localhost:8143`.
 
-```
-http://your-server-ip:8143
-```
+For local setup, boxwatchr generates `data/web-tls/cert.pem` for `localhost`, `127.0.0.1` and `::1`. It logs the certificate's SHA-256 fingerprint on startup. Retrieve the public PEM directly from your Docker host, compare its fingerprint with the startup log using `openssl x509 -in data/web-tls/cert.pem -noout -fingerprint -sha256`, then trust that certificate for this site in your browser before entering credentials. `curl --cacert data/web-tls/cert.pem https://127.0.0.1:8143/setup` uses the same certificate. Keep the corresponding `key.pem` private and preserve the `web-tls` directory across restarts. The generated certificate expires after one year. To replace it, stop the container, remove the generated pair, restart, and verify and trust the new fingerprint.
+
+For production, mount the certificate chain and its private key read-only and set `WEB_TLS_CERT` and `WEB_TLS_KEY` to their paths inside the container. The configured `PUID` must be able to read both. Set `WEB_TLS_NAME` to the DNS name or IP in the certificate's subject alternative names that the internal health check should verify. If your certificate uses a private CA, set `WEB_TLS_CA` to that CA's PEM and trust the CA in your clients. Use `BOXWATCHR_BIND` in the Compose project's `.env` or shell to publish on a specific non-loopback interface for direct HTTPS access. Behind a reverse proxy, keep the backend on loopback or a private network and configure verified HTTPS upstreams as shown in [Reverse proxy](#reverse-proxy).
 
 You'll be taken to the setup wizard. It asks for a **setup token**, a one-time code that keeps anyone else on your network from claiming a fresh install before you do. The token is printed in the container log on every start until setup is done:
 
@@ -146,7 +146,10 @@ It's also written to `data/setup-token`, which is deleted once setup is complete
 
 ### Upgrading from an older version
 
-- **Port mapping.** The dashboard used to listen on port 80 inside the container. It now listens on `WEB_PORT`, which defaults to 8143. If your compose file or `docker run` command maps `8143:80`, change it to `8143:8143`, or set `WEB_PORT=80` to keep the old mapping. If you change `WEB_PORT`, change the port in the healthcheck line of `docker-compose.yml` as well.
+- **HTTPS.** Change dashboard and API URLs from `http://` to `https://` in bookmarks, scripts, Thunderbird and any proxy. Configure a certificate and the upstream trust settings above before signing in. The dashboard always marks session cookies `Secure`; remove `SECURE_COOKIES` from old configurations. The optional rspamd UI also switched to HTTPS.
+- **Mail and integrations.** Switch accounts and SMTP from `None` to `SSL` or mandatory `STARTTLS` using your provider's settings. Change HTTP integration endpoints to HTTPS with valid certificates. Plaintext legacy settings cannot connect. For the shipped scanners and Ollama, switch to the [Unix socket paths](#clamav-and-olefy-with-docker-compose) and [HTTPS Ollama URL](#ocr-and-a-local-llm) below.
+
+- **Port mapping.** The dashboard used to listen on port 80 inside the container. It now listens on `WEB_PORT`, which defaults to 8143. If your compose file or `docker run` command maps `8143:80`, change it to `8143:8143`, or set `WEB_PORT=80` to keep the old mapping. Match the container side of the port mapping to `WEB_PORT`.
 - **rspamd web interface.** Port 11334 is no longer reachable from outside the container unless you set `RSPAMD_UI_EXPOSE=true`. See [rspamd web interface](#rspamd-web-interface).
 - **rspamd password.** If you don't set `RSPAMD_PASSWORD`, the generated password is no longer printed to the log and no longer changes on every start. It's in `data/rspamd-ui-password`.
 - **Email history retention.** 2.2.0 deleted email records together with log entries, using the Log Retention value. 2.2.1 stops that: Log Retention only deletes log entries again, and email records have their own setting, **Email history retention**, which keeps every record by default. Records that 2.2.0 already deleted can't be brought back.
@@ -186,9 +189,9 @@ uid=1000(youruser) gid=1000(youruser) groups=...
 
 **WEB_PORT** is the port the dashboard listens on inside the container. Default `8143`.
 
-**SECURE_COOKIES** marks the session cookie as Secure. Set it to `true` when the dashboard is only ever reached over HTTPS, usually behind a reverse proxy.
+**WEB_TLS_CERT**, **WEB_TLS_KEY**, **WEB_TLS_NAME** and **WEB_TLS_CA** configure the dashboard certificate and health check as described under [After starting](#after-starting).
 
-**TRUST_PROXY** makes boxwatchr take the client IP, scheme and host from the `X-Forwarded-*` headers. Set it to `true` when boxwatchr runs behind a reverse proxy. Without it, every request looks like it comes from the proxy, so the login rate limit (5 failed attempts per minute per IP) counts all your users as one. Leave it off when the port is reachable directly, otherwise clients can fake those headers and dodge the rate limit.
+**TRUST_PROXY** uses the nearest proxy’s `X-Forwarded-For` value for rate limiting. Enable it when only the proxy can reach the backend.
 
 **DNS_FORWARDERS** makes the built-in resolver forward every DNS query to the resolvers you list, comma-separated IPv4 addresses with an optional `@port` (`192.168.1.1` or `192.168.1.1@5353,192.168.1.2`). Leave it unset and the resolver asks the root DNS servers itself, which needs outbound port 53; when those are unreachable at startup it falls back to the resolvers in the container's `/etc/resolv.conf`. Set it to choose the resolver yourself (a local recursive resolver gives the best DNSBL results); see "cannot resolve maps.rspamd.com" under [Troubleshooting](#troubleshooting).
 
@@ -218,10 +221,7 @@ If your platform manages containers through a GUI rather than docker-compose, sk
 
 Do not use an env file or `--env-file` flag. Pass variables directly through your platform's environment variable interface. Pointing `--env-file` at a file that does not exist will prevent the container from starting.
 
-**If you assign the container its own IP address** (common in Unraid using a bridge or macvlan network), port mappings are bypassed entirely. Access the container directly on its IP using the container ports:
-
-- Dashboard: `http://container-ip:8143`
-- rspamd: `http://container-ip:11334` (only with `RSPAMD_UI_EXPOSE=true`)
+**If you assign the container its own IP address** (common in Unraid using a bridge or macvlan network), port mappings are bypassed. For direct access, use `https://container-name:8143` and supply a certificate valid for that name or the container IP you use. For the rspamd UI, configure the [reverse proxy](#reverse-proxy) to verify the generated certificate and its `localhost` name.
 
 ---
 
@@ -235,14 +235,16 @@ Paste the token from the container log (see [After starting](#after-starting)). 
 
 ### IMAP credentials
 
+For browser sign-in during first-run setup, enter the setup token and choose a dashboard password to open the account form. There, select Gmail, Microsoft 365 / Outlook, or another configured OAuth provider and use its browser flow. The provider fills in its IMAP server and uses verified implicit TLS on port 993. For **Manual IMAP**, enter the connection details from your mail provider in the setup wizard.
+
 - **Account Name:** Just a label for yourself, like "Gmail" or "Work Email" (I like to use my email address here)
 - **IMAP Host:** Your mail server's IMAP address (e.g. `imap.gmail.com`, `imap.fastmail.com`)
-- **Port:** Almost always `993` for SSL, `143` for STARTTLS or plain
-- **TLS Mode:** Choose `SSL` (the default, most secure), `STARTTLS`, or `None` (not recommended unless you know what you're doing)
+- **Port:** Almost always `993` for implicit TLS (SSL), `143` for STARTTLS
+- **TLS Mode:** Choose `SSL` (implicit TLS) or `STARTTLS`. Both require successful certificate verification before authentication.
 - **Username:** Your email address or IMAP username
 - **Password:** Your email password, or an app password if your provider requires it
 
-Once you fill in the credentials, click **Test Credentials**. This connects to your mail server and verifies everything works. If it connects successfully, a dropdown will appear letting you choose which folder to watch.
+For Manual IMAP, click **Test Credentials** to verify the connection and load the folders. For browser sign-in, follow the provider flow below.
 
 ### Watch Folder
 
@@ -262,7 +264,7 @@ This is the folder boxwatchr monitors for new messages. Usually this is `INBOX`.
 
 Optional, but recommended if your dashboard is accessible over a network. Leave it blank if you're behind a reverse proxy that handles authentication, or if you're the only one who can reach it. Two-factor login and single sign-on can be added later under **Settings > Security**.
 
-Click **Save** to complete setup. boxwatchr starts monitoring your mailbox right away; no restart needed. Accounts you add later on the Accounts page start right away too.
+Click **Save** to complete setup. Manual IMAP accounts start monitoring as soon as setup is saved. Browser sign-in accounts start after you complete the provider flow and save the account.
 
 ### The first scan is a baseline
 
@@ -305,11 +307,11 @@ Besides the connection, an account's edit page has these settings under **Folder
 
 The edit page also has the report folders and the report token (see [Reporting spam and not-spam](#reporting-spam-and-not-spam)) and, for OAuth2 accounts, the **OAuth2 sign-in** box.
 
-### OAuth2 sign-in (Microsoft 365, Gmail)
+### OAuth2 sign-in
 
-Microsoft 365, Outlook.com and Gmail can sign in with OAuth2 instead of a password or app password. boxwatchr uses the authorization-code flow with PKCE and keeps the refresh token encrypted, like the IMAP passwords, in the database. You need your own app registration with the provider, and the dashboard has to be reachable in your browser under the address you register: both providers only accept `https://` redirect URIs, except for `http://localhost`.
+Microsoft 365, Outlook.com and Gmail can sign in with OAuth2 instead of a password or app password. boxwatchr uses the authorization-code flow with PKCE and keeps the refresh token encrypted, like the IMAP passwords, in the database. You need your own app registration with the provider, and the dashboard has to be reachable in your browser under the address you register: register the HTTPS dashboard address as your redirect URI.
 
-The redirect URI is `https://<your dashboard>/oauth2/callback`. The account form shows the exact value for the address you opened it with. Behind a reverse proxy, set `TRUST_PROXY=true` so boxwatchr sees the public host name and `https`.
+The redirect URI is `https://<your dashboard>/oauth2/callback`. The account form shows the exact value for the address you opened it with. Behind a reverse proxy, preserve the original `Host` header and use HTTPS to the backend.
 
 **Microsoft 365 and Outlook.com:**
 
@@ -331,9 +333,17 @@ boxwatchr asks for `https://mail.google.com/` with offline access, so Google ret
 
 **In boxwatchr:**
 
-1. Add or edit the account with IMAP host `outlook.office365.com` or `imap.gmail.com`, port 993, SSL, and your e-mail address as the user name.
-2. **Sign-in:** OAuth2 (Microsoft 365, Gmail). Pick the **OAuth2 provider** and enter the **OAuth2 client id** and **OAuth2 client secret**, or leave them blank to use the app saved once for all accounts under **Settings > Security > OAuth2 apps for IMAP accounts**. Save.
-3. In the **OAuth2 sign-in** box below the form, click **Connect with microsoft** or **Connect with google**, sign in at the provider and allow access. You come back to the account with a `connected` badge, and the watcher restarts.
+1. Select the provider and enter your mailbox address. Enter the OAuth client ID and secret if the account uses its own registration, or use the shared registration under **Settings > Security > OAuth2 apps for IMAP accounts**.
+2. Use **Connect** for the selected provider. Sign in at the provider, grant IMAP and offline access, and return to boxwatchr to finish selecting your account settings.
+3. On an existing account, use **Connect again** from the edit page if the provider revokes the grant.
+
+**Other providers.** Administrators can add trusted providers at deployment time through the `IMAP_OAUTH_PROVIDERS` environment variable in `config/.env` and recreate the container. Supply a JSON object with one entry per provider. The key must start with a lowercase ASCII letter and contain only lowercase letters, digits and underscores, up to 32 characters. For example:
+
+```dotenv
+IMAP_OAUTH_PROVIDERS='{"work":{"label":"Work mail","authorize_url":"https://login.example.com/oauth/authorize","token_url":"https://login.example.com/oauth/token","scope":"imap offline_access","imap_host":"imap.example.com","mechanism":"OAUTHBEARER"}}'
+```
+
+The provider must support PKCE with `S256` and return a refresh token for offline access. Use its documented IMAP and offline scopes and choose `XOAUTH2` or `OAUTHBEARER` according to its IMAP service. The browser and the container must trust the certificates used by their respective provider endpoints. The IMAP service must support implicit TLS on port 993. Register the same dashboard HTTPS callback URI with this provider, then supply the client ID and secret on the account or Security page. Keep provider IDs stable for existing accounts.
 
 The sign-in link is good for 10 minutes and only for one try. The access token is refreshed automatically when less than 5 minutes are left. If the provider revokes the refresh token (password change, an admin, 7 days in Google's Testing mode), the watcher reports `auth_failed`: click **Connect again with ...** on the account's edit page. A saved client secret is never shown again; leave the field blank to keep it. Changing the client id or the provider drops the stored tokens.
 
@@ -496,7 +506,7 @@ Checks that ask a service on the internet skip it for 30 minutes after 3 failure
 | Text in images (OCR) | `ocr_enabled` | Nothing; tesseract runs in the container. Needs an image built with `WITH_OCR=true`, see [OCR and a local LLM](#ocr-and-a-local-llm). |
 | Second opinion from a local LLM | `llm_enabled` | From, Reply-To, To, Subject, Date and the first 2000 characters of the text, to the **LLM URL** you enter (an Ollama server). |
 
-Under **Lookups and models** are the **LLM URL** (an Ollama server, `http://ollama:11434` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)** (`hash_mb_key`; MalwareBazaar may refuse lookups without one, and the abuse.ch blocklist feeds use it when they have no key of their own). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
+Under **Lookups and models** are the **LLM URL** (an Ollama server, `https://ollama-tls:11443` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)** (`hash_mb_key`; MalwareBazaar may refuse lookups without one, and the abuse.ch blocklist feeds use it when they have no key of their own). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
 
 ---
 
@@ -920,41 +930,35 @@ The settings are written to `config/rspamd/local.d/antivirus.conf` and `external
 
 The shipped `docker-compose.yml` has two services behind the `av` profile, so a plain `docker compose up -d` doesn't start them:
 
-| Service | Image | Port | What it does |
-|---|---|---|---|
-| `clamav` | `clamav/clamav:stable` | 3310 | ClamAV virus scanner. The signatures live in the `clamav-db` volume and are kept up to date by freshclam inside the container. |
-| `olefy` | `ghcr.io/mailcow/olefy:1.15` | 10050 | Runs oletools (olevba) on Office files and reports macros. |
+| Service | Image | Unix socket |
+|---|---|---|
+| `clamav` | `clamav/clamav:stable` | `/run/clamav/clamd.sock` |
+| `olefy` | `ghcr.io/mailcow/olefy:1.15` | `/run/olefy/olefy.sock` |
 
-1. Start them: `docker compose --profile av up -d`. ClamAV's first start takes a few minutes while it loads its signatures; `docker compose ps` shows it `healthy` once it's ready.
-2. On the rspamd page, tick **ClamAV** with the servers `clamav:3310` and **oletools** with `olefy:10050` (both are the defaults), and **Save**.
-3. Click **Apply (restart rspamd)**.
-4. Switch on the **Malware found by an antivirus scanner** preset for your accounts.
+1. Start them with `docker compose --profile av up -d`. ClamAV's first start takes a few minutes while it loads its signatures. `docker compose ps` shows it as `healthy` once it's ready.
+2. On the rspamd page, tick **ClamAV** and **oletools** and use the socket paths above. Click **Save**, then **Apply (restart rspamd)**.
+3. Enable the **Malware found by an antivirus scanner** preset for the accounts that should move infected mail.
 
-**Memory.** ClamAV needs about 2 GB of RAM, and briefly more while it reloads new signatures. On a small server, leave it out and use VirusTotal or MetaDefender instead. olefy needs little.
-
-**arm64.** `clamav/clamav:stable` is built for amd64 only. On a Raspberry Pi or another arm64 machine, change the image to `clamav/clamav-debian:stable`.
-
-**olefy settings.** The olefy image listens on 127.0.0.1 and looks for olevba in the wrong place unless told otherwise, so the compose file sets `OLEFY_BINDADDRESS=0.0.0.0`, `OLEFY_BINDPORT=10050` and `OLEFY_OLEVBA_PATH=/usr/bin/olevba`. Keep them if you copy the service into your own compose file.
-
-**Host names.** rspamd resolves names through the built-in unbound, which doesn't know Docker's service names. So every time rspamd starts, boxwatchr looks up the host of each `servers = "host:port"` line in `antivirus.conf` and `external_services.conf` with Docker's resolver and writes the address instead, with the name in a comment after it. A name that can't be resolved is left as it is, and the log (and the config test on the rspamd page) says `WARNING: cannot resolve scanner host 'clamav' from antivirus.conf. Is its container running?`. The scanners have to be on the same Docker network as boxwatchr; with the shipped compose file they are. If you start boxwatchr with `docker run`, create a network and attach all three containers to it. A recreated scanner container can get a new address, so click **Apply** on the rspamd page (or restart boxwatchr) after recreating one.
+The scanners share their sockets with boxwatchr through dedicated Docker volumes. ClamAV updates its signatures in the `clamav-db` volume and needs about 2 GB of RAM, briefly more during reloads. On arm64, use `clamav/clamav-debian:stable` if the `stable` image is unavailable for your platform. If you run a scanner on the same host outside Compose, mount its socket's directory into boxwatchr and give the boxwatchr and rspamd users permission to connect.
 
 ### Other scanners
 
 | Scanner | Fields | Notes |
 |---|---|---|
-| ICAP antivirus | Product, scheme, servers (`host:1344`) | Any antivirus with an ICAP server. **Product** fills in the scheme: Kaspersky Scan Engine `av/respmod`, ESET `scan`, Sophos `respmod`, McAfee Web Gateway `respmod`, F-Secure `respmod`, Symantec Protection Engine `avscan`, Trend Micro IWSVA `avscan`, C-ICAP / ClamAV `squidclamav`, or **Custom** with your own scheme. Symbol `ICAP_VIRUS`. |
-| Kaspersky Scan Engine (HTTP mode) | Servers, authorization string, HTTPS | The authorization string is only needed when the engine is set up to require one. Symbol `KASPERSKY_VIRUS`. |
+| ICAP antivirus over TLS | Product, scheme, servers (`host:port`) | Requires an ICAP listener with a verified TLS certificate. **Product** fills in the scheme: Kaspersky Scan Engine `av/respmod`, ESET `scan`, Sophos `respmod`, McAfee Web Gateway `respmod`, F-Secure `respmod`, Symantec Protection Engine `avscan`, Trend Micro IWSVA `avscan`, C-ICAP / ClamAV `squidclamav`, or **Custom** with your own scheme. Symbol `ICAP_VIRUS`. |
+| Kaspersky Scan Engine (HTTPS) | Servers, authorization string | Requires a verified HTTPS endpoint. The authorization string is only needed when the engine requires one. Symbol `KASPERSKY_VIRUS`. |
 | VirusTotal | API key, minimum engines (default 3) | Looks up the hashes of attachments; the files themselves aren't uploaded. The free API allows 4 lookups a minute. Symbols `VIRUSTOTAL_HIGH`, `VIRUSTOTAL_MEDIUM` and others. |
 | MetaDefender Cloud | API key | Hash lookups at OPSWAT. Symbols `METADEFENDER_HIGH`, `METADEFENDER_MEDIUM` and others. |
 
-Servers are `host:port`, several separated by commas, with a host name or an IP address (`[...]` for IPv6). Saved API keys and authorization strings are never shown again; leave the field empty to keep the stored one. VirusTotal and MetaDefender receive hashes of your attachments.
+Network servers are `host:port`, several separated by commas. Use addresses covered by the scanner certificate SAN and a CA trusted in the container. rspamd may connect to the resolved IP, so supply IP SANs when the scanner certificate needs to cover that address. Saved API keys and authorization strings are never shown again; leave the field empty to keep the stored one. VirusTotal and MetaDefender receive hashes of your attachments.
 
 ### Checking that it works
 
 Send rspamd a message with the EICAR test file attached. The file is harmless and every scanner detects it:
 
 ```
-docker compose exec -T boxwatchr rspamc << 'MAIL'
+docker compose exec -T boxwatchr curl --cacert /app/data/rspamd-tls/cert.pem \
+  -fsS -H 'Content-Type: text/plain' --data-binary @- https://127.0.0.1:11333/checkv2 << 'MAIL'
 From: test@example.com
 To: you@example.com
 Subject: EICAR test
@@ -975,7 +979,7 @@ WDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJ
 MAIL
 ```
 
-The output should list `Symbol: CLAM_VIRUS (0.00)[Eicar-Test-Signature]` (or `ICAP_VIRUS`, `KASPERSKY_VIRUS`, ...). A score of 0.00 is expected, see above. rspamc only scans; nothing is learned or moved. If the symbol is missing, look for the host name warning and for rspamd errors mentioning `clamav` in `docker compose logs boxwatchr`. Real mail with that symbol is flagged and moved by the Malware preset.
+The response should include `CLAM_VIRUS` with `Eicar-Test-Signature` under `symbols`. A score of 0.00 is expected. If the symbol is missing, check that the socket exists and look for rspamd errors mentioning `clamav` in `docker compose logs boxwatchr`. Real mail with that symbol is flagged and moved by the Malware preset.
 
 ---
 
@@ -1075,7 +1079,7 @@ Events that come faster than that are held back and sent together, with a count.
 
 **Digest:** pick **daily** or **weekly** and optionally an address to mail it to. The digest counts what was processed, moved, released and reported in that period (and decided in shadow mode), lists the senders moved most often and the actions from the audit trail, and goes to every channel with the `digest` event plus the address. The first one goes out one period after you turn it on; **Save and send one now** sends one right away.
 
-**SMTP for e-mail notifications:** server, port, encryption (STARTTLS, SSL or none), sender address, user and password. It is used for e-mail channels, the digest mail and `mailto:` unsubscribes. **Send a test mail to** checks it when you save.
+**SMTP for e-mail notifications:** server, port, verified encryption (STARTTLS or SSL), sender address, user and password. It is used for e-mail channels, the digest mail and `mailto:` unsubscribes. **Send a test mail to** checks it when you save.
 
 ---
 
@@ -1163,7 +1167,7 @@ docker compose --profile llm up -d
 docker compose exec ollama ollama pull llama3.2:3b
 ```
 
-Then under **Settings > Processing** enter the **LLM URL** `http://ollama:11434` and the **LLM model** (`llama3.2:3b`), and switch on **Second opinion from a local LLM**. The model gets From, Reply-To, To, Subject, Date and the first 2000 characters of the text and has 20 seconds to answer with JSON; anything else counts as no answer. Ollama's port isn't published, boxwatchr reaches it over the compose network. Small models need 4 to 8 GB of RAM and are slow without a GPU, and every message waits for the answer, so try it in [shadow mode](#shadow-mode-and-move-limits) before a rule acts on it. Any other Ollama server works too; the URL is yours, so private addresses are allowed here.
+Then under **Settings > Processing** enter the **LLM URL** `https://ollama-tls:11443` and the **LLM model** (`llama3.2:3b`), and switch on **Second opinion from a local LLM**. The model gets From, Reply-To, To, Subject, Date and the first 2000 characters of the text and has 20 seconds to answer with JSON; anything else counts as no answer. The Compose proxy presents a certificate trusted only for `ollama-tls`; Ollama itself listens on loopback inside the proxy’s network namespace. The endpoint is available on the Compose network with TLS. Set `LLM_CA_BUNDLE` to an in-container CA PEM for a different Ollama server using a private CA. Small models need 4 to 8 GB of RAM and are slow without a GPU, and every message waits for the answer, so try it in [shadow mode](#shadow-mode-and-move-limits) before a rule acts on it. Any other Ollama server works too; the URL is yours, so private addresses are allowed here.
 
 ---
 
@@ -1242,7 +1246,7 @@ There is no "re-run setup" button. Everything the setup wizard asks for can be c
 
 rspamd's scanner (11333), Redis (6379) and unbound (5335) only listen on 127.0.0.1 inside the container and are never exposed.
 
-The optional containers listen on the compose network only, nothing is published: ClamAV on `3310`, olefy on `10050`, Ollama on `11434`.
+The optional scanners use local Unix sockets. The optional Ollama proxy serves HTTPS on port `11443` on the Compose network.
 
 ---
 
@@ -1254,7 +1258,7 @@ It's off by default. The interface can retrain Bayes and change rspamd's setting
 
 1. Set `RSPAMD_UI_EXPOSE=true` in `config/.env`.
 2. Publish the port. In `docker-compose.yml`, uncomment `- "127.0.0.1:11334:11334"`. That makes it reachable from the Docker host only; use an SSH tunnel or the reverse proxy to get to it from elsewhere.
-3. Restart the container.
+3. Restart the container. For direct local access, verify and trust `data/rspamd-tls/cert.pem` and use `https://localhost:11334`. For proxied access, use that PEM as the upstream trust certificate.
 
 Log in with `RSPAMD_PASSWORD` if you set one. If you didn't, the generated password is in `data/rspamd-ui-password`:
 
@@ -1266,7 +1270,7 @@ cat data/rspamd-ui-password
 
 ## Environment variables reference
 
-These go in `config/.env` and control container-level behavior. Everything else is configured through the web dashboard.
+These go in `config/.env` and control container-level behavior. Put `BOXWATCHR_BIND` in the Compose project’s `.env` or shell to change the host bind address. Set application preferences in the web dashboard.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -1276,8 +1280,13 @@ These go in `config/.env` and control container-level behavior. Everything else 
 | `RSPAMD_PASSWORD` | *(generated)* | Password for the rspamd web interface. If not set, generated once and stored in `data/rspamd-ui-password`. |
 | `RSPAMD_UI_EXPOSE` | `false` | `true` makes the rspamd web interface listen on all interfaces instead of 127.0.0.1 |
 | `WEB_PORT` | `8143` | Port the dashboard listens on inside the container |
-| `SECURE_COOKIES` | `false` | `true` marks the session cookie Secure (HTTPS only) |
-| `TRUST_PROXY` | `false` | `true` trusts `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` from a reverse proxy |
+| `WEB_TLS_CERT` | `data/web-tls/cert.pem` | PEM certificate chain for the HTTPS dashboard |
+| `WEB_TLS_KEY` | `data/web-tls/key.pem` | Private key for the dashboard certificate |
+| `WEB_TLS_NAME` | `127.0.0.1` | Name or IP the HTTPS health check verifies |
+| `WEB_TLS_CA` | Generated certificate for local setup, system roots for supplied certificates | CA PEM for the HTTPS health check |
+| `TRUST_PROXY` | `false` | `true` trusts the nearest proxy's client IP in `X-Forwarded-For` |
+| `IMAP_OAUTH_PROVIDERS` | *(unset)* | Additional trusted IMAP OAuth providers as JSON |
+| `LLM_CA_BUNDLE` | *(unset)* | Optional CA PEM for the Ollama HTTPS client |
 | `ALLOW_LOCAL_IMAP` | `false` | `true` allows loopback and link-local IMAP hosts in Test Credentials and the account forms |
 | `DNS_FORWARDERS` | *(unset)* | Comma-separated IPv4 resolvers (optional `@port`) the built-in resolver forwards every query to, instead of resolving on its own |
 
@@ -1297,6 +1306,7 @@ boxwatchr stores everything in two folders on your host:
   - `boxwatchr.db`, the SQLite database: accounts, rules, presets, lists, settings, email history, audit trail, sender history, trusted contacts, jobs, notification channels, sessions, API tokens and logs. The `-wal` and `-shm` files next to it belong to it.
   - `redis/`, the Bayesian training data.
   - `secret.key`, the key that encrypts your stored IMAP passwords, OAuth2 tokens and the other secrets in the settings (SMTP password, API keys, the TOTP secret, notification tokens). Only readable by its owner (0600).
+  - `web-tls/` and `rspamd-tls/`, the generated TLS certificates and private keys.
   - `rspamd-ui-password`, the generated rspamd web interface password (only when `RSPAMD_PASSWORD` isn't set).
   - `setup-token`, the first-run setup token. Removed once setup is done.
   - `restore/dump.rdb`, only between a restore and the next container start: the Bayes data waiting to be swapped in (see [Backup and restore](#backup-and-restore)).
@@ -1365,15 +1375,15 @@ Public resolvers like `1.1.1.1` work for rspamd's maps, but Spamhaus and SURBL r
 
 **The container is unhealthy or keeps restarting**
 
-The healthcheck tests Redis, the rspamd controller, the dashboard on port 8143 and the DNS resolver. If you changed `WEB_PORT`, change the port in the healthcheck line of `docker-compose.yml` too, or the container stays unhealthy although everything works.
+The health check tests Redis, the DNS resolver, and verified TLS on both rspamd listeners and the dashboard. For a supplied dashboard certificate, confirm `WEB_TLS_NAME` matches a SAN and the issuing CA is trusted through the system store or `WEB_TLS_CA`.
 
 boxwatchr exits with code 1 when something it depends on is broken: unbound, Redis or rspamd not up within 90 seconds of starting, those services failing 10 health checks in a row (one a minute), the database failing to initialize, or 20 database writes failing in a row (full disk, wrong permissions on `data/`). supervisord inside the container then starts it again. If boxwatchr (or rspamd, Redis or unbound) keeps dying right after starting, supervisord gives up and stops the whole container, and Docker's restart policy (`unless-stopped`) starts it fresh. Look for lines with `Fatal:` and `could not be kept running` in `docker compose logs boxwatchr`.
 
 If the log says `/app/data is not writable`, fix the ownership of your `data/` folder or set `PUID` and `PGID` to match it.
 
-**cannot resolve scanner host**
+**Scanner needs verified TLS or a supported Unix socket**
 
-`WARNING: cannot resolve scanner host 'clamav' from antivirus.conf` means the scanner container wasn't running or isn't on boxwatchr's Docker network when rspamd started. Start it with `docker compose --profile av up -d`, wait until it's healthy, and click **Apply** on the rspamd page. See [Antivirus and content scanners](#antivirus-and-content-scanners).
+Move legacy ClamAV and olefy settings to the Unix socket paths above. For ICAP and Kaspersky, check that the endpoint and certificate support TLS and save the updated configuration. The startup check disables unsafe scanner configurations while leaving the files on disk for you to update. See [Antivirus and content scanners](#antivirus-and-content-scanners).
 
 **The Thunderbird add-on says the report failed**
 
@@ -1421,7 +1431,7 @@ sqlite3 data/boxwatchr.db "UPDATE config SET value = 'false' WHERE key = 'totp_e
 
 **The OAuth2 sign-in fails**
 
-- `redirect_uri_mismatch` (Google) or `AADSTS50011` (Microsoft): the redirect URI registered with the provider must be exactly the one the account form shows, scheme, host, port and path included. Open the dashboard under the address you registered. Behind a reverse proxy, set `TRUST_PROXY=true`, otherwise boxwatchr builds the URI from the proxy's internal address.
+- `redirect_uri_mismatch` (Google) or `AADSTS50011` (Microsoft): the redirect URI registered with the provider must be exactly the one the account form shows, scheme, host, port and path included. Open the dashboard under the address you registered. Behind a reverse proxy, preserve `Host` so the URL includes the public host and port.
 - "This sign-in link expired or was already used": the sign-in has to be finished within 10 minutes, and a container restart in between invalidates it. Start it again from the account page.
 - "the provider sent no refresh token": the consent didn't include offline access. For Microsoft, add `offline_access` to the app's permissions; for Google, remove boxwatchr's access in your Google account's security settings and connect again.
 - The watcher shows `auth_failed` with "OAuth2 sign-in needed": the refresh token was revoked or expired. Click **Connect again with ...** on the account's edit page.
@@ -1455,7 +1465,7 @@ Other things worth knowing:
 - The update check asks the GitHub Releases API of this fork (`RiDDiX/boxwatchr`) for the latest version, at most once an hour, in the background. It never holds up a page, and you can turn it off under Settings > General.
 - Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for updates is on, the boxwatchr and rspamd release lookups on GitHub. Only when you turn them on: rdap.org (sender domains), Team Cymru's DNS (sending IPs), CIRCL hashlookup, MalwareBazaar and VirusTotal (attachment hashes), your Ollama server (headers and text), your notification channels and SMTP server, the OAuth2 providers of your accounts, your OIDC provider, your CardDAV server, and the unsubscribe links and addresses of newsletters you unsubscribe from. [DISCLOSURES.md](DISCLOSURES.md) lists them with what they receive.
 
-The rspamd HTTP connection is intentionally plain HTTP on localhost. There's no need for TLS when both services are on the same machine.
+boxwatchr uses verified HTTPS for rspamd scanning, training and controller requests. Local ClamAV and olefy traffic uses Unix sockets. Sessions use Secure, HttpOnly and SameSite=Lax cookies so provider callbacks can return to the dashboard with their session.
 
 ### Reverse proxy
 
@@ -1465,7 +1475,7 @@ Running boxwatchr behind a reverse proxy is strongly recommended if your dashboa
 - Use your own domain instead of a raw IP address and port
 - Add HTTP basic authentication at the proxy level as an extra layer on top of (or instead of) the built-in web password
 
-Set `TRUST_PROXY=true` so boxwatchr sees the real client IP, and `SECURE_COOKIES=true` once the dashboard is only served over HTTPS. `TRUST_PROXY` also makes the OAuth2 and single sign-on redirect URIs use the public host name and `https`. If the proxy adds basic authentication, leave `/api/report` out of it (and `/api/stats` and `/api/search` if scripts use them with a token): those authenticate with their API token and can't answer a login prompt.
+Use HTTPS for both the public URL and the backend connection. Enable upstream CA and hostname verification, and preserve the original `Host` header. The nginx example can verify the generated certificate for the loopback backend. With Apache, supply a dashboard certificate for the public hostname because Apache validates it when preserving `Host`. Update the proxy’s upstream trust PEM to match the certificate or issuing CA. Set `TRUST_PROXY=true` when the proxy controls access to the backend and overwrites `X-Forwarded-For`. Keep OAuth authorization codes and state out of logs by omitting query strings and Referer on `/oauth2/callback` and `/login/oidc/callback`, including in external proxies and tracing tools. If the proxy adds basic authentication, leave `/api/report` out of it (and `/api/stats` and `/api/search` if scripts use them with a token): those authenticate with their API token and can't answer a login prompt.
 
 Popular options include Nginx Proxy Manager, Caddy, Traefik, and nginx. For nginx and Apache, example configurations are included in the `reverse-proxy/` directory of this repository. They cover SSL, OCSP stapling, security headers, IP-based access control, optional basic auth, and sub-path proxying for the rspamd web interface at `/rspamd-ui/` (which needs `RSPAMD_UI_EXPOSE=true` and is limited to private networks in the examples). Don't proxy `/rspamd` or `/rspamd/` to rspamd: those paths belong to boxwatchr's own rspamd settings page.
 

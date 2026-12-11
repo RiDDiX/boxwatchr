@@ -48,7 +48,9 @@
                 </div>
                 {% set w = account.watcher %}
                 <div class="small mt-1">
-                    {% if w %}
+                    {% if account.oauth_pending %}
+                    <a href="{{ url_for('account_edit', account_id=account.id) }}#sign-in">Resume browser sign-in</a>
+                    {% elif w %}
                     <span class="badge {% if w.alive %}text-bg-success{% else %}text-bg-secondary{% endif %}">watcher: {{ w.state or ("running" if w.alive else "stopped") }}</span>
                     {% if w.last_ok_at %}<span class="text-secondary ms-2">last ok {{ w.last_ok_at | localtime }}</span>{% endif %}
                     {% if w.processed_count %}<span class="text-secondary ms-2">{{ w.processed_count }} processed</span>{% endif %}

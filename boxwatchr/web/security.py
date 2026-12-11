@@ -1,7 +1,6 @@
 import hashlib
-from urllib.parse import urlsplit
 from flask import abort, flash, redirect, render_template, request, session, url_for
-from boxwatchr import config, oauth2, sessions, totp
+from boxwatchr import config, oauth2, oidc, sessions, totp
 from boxwatchr.database import bulk_set_config, get_all_accounts, get_config, set_config
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _hash_password, _check_password, logger
 from boxwatchr.web.login import _count_attempt, _forget_attempt
@@ -48,9 +47,9 @@ def render_security(code=200, **extra):
         "oidc": {key: config.get("oidc_" + key) for key in ("issuer", "client_id", "allowed_emails")},
         "oidc_secret_saved": bool(get_config("oidc_client_secret", "")),
         "oidc_redirect_uri": _oidc_redirect_uri(),
-        "oauth_apps": {provider: {"client_id": config.get("oauth_%s_client_id" % provider),
+        "oauth_apps": {provider: {"label": metadata["label"], "client_id": config.get("oauth_%s_client_id" % provider),
                                   "secret_saved": bool(get_config("oauth_%s_client_secret" % provider, ""))}
-                       for provider in oauth2.PROVIDERS},
+                       for provider, metadata in oauth2.PROVIDERS.items()},
         "oauth_tenant": config.get("oauth_microsoft_tenant"),
         "oauth_redirect_uri": request.host_url.rstrip("/") + "/oauth2/callback",
         "sessions": rows,
@@ -188,10 +187,11 @@ def settings_oidc():
     client_id = form.get("client_id", "").strip()
     allowed = ", ".join(e.strip().lower() for e in form.get("allowed_emails", "").replace("\n", ",").split(",")
                         if e.strip())
-    parts = urlsplit(issuer)
     errors = []
-    if parts.scheme != "https" or not parts.hostname:
-        errors.append("The issuer must be an https:// URL.")
+    try:
+        parts = oidc.issuer_url(issuer)
+    except ValueError as e:
+        errors.append(str(e))
     if not client_id:
         errors.append("The client ID is required.")
     if not allowed:
@@ -200,8 +200,11 @@ def settings_oidc():
         for error in errors:
             flash(error, "danger")
         return render_security(400)
-    config.save({"oidc_issuer": issuer.rstrip("/"), "oidc_client_id": client_id, "oidc_allowed_emails": allowed,
-                 "oidc_client_secret": form.get("client_secret", "").strip()})
+    issuer = issuer.rstrip("/")
+    secret = form.get("client_secret", "").strip()
+    provider_changed = (issuer, client_id) != (config.get("oidc_issuer").rstrip("/"), config.get("oidc_client_id"))
+    config.save({"oidc_issuer": issuer, "oidc_client_id": client_id, "oidc_allowed_emails": allowed,
+                 "oidc_client_secret": secret}, clear_secrets=("oidc_client_secret",) if provider_changed and not secret else ())
     logger.info("Single sign-on settings saved for %s", parts.hostname)
     flash("Single sign-on saved. Try it in a private window before you log out.", "success")
     return redirect(url_for("settings_security"))
@@ -219,12 +222,13 @@ def settings_oauth_apps():
         flash("The tenant is common, organizations, consumers, a tenant id or a domain.", "danger")
         return render_security(400)
     values = {"oauth_microsoft_tenant": tenant}
+    clear_secrets = set()
     for provider in oauth2.PROVIDERS:
         values["oauth_%s_client_id" % provider] = form.get("%s_client_id" % provider, "").strip()[:200]
         values["oauth_%s_client_secret" % provider] = form.get("%s_client_secret" % provider, "").strip()
         if form.get("%s_clear_secret" % provider) == "1":
-            bulk_set_config({"oauth_%s_client_secret" % provider: ""})
-    config.save(values)
+            clear_secrets.add("oauth_%s_client_secret" % provider)
+    config.save(values, clear_secrets=clear_secrets)
     logger.info("OAuth2 app registrations saved")
     flash("OAuth2 apps saved.", "success")
     return redirect(url_for("settings_security"))

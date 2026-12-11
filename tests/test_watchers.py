@@ -390,8 +390,13 @@ class ServiceTests(WatcherTestCase):
 
 class ConnectTests(unittest.TestCase):
     class Client:
-        def __init__(self, host, port=None, ssl=None, timeout=None):
+        def __init__(self, host, port=None, ssl=None, ssl_context=None, timeout=None):
             self.logins = []
+            self.host = host
+            self.ssl_context = ssl_context
+
+        def starttls(self, ssl_context=None):
+            self.ssl_context = ssl_context
 
         def login(self, username, password):
             self.logins.append(("password", username, password))
@@ -399,24 +404,53 @@ class ConnectTests(unittest.TestCase):
         def oauth2_login(self, username, token):
             self.logins.append(("oauth2", username, token))
 
+        def oauthbearer_login(self, username, token):
+            self.logins.append(("oauthbearer", username, token))
+
         def capabilities(self):
             return (b"IMAP4REV1",)
 
     def test_oauth2_accounts_sign_in_with_a_token(self):
         from boxwatchr import oauth2
+        account = dict(support.account_dict("a"), auth_type="oauth2", oauth_provider="google",
+                       username="user@example.com", host="imap.googlemail.com")
         with mock.patch.object(imap, "IMAPClient", self.Client), \
                 mock.patch.object(oauth2, "access_token", return_value="tok") as token:
-            client = imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
-            self.assertEqual(client.logins, [("oauth2", "user", "tok")])
+            client = imap.connect(account=account)
+            self.assertEqual(client.host, "imap.googlemail.com")
+            self.assertEqual(client.logins, [("oauth2", "user@example.com", "tok")])
+            self.assertTrue(client.ssl_context.check_hostname)
             token.assert_called_once()
-            client = imap.connect(account=dict(support.account_dict("a"), auth_type="password"))
+            client = imap.connect(account=dict(support.account_dict("a"), auth_type="password", tls_mode="starttls"))
             self.assertEqual(client.logins, [("password", "user", "secret")])
-            token.side_effect = oauth2.OAuth2Error("invalid_grant")
+            self.assertTrue(client.ssl_context.check_hostname)
+            token.side_effect = oauth2.SignInRequired("grant expired")
             with self.assertRaises(imap.FatalImapError):
-                imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
+                imap.connect(account=account)
             token.side_effect = oauth2.OAuth2Error("token endpoint not reachable")
-            with mock.patch.object(oauth2, "signed_in", return_value=True), self.assertRaises(oauth2.OAuth2Error):
-                imap.connect(account=dict(support.account_dict("a"), auth_type="oauth2"))
+            with self.assertRaises(oauth2.OAuth2Error):
+                imap.connect(account=account)
+
+    def test_insecure_tls_or_oauth_destination_is_rejected_before_credentials_or_network(self):
+        from boxwatchr import oauth2
+        account = dict(support.account_dict("a"), auth_type="oauth2", oauth_provider="google", host="imap.gmail.com")
+        with mock.patch.object(imap, "IMAPClient") as client, mock.patch.object(oauth2, "access_token") as token:
+            for change in ({"host": "not-the-provider.example"}, {"port": 143}, {"tls_mode": "starttls"},
+                           {"tls_mode": "none"}, {"tls_mode": "unknown"}, {"oauth_provider": "unknown"},
+                           {"auth_type": "password", "tls_mode": "none"}):
+                with self.subTest(change=change), self.assertRaises(imap.FatalImapError):
+                    imap.connect(account=dict(account, **change))
+            token.assert_not_called()
+            client.assert_not_called()
+
+    def test_operator_provider_can_use_oauthbearer(self):
+        from boxwatchr import oauth2
+        provider = {"imap_host": "mail.example", "mechanism": "OAUTHBEARER"}
+        account = dict(support.account_dict("a"), auth_type="oauth2", oauth_provider="other", host="mail.example")
+        with mock.patch.dict(oauth2.PROVIDERS, {"other": provider}), \
+                mock.patch.object(oauth2, "access_token", return_value="tok"), \
+                mock.patch.object(imap, "IMAPClient", self.Client):
+            self.assertEqual(imap.connect(account=account).logins, [("oauthbearer", "user", "tok")])
 
 
 class AuthClassificationTests(unittest.TestCase):

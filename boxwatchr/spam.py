@@ -7,6 +7,17 @@ logger = get_logger("boxwatchr.spam")
 
 _password_warned = False
 
+def rspamd_request(method, path, *, timeout, controller=False, headers=None, data=None):
+    port = config.RSPAMD_CONTROLLER_PORT if controller else config.RSPAMD_PORT
+    headers = dict(headers or {})
+    if controller:
+        headers["Password"] = config.RSPAMD_PASSWORD
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.request(method, "https://%s:%s%s" % (config.RSPAMD_HOST, port, path),
+                               data=data, headers=headers, timeout=timeout,
+                               verify=config.RSPAMD_TLS_CERT, allow_redirects=False)
+
 def warn_if_no_password():
     global _password_warned
     if not config.RSPAMD_PASSWORD and not _password_warned:
@@ -42,8 +53,7 @@ def check_message(raw_message, email_id=None, sender=None, recipients=None):
     connection problems, timeouts and 5xx (worth retrying), permanent
     covers 4xx (rspamd rejected this message).
     """
-    url = "http://%s:%s/checkv2" % (config.RSPAMD_HOST, config.RSPAMD_PORT)
-    logger.debug("Submitting message to rspamd at %s", url, extra={"email_id": email_id})
+    logger.debug("Submitting message to rspamd /checkv2", extra={"email_id": email_id})
 
     headers = {"Content-Type": "text/plain"}
     if _envelope_value(sender):
@@ -53,16 +63,11 @@ def check_message(raw_message, email_id=None, sender=None, recipients=None):
         headers["Rcpt"] = ", ".join(rcpts)
 
     try:
-        response = requests.post(
-            url,
-            data=raw_message,
-            headers=headers,
-            timeout=10
-        )
+        response = rspamd_request("POST", "/checkv2", data=raw_message, headers=headers, timeout=10)
     except requests.exceptions.Timeout:
         return _error("transient", "request timed out", email_id)
     except requests.exceptions.ConnectionError:
-        return _error("transient", "could not connect to rspamd at %s" % url, email_id)
+        return _error("transient", "could not connect to rspamd over HTTPS", email_id)
     except Exception as e:
         return _error("transient", "unexpected error: %s" % e, email_id)
 
@@ -112,19 +117,11 @@ def _learn(raw_message, learn_type, email_id=None):
     """Returns "learned", "already" (rspamd had learned it before) or False.
     On False, last_learn_error() says why."""
     _learn_state.error = None
-    url = "http://%s:%s/learn%s" % (config.RSPAMD_HOST, config.RSPAMD_CONTROLLER_PORT, learn_type)
-    logger.debug("Submitting message to rspamd for %s learning at %s", learn_type, url, extra={"email_id": email_id})
+    logger.debug("Submitting message to rspamd for %s learning", learn_type, extra={"email_id": email_id})
 
     try:
-        response = requests.post(
-            url,
-            data=raw_message,
-            headers={
-                "Content-Type": "text/plain",
-                "Password": config.RSPAMD_PASSWORD
-            },
-            timeout=10
-        )
+        response = rspamd_request("POST", "/learn%s" % learn_type, data=raw_message,
+                                  headers={"Content-Type": "text/plain"}, timeout=10, controller=True)
 
         if response.status_code == 208:
             logger.info("rspamd had already learned this message as %s", learn_type, extra={"email_id": email_id})
@@ -158,7 +155,7 @@ def _learn(raw_message, learn_type, email_id=None):
         return False
 
     except requests.exceptions.ConnectionError:
-        logger.error("Could not connect to rspamd at %s", url, extra={"email_id": email_id})
+        logger.error("Could not connect to rspamd over HTTPS", extra={"email_id": email_id})
         _learn_state.error = "could not connect to rspamd"
         return False
 
@@ -169,14 +166,13 @@ def _learn(raw_message, learn_type, email_id=None):
 
 def get_stat():
     """GET the controller /stat endpoint. Returns the parsed JSON or None."""
-    url = "http://%s:%s/stat" % (config.RSPAMD_HOST, config.RSPAMD_CONTROLLER_PORT)
     try:
-        response = requests.get(url, headers={"Password": config.RSPAMD_PASSWORD}, timeout=5)
+        response = rspamd_request("GET", "/stat", timeout=5, controller=True)
         if response.status_code != 200:
             logger.warning("rspamd /stat returned status %s", response.status_code)
             return None
         return response.json()
-    except (requests.exceptions.RequestException, ValueError) as e:
+    except (OSError, ValueError) as e:
         logger.warning("Could not read rspamd stats: %s", e)
         return None
 

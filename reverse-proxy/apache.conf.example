@@ -1,12 +1,8 @@
-# DISCLAIMER: This configuration has not been tested. It is provided as a
-# best-effort port of the nginx example for Apache users. Use at your own risk.
-# Review and test thoroughly before deploying in any environment.
-#
 # Required Apache modules:
-#   mod_ssl, mod_proxy, mod_proxy_http, mod_headers, mod_rewrite
+#   mod_ssl, mod_socache_shmcb, mod_proxy, mod_proxy_http, mod_headers
 #
 # Enable with:
-#   a2enmod ssl proxy proxy_http headers rewrite
+#   a2enmod ssl socache_shmcb proxy proxy_http headers
 #   a2ensite boxwatchr
 #   systemctl reload apache2
 
@@ -23,7 +19,6 @@
     SSLHonorCipherOrder on
     SSLSessionTickets off
     SSLUseStapling on
-    SSLStaplingCache shmcb:/var/run/ocsp(128000)
 
     # --- Security headers ---
     Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -49,24 +44,33 @@
     #     Require valid-user
     # </Location>
 
-    CustomLog /var/log/apache2/boxwatchr.access.log combined
+    # Omit query strings and Referer so OAuth callback values stay private.
+    CustomLog /var/log/apache2/boxwatchr.access.log "%a %l %u %t \"%m %U %H\" %>s %b"
     ErrorLog /var/log/apache2/boxwatchr.error.log
 
     LimitRequestBody 2097152
 
     # --- Proxy settings ---
-    # The X-Forwarded-* headers are only trusted when the container runs with TRUST_PROXY=true.
+    # The container trusts X-Forwarded-For only when TRUST_PROXY=true.
     ProxyPreserveHost On
     ProxyRequests Off
-    RequestHeader set X-Forwarded-Proto expr=%{REQUEST_SCHEME}
-    RequestHeader set X-Forwarded-Ssl "on"
+    RequestHeader unset X-Forwarded-For
+    SSLProxyEngine On
+    SSLProxyProtocol -all +TLSv1.2 +TLSv1.3
+    SSLProxyVerify require
+    SSLProxyCheckPeerName On
+    # ProxyPreserveHost makes Apache verify the dashboard certificate against
+    # the public host. Configure WEB_TLS_CERT with a SAN for ServerName.
+    # Include the dashboard's issuing CA and, if enabling the rspamd UI,
+    # data/rspamd-tls/cert.pem in this trust bundle.
+    SSLProxyCACertificateFile /etc/apache2/boxwatchr-backends.pem
 
     # --- boxwatchr ---
     # Keep this before the rspamd block: later <Location> sections override
     # earlier ones, so the more specific path has to come last.
     <Location />
-        ProxyPass http://CONTAINER_IP:8143/
-        ProxyPassReverse http://CONTAINER_IP:8143/
+        ProxyPass https://localhost:8143/
+        ProxyPassReverse https://localhost:8143/
     </Location>
 
     # --- rspamd web UI ---
@@ -79,8 +83,9 @@
 
     <Location /rspamd-ui/>
         Require ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
-        ProxyPass http://CONTAINER_IP:11334/
-        ProxyPassReverse http://CONTAINER_IP:11334/
+        ProxyPreserveHost Off
+        ProxyPass https://localhost:11334/
+        ProxyPassReverse https://localhost:11334/
     </Location>
 
 </VirtualHost>

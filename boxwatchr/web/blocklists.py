@@ -121,7 +121,7 @@ def blocklists_add():
     except RuntimeError:
         flash(KEY_MISSING_MESSAGE, "danger")
         return _render(400, form)
-    logger.info("User added blocklist feed '%s' (%s, %s)", form["name"], form["kind"], form["url"])
+    logger.info("User added blocklist feed '%s' (%s)", form["name"], form["kind"])
     _in_background(source_id)
     flash("Added '%s'. The first download started." % form["name"], "success")
     return redirect(url_for("blocklists_view", refreshing=1))
@@ -130,7 +130,7 @@ def blocklists_add():
 def _url_errors(url, source_id=None):
     if len(url) > _MAX_URL:
         return ["The URL is longer than %s characters." % _MAX_URL]
-    url_error = blocklists.check_url(url)
+    url_error = blocklists.check_url(url, userinfo=True)
     if url_error:
         return [url_error]
     if any(s["url"] == url and s["id"] != source_id for s in get_blocklist_sources()):
@@ -180,8 +180,7 @@ def blocklists_auth(source_id):
     auth_key = request.form.get("auth_key", "").strip()
     url = request.form.get("url", "").strip() or row["url"]
     errors = _auth_errors(auth_header, auth_key)
-    if url != row["url"]:
-        errors += _url_errors(url, source_id)
+    errors += _url_errors(url, source_id)
     if errors:
         for error in errors:
             flash(error, "danger")
@@ -196,7 +195,7 @@ def blocklists_auth(source_id):
     logger.info("User %s the auth key of blocklist feed '%s' (header %s)",
                 "removed" if cleared else "changed" if auth_key else "kept", row["name"], auth_header)
     if url != row["url"]:
-        logger.info("User changed the URL of blocklist feed '%s' to %s", row["name"], url)
+        logger.info("User changed the URL of blocklist feed '%s'", row["name"])
     flash("Saved the auth settings of '%s'." % row["name"], "success")
     return redirect(url_for("blocklists_view"))
 

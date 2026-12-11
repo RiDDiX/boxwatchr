@@ -60,19 +60,25 @@ jobs:
       - name: Smoke test
         run: |
           mkdir -p "$RUNNER_TEMP/config" "$RUNNER_TEMP/data"
-          docker run -d --name bw -p 8143:8143 \
+          docker run -d --name bw -p 127.0.0.1:8143:8143 \
             -e PUID="$(id -u)" -e PGID="$(id -g)" \
             -v "$RUNNER_TEMP/config:/app/config" \
             -v "$RUNNER_TEMP/data:/app/data" \
             boxwatchr-ci:test
           code=000
           for i in $(seq 1 60); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8143/setup || true)
+            code=$(curl --cacert "$RUNNER_TEMP/data/web-tls/cert.pem" -s -o /dev/null -w '%{http_code}' https://127.0.0.1:8143/setup || true)
             [ "$code" = "200" ] && break
             sleep 1
           done
           echo "/setup returned $code"
           [ "$code" = "200" ]
+          plain_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:8143/setup || true)
+          if [ "$plain_code" != "000" ]; then
+            echo "Dashboard accepted HTTP"
+            exit 1
+          fi
+          docker exec bw sh -c 'curl --cacert /app/data/rspamd-tls/cert.pem -fsS https://127.0.0.1:11333/ping'
           docker exec bw rspamadm configtest
           docker exec bw python3 -c "import pyzbar.pyzbar"
 

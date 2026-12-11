@@ -4,6 +4,67 @@ import socket
 import struct
 import threading
 import time
+from urllib.parse import urljoin, urlsplit
+
+import requests
+
+
+def require_https(url, *, userinfo=False):
+    """Return a parsed HTTPS URL, or raise a message safe to display."""
+    if not isinstance(url, str):
+        raise ValueError("Enter a valid HTTPS URL.")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except (TypeError, ValueError):
+        raise ValueError("Enter a valid HTTPS URL.") from None
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError("Use an https:// URL with a trusted certificate.")
+    if port == 0 or "\\" in url or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        raise ValueError("Enter a valid HTTPS URL.")
+    if not userinfo and "@" in parts.netloc:
+        raise ValueError("Remove credentials from the HTTPS URL.")
+    return parts
+
+
+def https_origin(parts):
+    return parts.hostname, parts.port or 443
+
+
+def https_lookup(request, url, *, timeout, cross_origin=False, **kwargs):
+    """Follow HTTPS redirects for a lookup. Only public, unauthenticated GETs may change origin."""
+    origin = https_origin(require_https(url))
+    for _ in range(4):
+        response = request(url, timeout=timeout, allow_redirects=False, **kwargs)
+        if not (300 <= response.status_code < 400):
+            return response
+        location = response.headers.get("Location") if response.is_redirect else None
+        response.close()
+        if not location:
+            break
+        try:
+            url = urljoin(url, location)
+        except ValueError:
+            raise ValueError("The lookup server returned an invalid redirect.") from None
+        target = https_origin(require_https(url))
+        if target != origin:
+            if not cross_origin or not is_public_target(*target):
+                raise ValueError("The lookup redirected outside its allowed HTTPS origin.")
+            request = requests.get
+            accept = kwargs.get("headers", {}).get("Accept")
+            kwargs = {"headers": {"Accept": accept}} if accept else {}
+        if response.status_code in (301, 302, 303) and "data" in kwargs:
+            request = requests.get
+            kwargs.pop("data")
+    raise ValueError("The lookup returned an unsupported redirect or too many redirects.")
+
+
+def request_error(error):
+    if isinstance(error, requests.exceptions.SSLError):
+        return "TLS verification failed. Check the server certificate."
+    if isinstance(error, requests.exceptions.Timeout):
+        return "The HTTPS request timed out."
+    return "The HTTPS request failed (%s)." % type(error).__name__
 
 
 def is_local_target(host, port):

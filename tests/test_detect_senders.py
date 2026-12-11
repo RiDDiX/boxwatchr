@@ -270,10 +270,22 @@ class CardDavTests(unittest.TestCase):
         senders.netcheck.is_local_target = lambda host, port: True
         self.serve()
         with self.assertRaises(ValueError):
-            senders.import_carddav(ACCOUNT, "http://127.0.0.1/", "", "")
+            senders.import_carddav(ACCOUNT, "https://127.0.0.1/", "", "")
+        with self.assertRaisesRegex(ValueError, "https://"):
+            senders.import_carddav(ACCOUNT, "http://dav.example.org/", "u", "p")
         with self.assertRaises(ValueError):
             senders.import_carddav(ACCOUNT, "file:///etc/passwd", "", "")
         self.assertEqual(self.calls, [])
+
+    def test_book_discovery_keeps_credentials_on_the_configured_origin(self):
+        books = multistatus(
+            "<d:response><d:href>https://other.example/book</d:href><d:propstat><d:prop>"
+            "<d:resourcetype><card:addressbook/></d:resourcetype></d:prop></d:propstat></d:response>",
+        )
+        self.serve(FakeResponse(400), FakeResponse(207, books))
+        with self.assertRaisesRegex(ValueError, "different origin"):
+            senders.import_carddav(ACCOUNT, "https://dav.example.org/", "u", "p")
+        self.assertEqual([url for _, url, _ in self.calls], ["https://dav.example.org/"] * 2)
 
     def test_refuses_doctype(self):
         evil = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><d:multistatus xmlns:d="DAV:"/>'

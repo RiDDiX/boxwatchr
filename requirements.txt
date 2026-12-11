@@ -23,7 +23,7 @@ cryptography==50.0.2         # Fernet symmetric encryption for stored IMAP passw
 
 # tldextract and its dependencies
 tldextract==5.3.1           # Extract domain/TLD from email addresses
-filelock==4.2.1             # File locking (tldextract dependency)
+filelock==4.3.0             # File locking (tldextract dependency)
 requests-file==3.0.1        # file:// URL support (tldextract dependency)
 
 # apprise and its dependencies

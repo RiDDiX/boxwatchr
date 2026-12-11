@@ -104,7 +104,7 @@
             </div>
             <div class="col-12 col-md-6">
                 <label class="form-label" for="oidc_client_secret">Client secret</label>
-                <input type="password" id="oidc_client_secret" name="client_secret" class="form-control" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if oidc_secret_saved else 'none (public client)' }}">
+                <input type="password" id="oidc_client_secret" name="client_secret" class="form-control" autocomplete="off" placeholder="{{ 'saved for the current issuer and client ID' if oidc_secret_saved else 'none (public client)' }}">
             </div>
             <div class="col-12 col-md-6">
                 <label class="form-label" for="oidc_allowed">Allowed addresses</label>
@@ -118,19 +118,19 @@
     </div>
 </div>
 
-<div class="card mb-4">
+<div class="card mb-4" id="oauth-apps">
     <div class="card-body">
         <h2 class="card-subtitle">OAuth2 apps for IMAP accounts</h2>
         <p class="small text-secondary">Used by accounts that sign in with OAuth2 and leave the client id on their own form blank. Redirect URI to register: <code>{{ oauth_redirect_uri }}</code></p>
         <form method="post" action="/settings/security/oauth" class="row g-3">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-            {% for provider, label in [("microsoft", "Microsoft 365 / Outlook.com"), ("google", "Google / Gmail")] %}
+            {% for provider, registration in oauth_apps.items() %}
             <div class="col-12 col-md-6">
-                <label class="form-label" for="{{ provider }}_client_id">{{ label }}: client ID</label>
+                <label class="form-label" for="{{ provider }}_client_id">{{ registration.label }} client ID</label>
                 <input type="text" id="{{ provider }}_client_id" name="{{ provider }}_client_id" class="form-control" autocomplete="off" value="{{ oauth_apps[provider].client_id }}">
             </div>
             <div class="col-12 col-md-6">
-                <label class="form-label" for="{{ provider }}_client_secret">{{ label }}: client secret</label>
+                <label class="form-label" for="{{ provider }}_client_secret">{{ registration.label }} client secret</label>
                 <input type="password" id="{{ provider }}_client_secret" name="{{ provider }}_client_secret" class="form-control" autocomplete="off" placeholder="{{ 'saved, leave blank to keep' if oauth_apps[provider].secret_saved else 'none' }}">
                 {% if oauth_apps[provider].secret_saved %}
                 <div class="form-check mt-1">

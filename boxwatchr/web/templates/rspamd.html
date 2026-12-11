@@ -175,21 +175,21 @@
             (<code>CLAM_VIRUS</code>, <code>ICAP_VIRUS</code>, <code>VIRUSTOTAL_HIGH</code>, <code>OLETOOLS</code>, ...), which
             score 0 in rspamd 4.2, so on their own they change nothing; enable the
             <a href="/presets">Malware found by an antivirus scanner</a> preset to move infected mail.
-            Servers are <code>host:port</code>; host names are resolved when rspamd starts. Start the bundled ClamAV and
-            olefy containers with <code>docker compose --profile av up -d</code> (ClamAV needs about 2 GB of RAM).
+            Start the bundled ClamAV and olefy containers with <code>docker compose --profile av up -d</code>.
+            ClamAV and olefy use Unix sockets. Network scanners require verified TLS.
             Saved keys are never shown again; leave a key field empty to keep it.
         </p>
         <div class="row g-4">
             <div class="col-12 col-lg-6">
                 {{ av_enabled("clamav", "ClamAV") }}
-                {{ av_text("clamav", "servers", "Servers", "clamav:3310") }}
+                {{ av_text("clamav", "servers", "Unix socket", "/run/clamav/clamd.sock") }}
             </div>
             <div class="col-12 col-lg-6">
                 {{ av_enabled("oletools", "oletools (macros in Office files, via olefy)") }}
-                {{ av_text("oletools", "servers", "Servers", "olefy:10050") }}
+                {{ av_text("oletools", "servers", "Unix socket", "/run/olefy/olefy.sock") }}
             </div>
             <div class="col-12 col-lg-6">
-                {{ av_enabled("icap", "ICAP antivirus") }}
+                {{ av_enabled("icap", "ICAP antivirus over TLS") }}
                 <div class="row g-2">
                     <div class="col-12 col-sm-6">
                         <label class="form-label small" for="av_icap_product">Product</label>
@@ -204,16 +204,11 @@
                 </div>
             </div>
             <div class="col-12 col-lg-6">
-                {{ av_enabled("kaspersky_se", "Kaspersky Scan Engine (HTTP mode)") }}
+                {{ av_enabled("kaspersky_se", "Kaspersky Scan Engine (HTTPS)") }}
                 <div class="row g-2">
                     <div class="col-12">{{ av_text("kaspersky_se", "servers", "Servers", "kse-host:9999") }}</div>
-                    <div class="col-12 col-sm-8">{{ av_secret("kaspersky_se", "auth_string", "Authorization string") }}</div>
-                    <div class="col-12 col-sm-4 d-flex align-items-end">
-                        <div class="form-check">
-                            <input class="form-check-input" type="checkbox" id="av_kaspersky_se_use_https" name="av_kaspersky_se_use_https" value="1"{% if (av.kaspersky_se or {}).use_https %} checked{% endif %}>
-                            <label class="form-check-label small" for="av_kaspersky_se_use_https">HTTPS</label>
-                        </div>
-                    </div>
+                    <div class="col-12">{{ av_secret("kaspersky_se", "auth_string", "Authorization string") }}</div>
+                    <input type="hidden" name="av_kaspersky_se_use_https" value="1">
                 </div>
             </div>
             <div class="col-12 col-lg-6">

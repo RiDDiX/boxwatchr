@@ -1,10 +1,13 @@
 import http.server
 import os
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import support
 from boxwatchr import blocklists, config, database, netcheck, notify, rspamd_admin
@@ -36,9 +39,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/list.txt")
             self.end_headers()
             return
-        if self.path == "/away":
+        if self.path in ("/away", "/downgrade"):
+            scheme = "https" if self.path == "/away" else "http"
             self.send_response(302)
-            self.send_header("Location", "http://localhost:%s/list.txt" % self.server.server_address[1])
+            self.send_header("Location", "%s://localhost:%s/list.txt" % (scheme, self.server.server_address[1]))
             self.end_headers()
             return
         body = Handler.files.get(self.path)
@@ -292,8 +296,16 @@ class DueTests(unittest.TestCase):
 class FetchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.cert = os.path.join(support.TMP_DIR, "feeds.pem")
+        key = os.path.join(support.TMP_DIR, "feeds.key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                        "-keyout", key, "-out", cls.cert], check=True, capture_output=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cls.cert, key)
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.base = "http://127.0.0.1:%s" % cls.server.server_address[1]
+        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
+        cls.base = "https://127.0.0.1:%s" % cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -302,6 +314,9 @@ class FetchTests(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
+        bundle = mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": self.cert})
+        bundle.start()
+        self.addCleanup(bundle.stop)
         support.fresh_db()
         clear_sources()
         blocklists._failed_at.clear()
@@ -331,7 +346,20 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(row["last_status"], "error")
         self.assertIn("points at this machine", row["last_error"])
         self.assertEqual(Handler.requests, [])
-        self.assertIn("Only http", blocklists.check_url("ftp://example.org/x"))
+        self.assertIn("https://", blocklists.check_url("ftp://example.org/x"))
+
+    def test_requires_https_and_a_trusted_certificate(self):
+        self.allow_loopback()
+        with self.assertRaisesRegex(blocklists.FetchError, "https://"):
+            blocklists.fetch("http://feeds.example/list.txt", headers={"Auth-Key": "secret"})
+        with self.assertRaisesRegex(blocklists.FetchError, "https://"):
+            blocklists.fetch(self.base + "/downgrade", headers={"Auth-Key": "secret"})
+        self.assertEqual(Handler.auth, [("/downgrade", "secret")])
+        source_id = database.add_blocklist_source("Untrusted", self.base + "/list.txt", "domain")
+        with mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}):
+            self.assertEqual(blocklists.refresh_now(source_id), 0)
+        self.assertIn("certificate", database.get_blocklist_source(source_id)["last_error"])
+        self.assertEqual(Handler.auth, [("/downgrade", "secret")])
 
     def test_fetch_redirect_and_conditional_get(self):
         self.allow_loopback()
@@ -404,7 +432,8 @@ class FetchTests(unittest.TestCase):
         finally:
             blocklists.fetch = original
         error = database.get_blocklist_source(source_id)["last_error"]
-        self.assertIn("/exports/***/list.txt", error)
+        self.assertIn("HTTPS request failed", error)
+        self.assertNotIn("/exports/", error)
         self.assertNotIn("topsecret", error)
         self.assertNotIn("topsecret", self.events[-1][2]["message"])
 

@@ -8,11 +8,19 @@ RSPAMD_HOST = "127.0.0.1"
 RSPAMD_PORT = 11333
 RSPAMD_CONTROLLER_PORT = 11334
 RSPAMD_PASSWORD = os.environ.get("RSPAMD_PASSWORD", "")
+LLM_CA_BUNDLE = os.environ.get("LLM_CA_BUNDLE", "")
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+RSPAMD_TLS_CERT = os.path.join(DATA_DIR, "rspamd-tls", "cert.pem")
 
 WEB_PORT = int(os.environ.get("WEB_PORT", "8143"))
-SECURE_COOKIES = os.environ.get("SECURE_COOKIES", "false").lower() == "true"
+_WEB_TLS_LOCAL = os.path.join(DATA_DIR, "web-tls")
+WEB_TLS_CERT = os.environ.get("WEB_TLS_CERT") or os.path.join(_WEB_TLS_LOCAL, "cert.pem")
+WEB_TLS_KEY = os.environ.get("WEB_TLS_KEY") or os.path.join(_WEB_TLS_LOCAL, "key.pem")
+WEB_TLS_NAME = os.environ.get("WEB_TLS_NAME") or "127.0.0.1"
+WEB_TLS_CA = os.environ.get("WEB_TLS_CA") or (
+    os.path.join(_WEB_TLS_LOCAL, "cert.pem") if not os.environ.get("WEB_TLS_CERT") else None
+)
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "false").lower() == "true"
 
 RSPAMD_LOCAL_D = "/app/config/rspamd/local.d"
@@ -54,7 +62,7 @@ LLM_ENABLED = False
 DEFAULTS = {
     "smtp_host": "",
     "smtp_port": "587",
-    "smtp_tls": "starttls",  # starttls, ssl or none
+    "smtp_tls": "starttls",  # starttls or ssl
     "smtp_user": "",
     "smtp_password": "",
     "smtp_from": "",
@@ -101,7 +109,7 @@ def get(key):
 def enabled(key):
     return get(key) == "true"
 
-def save(items):
+def save(items, *, clear_secrets=()):
     """Write settings, encrypting the secret ones. A blank secret keeps the stored value."""
     from boxwatchr.database import bulk_set_config
     from boxwatchr.crypto import encrypt_password
@@ -115,6 +123,10 @@ def save(items):
                 continue
             value = encrypt_password(value)
         values[key] = value
+    for key in clear_secrets:
+        if key not in SECRET_KEYS:
+            raise KeyError(key)
+        values[key] = ""
     bulk_set_config(values)
 
 def load():
@@ -153,7 +165,6 @@ def load():
         get_logger("boxwatchr.config").warning("Unknown log level %r, keeping %s", log_level, LOG_LEVEL)
         log_level = LOG_LEVEL
 
-    SETUP_COMPLETE = setup_complete
     if account:
         ACCOUNT_ID = account["id"]
         ACCOUNT_NAME = account["name"]
@@ -164,6 +175,9 @@ def load():
         IMAP_FOLDER = account["folder"]
         IMAP_POLL_INTERVAL = int(account["poll_interval"])
         IMAP_TLS_MODE = account["tls_mode"]
+    else:
+        ACCOUNT_ID = ACCOUNT_NAME = IMAP_HOST = IMAP_USERNAME = IMAP_PASSWORD = ""
+        IMAP_PORT, IMAP_FOLDER, IMAP_POLL_INTERVAL, IMAP_TLS_MODE = 993, "INBOX", 60, "ssl"
 
     LOG_LEVEL = log_level
     DRYRUN = dry_run
@@ -179,6 +193,8 @@ def load():
     NRD_ENABLED = flags["nrd_enabled"]
     HASH_LOOKUP_ENABLED = flags["hash_lookup_enabled"]
     LLM_ENABLED = flags["llm_enabled"]
+    # Open the dashboard only after its authentication settings are in place.
+    SETUP_COMPLETE = setup_complete
 
     _update_log_level()
 
@@ -199,6 +215,8 @@ def account_dict(row):
         "poll_interval": int(row["poll_interval"]),
         "tls_mode": row["tls_mode"],
         "enabled": row["enabled"],
+        "auth_type": row["auth_type"],
+        "oauth_provider": row["oauth_provider"],
         "report_spam_folder": row["report_spam_folder"] or "",
         "report_ham_folder": row["report_ham_folder"] or "",
         "report_blocklist": bool(row["report_blocklist"]),

@@ -20,7 +20,7 @@ import time
 
 import requests
 
-from boxwatchr import config, crypto, spam
+from boxwatchr import config, crypto, netcheck, spam
 from boxwatchr.database import get_config, set_config
 from boxwatchr.logger import get_logger
 
@@ -76,17 +76,18 @@ ANTIVIRUS_LABELS = {
     "virustotal": "VirusTotal", "metadefender": "MetaDefender", "oletools": "oletools",
 }
 ANTIVIRUS_DEFAULTS = {
-    "clamav": {"enabled": False, "servers": "clamav:3310"},
+    "clamav": {"enabled": False, "servers": "/run/clamav/clamd.sock"},
     "icap": {"enabled": False, "product": "kaspersky", "servers": "", "scheme": "av/respmod"},
-    "kaspersky_se": {"enabled": False, "servers": "", "use_https": False, "auth_string": ""},
+    "kaspersky_se": {"enabled": False, "servers": "", "use_https": True, "auth_string": ""},
     "virustotal": {"enabled": False, "apikey": "", "minimum_engines": 3},
     "metadefender": {"enabled": False, "apikey": ""},
-    "oletools": {"enabled": False, "servers": "olefy:10050"},
+    "oletools": {"enabled": False, "servers": "/run/olefy/olefy.sock"},
 }
 _SECRETS = ("apikey", "auth_string")
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
                       r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 _SCHEME_RE = re.compile(r"^[A-Za-z0-9_./-]{1,64}$")
+_SOCKET_RE = re.compile(r"/[A-Za-z0-9_./-]+")
 # Written inside quoted strings in the rspamd config, where quotes, "\" and
 # "$" (variable expansion) would change the meaning.
 _SECRET_RE = re.compile(r"^[A-Za-z0-9._~+/=:-]{1,512}$")
@@ -147,10 +148,9 @@ def _local_path(name):
 # ---------------------------------------------------------------------------
 
 def _controller_get(path):
-    url = "http://%s:%s%s" % (config.RSPAMD_HOST, config.RSPAMD_CONTROLLER_PORT, path)
     try:
-        response = requests.get(url, headers={"Password": config.RSPAMD_PASSWORD}, timeout=5)
-    except requests.exceptions.RequestException as e:
+        response = spam.rspamd_request("GET", path, timeout=5, controller=True)
+    except OSError as e:
         logger.debug("rspamd %s failed: %s", path, e)
         return None
     if response.status_code != 200:
@@ -250,11 +250,12 @@ def latest_release():
 def _fetch_release():
     value = None
     try:
-        response = requests.get(RELEASES_URL, headers={"Accept": "application/vnd.github+json"}, timeout=10)
+        response = netcheck.https_lookup(requests.get, RELEASES_URL, headers={"Accept": "application/vnd.github+json"},
+                                        timeout=10)
         response.raise_for_status()
         value = str(response.json()["tag_name"]).strip().lstrip("v")
     except Exception as e:
-        logger.debug("Could not check the latest rspamd release: %s", e)
+        logger.debug("Could not check the latest rspamd release (%s).", type(e).__name__)
     with _release_lock:
         if value:
             _release["value"] = value
@@ -292,7 +293,37 @@ def _valid_servers(value):
     return True
 
 
-def _validate_antivirus(raw):
+def _socket_servers(value):
+    return bool(value) and all(_SOCKET_RE.fullmatch(part.strip()) for part in value.split(","))
+
+
+def scanner_transport_error(options):
+    if options.get("enabled") is False:
+        return False
+    for name, entry in options.items():
+        if not isinstance(entry, dict):
+            continue
+        scanner = entry.get("type") or name
+        servers = entry.get("servers") or entry.get("socket")
+        if scanner in ("clamav", "oletools") and servers:
+            if not isinstance(servers, str) or not _socket_servers(servers):
+                return True
+        elif scanner == "icap" and servers:
+            if entry.get("ssl") is not True or entry.get("no_ssl_verify"):
+                return True
+        elif scanner == "kaspersky_se" and servers:
+            if entry.get("use_https") is not True:
+                return True
+        elif scanner in ("virustotal", "metadefender"):
+            url = entry.get("url")
+            if url is not None and (not isinstance(url, str) or not url.startswith("https://")):
+                return True
+        elif servers or entry.get("url"):
+            return True
+    return False
+
+
+def _validate_antivirus(raw, legacy=False):
     """(antivirus settings, errors). Fields of a disabled scanner are only
     checked when they are filled in, so a half-filled disabled one never
     blocks a save. Error messages never contain the API keys."""
@@ -327,9 +358,22 @@ def _validate_antivirus(raw):
             if not entry["scheme"]:
                 entry["scheme"] = _ICAP_SCHEMES[entry["product"]]
         enabled = entry["enabled"]
-        if "servers" in entry and (enabled or entry["servers"]) and not _valid_servers(entry["servers"]):
+        if scanner in ("clamav", "oletools"):
+            if not _socket_servers(entry["servers"]):
+                if enabled and not legacy:
+                    errors.append("%s servers must be absolute Unix socket paths." % label)
+                elif enabled:
+                    logger.warning("%s disabled until its Unix socket is configured", label)
+                entry.update(enabled=False, servers=defaults["servers"])
+        elif "servers" in entry and (enabled or entry["servers"]) and not _valid_servers(entry["servers"]):
             errors.append("%s servers must be host:port (a host name or IP address), "
                           "several separated by commas." % label)
+        if scanner == "kaspersky_se" and not entry["use_https"]:
+            if enabled and not legacy:
+                errors.append("Kaspersky Scan Engine requires HTTPS.")
+            elif enabled:
+                logger.warning("Kaspersky Scan Engine disabled until HTTPS is configured")
+            entry.update(enabled=False, use_https=True)
         if scanner == "icap" and (enabled or entry["scheme"]) and not _SCHEME_RE.match(entry["scheme"]):
             errors.append("The ICAP scheme is required and may only contain letters, digits and . _ / -")
         for key in _SECRETS:
@@ -343,7 +387,7 @@ def _validate_antivirus(raw):
     return result, errors
 
 
-def validate_settings(raw):
+def validate_settings(raw, *, legacy=False):
     """Check settings from the form (strings) or from stored JSON. Returns
     (settings, errors)."""
     errors = []
@@ -391,7 +435,7 @@ def validate_settings(raw):
         errors.append("The greylist threshold must not be higher than the add header threshold.")
     if {"spam_threshold", "ham_threshold"} <= settings.keys() and settings["ham_threshold"] >= settings["spam_threshold"]:
         errors.append("The autolearn ham threshold must be lower than the spam threshold.")
-    settings["antivirus"], av_errors = _validate_antivirus(raw.get("antivirus"))
+    settings["antivirus"], av_errors = _validate_antivirus(raw.get("antivirus"), legacy=legacy)
     errors += av_errors
     return settings, errors
 
@@ -429,7 +473,7 @@ def load_settings():
         stored = {}
     if not isinstance(stored, dict) or not stored:
         return copy.deepcopy(DEFAULT_SETTINGS)
-    settings, errors = validate_settings(dict(DEFAULT_SETTINGS, **stored))
+    settings, errors = validate_settings(dict(DEFAULT_SETTINGS, **stored), legacy=True)
     if errors:
         logger.warning("Saved rspamd settings are invalid, using defaults: %s", " ".join(errors))
         return copy.deepcopy(DEFAULT_SETTINGS)
@@ -463,7 +507,7 @@ def render_antivirus(antivirus):
                              scan_mime_parts=True, max_size=20000000))
     if av["icap"]["enabled"]:
         blocks.append(_block("icap", type="icap", scheme=av["icap"]["scheme"], servers=av["icap"]["servers"],
-                             symbol="ICAP_VIRUS"))
+                             ssl=True, no_ssl_verify=False, symbol="ICAP_VIRUS"))
     kse = av["kaspersky_se"]
     if kse["enabled"]:
         extra = {"auth_string": kse["auth_string"]} if kse["auth_string"] else {}

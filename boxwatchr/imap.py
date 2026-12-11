@@ -1,11 +1,12 @@
 import imaplib
 import re
+import ssl
 import time
 import threading
 from email import message_from_bytes
 from imapclient import IMAPClient
 from imapclient.exceptions import LoginError
-from boxwatchr import config
+from boxwatchr import config, database, oauth2
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.imap")
@@ -15,6 +16,7 @@ RESCAN_INTERVAL = 300  # 5 minutes
 _FOLDER_CACHE_TTL = 30.0
 HEADER_FETCH_BATCH = 200
 _MESSAGE_ID_RE = re.compile(r'<[^\s(){}%*"\\<>]+>')
+TLS_MODES = ("ssl", "starttls")
 
 # Server responses that mean the credentials are wrong. Anything else a
 # login can fail with (throttling, maintenance, "try again later") is
@@ -82,65 +84,83 @@ def _auth_type(account):
         return account["auth_type"] or "password"
     if not account.get("id"):
         return "password"
-    from boxwatchr import database
     return database.account_options(account["id"])["auth_type"] or "password"
 
-def _oauth2_token(account):
+def _oauth2_credentials(account, mode):
     try:
-        from boxwatchr import oauth2
-    except ImportError as e:
-        raise FatalImapError("OAuth2 sign-in is not available: %s" % e) from e
-    try:
-        return oauth2.access_token(account)
-    except oauth2.OAuth2Error as e:
-        # Signed out or a revoked grant needs the user; a token endpoint that is down does not.
-        if "invalid_grant" in str(e) or not oauth2.signed_in(account["id"]):
-            raise FatalImapError("OAuth2 sign-in needed: %s" % e) from e
-        raise
+        provider = account.get("oauth_provider")
+        if provider is None:
+            provider = database.account_options(account.get("id"))["oauth_provider"]
+        host, mechanism = oauth2.imap_settings(provider, account["host"], account["port"], mode)
+        token = oauth2.access_token(dict(account, oauth_provider=provider))
+        return host, mechanism, token
+    except oauth2.SignInRequired as e:
+        raise FatalImapError("OAuth2 sign-in needed: %s" % e) from None
 
-def connect(tls_mode=None, account=None):
+
+def connect(tls_mode=None, account=None, *, timeout=60):
+    if account is None and config.ACCOUNT_ID:
+        row = database.get_account(config.ACCOUNT_ID)
+        if row is not None:
+            account = config.account_dict(row)
     if account:
         host = account["host"]
         port = account["port"]
         username = account["username"]
         password = account["password"]
         mode = tls_mode if tls_mode is not None else account.get("tls_mode", "ssl")
+        auth_type = _auth_type(account)
     else:
         host = config.IMAP_HOST
         port = config.IMAP_PORT
         username = config.IMAP_USERNAME
         password = config.IMAP_PASSWORD
         mode = tls_mode if tls_mode is not None else config.IMAP_TLS_MODE
+        auth_type = "password"
 
+    if mode not in TLS_MODES:
+        raise FatalImapError("Choose SSL or STARTTLS for IMAP.")
+    if auth_type not in ("password", "oauth2"):
+        raise FatalImapError("Choose a supported IMAP sign-in method.")
+    if auth_type == "oauth2":
+        host, mechanism, token = _oauth2_credentials(account, mode)
     logger.debug("Connecting to IMAP server %s:%s (tls_mode=%s)", host, port, mode)
+    client = None
+    connected = False
     try:
         use_ssl = mode == "ssl"
-        client = IMAPClient(host, port=port, ssl=use_ssl, timeout=60)
+        context = ssl.create_default_context()
+        client = IMAPClient(host, port=port, ssl=use_ssl, ssl_context=context if use_ssl else None, timeout=timeout)
         if mode == "starttls":
-            client.starttls()
+            client.starttls(ssl_context=context)
         logger.debug("TCP connection established to %s:%s", host, port)
-        if account and _auth_type(account) == "oauth2":
-            client.oauth2_login(username, _oauth2_token(account))
+        if auth_type == "oauth2":
+            if mechanism == "OAUTHBEARER":
+                client.oauthbearer_login(username, token)
+            else:
+                client.oauth2_login(username, token)
         else:
             client.login(username, password)
         logger.debug("Logged in as %s", username)
-        capabilities = client.capabilities()
-        logger.debug(
-            "Server capabilities: %s",
-            ", ".join(c.decode() if isinstance(c, bytes) else c for c in capabilities)
-        )
+        connected = True
         return client
     except LoginError as e:
         if is_auth_failure(e):
-            logger.error("Authentication failed for %s: %s", username, e)
-            raise FatalImapError("Authentication failed: %s" % e) from e
-        logger.warning("Login for %s was refused, will retry: %s", username, e)
-        raise
+            raise FatalImapError("IMAP authentication failed.") from None
+        raise LoginError("The IMAP server refused authentication.") from None
     except FatalImapError:
         raise
     except Exception as e:
+        if auth_type == "oauth2":
+            raise OSError("Could not establish an OAuth2 IMAP connection.") from None
         logger.error("Failed to connect to IMAP server: %s", e)
         raise
+    finally:
+        if client is not None and not connected:
+            try:
+                client.shutdown()
+            except Exception:
+                pass
 
 def select_folder(client, folder=None, readonly=False):
     folder = folder or config.IMAP_FOLDER

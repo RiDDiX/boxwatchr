@@ -1,3 +1,6 @@
+# Put log_format in the http context so OAuth callback query strings stay private.
+log_format boxwatchr '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+
 server {
     listen 443 ssl;
     server_name boxwatchr.example.com;
@@ -36,7 +39,7 @@ server {
     # auth_basic "Restricted";
     # auth_basic_user_file /etc/nginx/.htpasswd;
 
-    access_log /var/log/nginx/boxwatchr.access.log;
+    access_log /var/log/nginx/boxwatchr.access.log boxwatchr;
     error_log /var/log/nginx/boxwatchr.error.log;
 
     client_max_body_size 2m;
@@ -48,14 +51,15 @@ server {
     proxy_read_timeout 3600;
     proxy_send_timeout 3600;
     proxy_connect_timeout 240;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    # These headers are only trusted when the container runs with TRUST_PROXY=true.
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Ssl on;
-    proxy_redirect http:// $scheme://;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_ssl_server_name on;
+    proxy_ssl_verify on;
+    # Match the backend certificate SAN and use its issuing CA. For the
+    # generated certificate, copy data/web-tls/cert.pem to this PEM path.
+    proxy_ssl_name localhost;
+    proxy_ssl_trusted_certificate /etc/nginx/boxwatchr-web.pem;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_cache_bypass $cookie_session;
@@ -79,11 +83,18 @@ server {
         allow 172.16.0.0/12;
         allow 192.168.0.0/16;
         deny all;
-        proxy_pass http://CONTAINER_IP:11334/;
+        proxy_ssl_name localhost;
+        proxy_ssl_trusted_certificate /etc/nginx/boxwatchr-rspamd.pem;
+        proxy_pass https://127.0.0.1:11334/;
     }
 
     # --- boxwatchr ---
+    location ~ ^/(oauth2|login/oidc)/callback$ {
+        error_log /dev/null;
+        proxy_pass https://127.0.0.1:8143;
+    }
+
     location / {
-        proxy_pass http://CONTAINER_IP:8143;
+        proxy_pass https://127.0.0.1:8143;
     }
 }

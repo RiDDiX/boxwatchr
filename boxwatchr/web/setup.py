@@ -3,11 +3,11 @@ import os
 import time
 import threading
 from flask import render_template, request, redirect, session, url_for
-from boxwatchr import config
+from boxwatchr import config, database, imap, oauth2
 from boxwatchr.netcheck import is_local_target
-from boxwatchr.database import set_config, get_config, db_connection
+from boxwatchr.database import get_config, db_connection
 from boxwatchr.web.app import (
-    app, _require_csrf, _csrf_valid, _is_authenticated, _save_app_config, _setup_token_path,
+    app, _require_csrf, _csrf_valid, _is_authenticated, _login_session, _save_app_config, _setup_token_path,
     get_account_dict, _TLS_MODES, _LEVELS, KEY_MISSING_MESSAGE, logger,
 )
 
@@ -35,15 +35,16 @@ def _test_imap_rate_limited():
         attempts.append(now)
         return False
 
-def _setup_token_valid(token):
-    expected = get_config("setup_token")
+def _setup_token_valid(token, *, conn=None):
+    if conn is None:
+        expected = get_config("setup_token")
+    else:
+        row = conn.execute("SELECT value FROM config WHERE key = 'setup_token'").fetchone()
+        expected = row["value"] if row else None
     return bool(expected and isinstance(token, str)
                 and hmac.compare_digest(token.strip().encode("utf-8"), expected.encode("utf-8")))
 
-def _clear_setup_token():
-    with db_connection() as conn:
-        conn.execute("DELETE FROM config WHERE key = 'setup_token'")
-        conn.commit()
+def _clear_setup_token_file():
     try:
         os.remove(_setup_token_path())
     except OSError:
@@ -71,44 +72,60 @@ def setup():
     return render_template("setup.html", levels=_LEVELS, tls_modes=_TLS_MODES,
                            show_logout=False, setup_mode=True, setup_token_hint=_SETUP_TOKEN_HINT)
 
+
+def _setup_errors(errors, browser_setup):
+    return render_template("setup.html", errors=errors, levels=_LEVELS, tls_modes=_TLS_MODES,
+                           show_logout=False, setup_mode=True, setup_token_hint=_SETUP_TOKEN_HINT,
+                           browser_setup=browser_setup), 400
+
+
 @app.route("/setup", methods=["POST"])
 @_require_csrf
 def setup_post():
     if config.SETUP_COMPLETE:
         return redirect(url_for("dashboard"))
 
+    browser_setup = request.form.get("browser_setup") == "1"
+    setup_token = request.form.get("setup_token", "")
+    token_error = "Setup token is missing or wrong. " + _SETUP_TOKEN_HINT
+    if not _setup_token_valid(setup_token):
+        return _setup_errors([token_error], browser_setup)
     errors = []
-    host = request.form.get("imap_host", "").strip()
-    username = request.form.get("imap_username", "").strip()
-    password = request.form.get("imap_password", "")
-    folder = request.form.get("imap_folder", "").strip()
-
-    if not _setup_token_valid(request.form.get("setup_token", "")):
-        errors.append("Setup token is missing or wrong. " + _SETUP_TOKEN_HINT)
-    if not host:
-        errors.append("IMAP host is required.")
-    elif _is_local_target(host, request.form.get("imap_port", "993").strip() or "993"):
-        errors.append("%s points at this machine or a link-local address. Set ALLOW_LOCAL_IMAP=true to allow it." % host)
-    if not username:
-        errors.append("IMAP username is required.")
-    if not password:
-        errors.append("IMAP password is required.")
-    if not folder:
-        errors.append("Watch folder is required. Use Test Credentials to load available folders.")
-
+    if browser_setup:
+        if not request.form.get("web_password", "").strip():
+            errors.append("Choose a dashboard password to continue.")
+    else:
+        host = request.form.get("imap_host", "").strip()
+        if request.form.get("tls_mode", "ssl").strip() not in _TLS_MODES:
+            errors.append("Choose SSL or STARTTLS for IMAP.")
+        if not host:
+            errors.append("IMAP host is required.")
+        try:
+            port = int(request.form.get("imap_port", "993"))
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            errors.append("Port must be between 1 and 65535.")
+        if not errors and _is_local_target(host, port):
+            errors.append("%s points at this machine or a link-local address. Set ALLOW_LOCAL_IMAP=true to allow it." % host)
+        if not request.form.get("imap_username", "").strip():
+            errors.append("IMAP username is required.")
+        if not request.form.get("imap_password", ""):
+            errors.append("IMAP password is required.")
+        if not request.form.get("imap_folder", "").strip():
+            errors.append("Watch folder is required. Use Test Credentials to load available folders.")
     if errors:
-        return render_template("setup.html", errors=errors, levels=_LEVELS,
-                               tls_modes=_TLS_MODES,
-                               show_logout=False, setup_mode=True, setup_token_hint=_SETUP_TOKEN_HINT), 400
+        return _setup_errors(errors, browser_setup)
 
     try:
-        _save_app_config(request.form)
+        with db_connection() as conn, database._transaction(conn):
+            if not _setup_token_valid(setup_token, conn=conn):
+                return _setup_errors([token_error], browser_setup)
+            password_hash = _save_app_config(conn, request.form, mailbox=not browser_setup)
+            conn.execute("DELETE FROM config WHERE key = 'setup_token'")
     except RuntimeError:
-        return render_template("setup.html", errors=[KEY_MISSING_MESSAGE], levels=_LEVELS,
-                               tls_modes=_TLS_MODES,
-                               show_logout=False, setup_mode=True, setup_token_hint=_SETUP_TOKEN_HINT), 400
-    set_config("setup_complete", "true")
-    _clear_setup_token()
+        return _setup_errors([KEY_MISSING_MESSAGE], browser_setup)
+    _clear_setup_token_file()
     config.reload()
 
     from boxwatchr import watchers
@@ -116,6 +133,10 @@ def setup_post():
         watchers.sync()
     except Exception as e:
         logger.error("Could not start the account watcher after setup: %s", e)
+    if browser_setup:
+        _login_session(password_hash)
+        logger.info("Dashboard setup completed. Ready to add the first mailbox.")
+        return redirect(url_for("account_new"), code=303)
     logger.info("Setup completed. Monitoring starts now.")
     session["setup_done"] = True
     return redirect(url_for("setup"))
@@ -139,13 +160,22 @@ def test_imap():
     if not config.SETUP_COMPLETE and not _setup_token_valid(data.get("setup_token")):
         return {"success": False, "error": "Setup token is missing or wrong. " + _SETUP_TOKEN_HINT}, 403
 
+    tls_mode = _text(data, "tls_mode") or "ssl"
+    if tls_mode not in _TLS_MODES:
+        return {"success": False, "error": "Choose SSL or STARTTLS for IMAP."}
+
+    if data.get("auth_type") == "oauth2":
+        account_id = _text(data, "account_id")
+        account = get_account_dict(account_id) if config.SETUP_COMPLETE and account_id else None
+        if (account is None or account["auth_type"] != "oauth2"
+                or account["username"] != _text(data, "username")
+                or account["oauth_provider"] != _text(data, "oauth_provider")):
+            return {"success": False, "error": "Save and connect the account before testing its sign-in."}
+        return _test_connection(account)
+
     host = _text(data, "host")
     username = _text(data, "username")
     password = data.get("password") if isinstance(data.get("password"), str) else ""
-    tls_mode = _text(data, "tls_mode")
-    if tls_mode not in _TLS_MODES:
-        tls_mode = "ssl"
-
     try:
         port = int(data.get("port", 993))
     except (ValueError, TypeError):
@@ -160,9 +190,10 @@ def test_imap():
         account = get_account_dict(account_id)
         if account is None:
             return {"success": False, "error": "Unknown account."}
-        if (account["host"].strip().lower() != host.lower() or account["port"] != port
+        if (account["auth_type"] != "password" or account["username"] != username
+                or account["host"].strip().lower() != host.lower() or account["port"] != port
                 or account["tls_mode"] != tls_mode):
-            return {"success": False, "error": "The host, port or TLS mode changed. Enter the password to test them."}
+            return {"success": False, "error": "The server or username changed. Enter the password to test them."}
         password = account["password"]
 
     if not host or not username or not password:
@@ -171,32 +202,18 @@ def test_imap():
     if _is_local_target(host, port):
         return {"success": False, "error": "%s points at this machine or a link-local address. Set ALLOW_LOCAL_IMAP=true to allow it." % host}
 
+    return _test_connection(dict(host=host, port=port, username=username, password=password, tls_mode=tls_mode))
+
+
+def _test_connection(account):
     try:
-        from imapclient import IMAPClient
-        from imapclient.exceptions import LoginError
-        use_ssl = tls_mode == "ssl"
-        client = IMAPClient(host, port=port, ssl=use_ssl, timeout=10)
-        if tls_mode == "starttls":
-            client.starttls()
+        client = imap.connect(account=account, timeout=10)
         try:
-            client.login(username, password)
             folders = sorted(f[2] for f in client.list_folders())
+        finally:
             client.logout()
-            return {
-                "success": True,
-                "folders": folders,
-            }
-        except LoginError as e:
-            try:
-                client.logout()
-            except Exception:
-                pass
-            return {"success": False, "error": "Authentication failed: %s" % e}
-        except Exception as e:
-            try:
-                client.logout()
-            except Exception:
-                pass
-            return {"success": False, "error": str(e)}
-    except Exception as e:
-        return {"success": False, "error": "Could not connect to %s:%s: %s" % (host, port, e)}
+        return {"success": True, "folders": folders}
+    except (imap.FatalImapError, oauth2.OAuth2Error) as e:
+        return {"success": False, "error": str(e)}
+    except Exception:
+        return {"success": False, "error": "Could not connect to the IMAP server or list its folders."}

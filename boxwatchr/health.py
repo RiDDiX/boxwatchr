@@ -1,10 +1,10 @@
 import sys
 import time
 import socket
+import ssl
 import threading
 import collections
-import requests
-from boxwatchr import config, crypto, rules, watchers
+from boxwatchr import config, crypto, rules, spam, watchers
 from boxwatchr.database import initialize as db_initialize, start_flusher as db_start_flusher, verify as db_verify, DB_PATH as _db_path
 from boxwatchr import imap as _imap
 from boxwatchr.logger import get_logger
@@ -37,15 +37,13 @@ def _tcp_check(host, port):
 
 def _check_rspamd():
     try:
-        url = "http://%s:%s/ping" % (config.RSPAMD_HOST, config.RSPAMD_PORT)
-        logger.debug("rspamd health check: GET %s", url)
-        response = requests.get(url, timeout=2)
-        if response.text.strip() == "pong":
+        response = spam.rspamd_request("GET", "/ping", timeout=2)
+        if response.status_code == 200 and response.text.strip() == "pong":
             logger.debug("rspamd health check: OK")
             return _CheckResult(True, "", False)
         logger.debug("rspamd health check: unexpected response: %s", response.text.strip())
         return _CheckResult(False, "unexpected response: %s" % response.text.strip(), False)
-    except requests.exceptions.RequestException as e:
+    except OSError as e:
         logger.debug("rspamd health check: failed: %s", e)
         return _CheckResult(False, str(e), False)
 
@@ -56,7 +54,13 @@ def _check_unbound():
     return _tcp_check("127.0.0.1", 5335)
 
 def _check_web():
-    return _tcp_check("127.0.0.1", config.WEB_PORT)
+    try:
+        context = ssl.create_default_context(cafile=config.WEB_TLS_CA)
+        with socket.create_connection(("127.0.0.1", config.WEB_PORT), timeout=2) as sock:
+            with context.wrap_socket(sock, server_hostname=config.WEB_TLS_NAME):
+                return _CheckResult(True, "", False)
+    except (OSError, ValueError) as e:
+        return _CheckResult(False, str(e), False)
 
 def initialize_database():
     print(_DIVIDER, flush=True)

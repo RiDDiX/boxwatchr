@@ -95,7 +95,7 @@
                 <form method="post" action="/senders/carddav" class="row g-2">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="account_id" value="{{ resolved_account_id }}">
-                    <div class="col-12"><label class="form-label small" for="dav_url">URL</label>
+                    <div class="col-12"><label class="form-label small" for="dav_url">HTTPS URL</label>
                         <input type="url" id="dav_url" name="url" class="form-control form-control-sm" placeholder="https://cloud.example.com/remote.php/dav/addressbooks/users/me/contacts/" required></div>
                     <div class="col-6"><label class="form-label small" for="dav_user">User</label>
                         <input type="text" id="dav_user" name="user" class="form-control form-control-sm" autocomplete="off"></div>

@@ -1,9 +1,9 @@
-import json
 import threading
 import time
-import urllib.request
+
+import requests
 from flask import jsonify
-from boxwatchr import config
+from boxwatchr import config, netcheck
 from boxwatchr.web.app import app, _require_auth, APP_VERSION
 
 _cache_lock = threading.Lock()
@@ -15,9 +15,10 @@ _GITHUB_RELEASES_URL = "https://api.github.com/repos/RiDDiX/boxwatchr/releases/l
 
 def _refresh():
     try:
-        req = urllib.request.Request(_GITHUB_RELEASES_URL, headers={"Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
+        with netcheck.https_lookup(requests.get, _GITHUB_RELEASES_URL, timeout=5,
+                                   headers={"Accept": "application/vnd.github+json"}) as response:
+            response.raise_for_status()
+            data = response.json()
         value = (str(data["tag_name"]).lstrip("v"), str(data.get("body") or ""))
         ttl = _CACHE_TTL
     except Exception:

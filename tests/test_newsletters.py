@@ -217,7 +217,7 @@ class UnsubscribeTests(NewsletterTestCase):
         self.posts.clear()
         with self.post(FakeResponse(307, "http://127.0.0.1/admin")):
             error = newsletters.one_click("https://shop.example/u/1")
-        self.assertIn("127.0.0.1", error)
+        self.assertIn("https://", error)
         self.assertEqual(len(self.posts), 1)
 
         with self.post(*[FakeResponse(302, "/again")] * 10):
@@ -225,11 +225,16 @@ class UnsubscribeTests(NewsletterTestCase):
 
         # A LAN address is fine for a feed the admin adds, not for a URL from a mail.
         self.posts.clear()
-        with self.post(FakeResponse(302, "http://nas.lan/admin")):
-            self.assertIn("nas.lan", newsletters.one_click("https://shop.example/u/1"))
+        with self.post(FakeResponse(302, "https://nas.lan/admin")):
+            self.assertIn("public", newsletters.one_click("https://shop.example/u/1"))
         self.assertEqual(len(self.posts), 1)
         self.assertIn("public", newsletters.one_click("https://192.168.1.20/u/1"))
         self.assertEqual(len(self.posts), 1)
+
+    def test_plaintext_is_refused_before_sending(self):
+        with self.post():
+            self.assertIn("https://", newsletters.one_click("http://shop.example/u/private"))
+        self.assertEqual(self.posts, [])
 
     def test_mailto_one_recipient_one_line(self):
         with self.mail():
@@ -248,7 +253,8 @@ class UnsubscribeTests(NewsletterTestCase):
                 mock.patch("boxwatchr.newsletters.notify.send_mail", boom):
             ok, message = newsletters.unsubscribe("acc1", "weekly.shop.example", "news@shop.example")
         self.assertFalse(ok)
-        self.assertIn("surprise", message)
+        self.assertIn("RuntimeError", message)
+        self.assertNotIn("surprise", message)
 
     def test_failed_post_falls_back_to_mailto(self):
         with self.post(FakeResponse(501)), self.mail():

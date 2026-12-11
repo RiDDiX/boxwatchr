@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 import requests
 import support
@@ -80,12 +81,8 @@ class TrainingTests(unittest.TestCase):
         response = requests.Response()
         response.status_code = 400
         response._content = b'{"error": "<x@y> has too few tokens: 3, not learned"}'
-        post = spam.requests.post
-        spam.requests.post = lambda *a, **kw: response
-        try:
+        with mock.patch.object(spam, "rspamd_request", return_value=response):
             job = wait_done(training.start_job(support.account_dict("a"), "Junk", "spam"))
-        finally:
-            spam.requests.post = post
         self.assertEqual((job["submitted"], job["already"], job["failed"]), (0, 0, 2))
         self.assertEqual(job["last_error"], "rspamd returned status 400: <x@y> has too few tokens: 3, not learned")
         self.assertIsNone(spam.last_learn_error())

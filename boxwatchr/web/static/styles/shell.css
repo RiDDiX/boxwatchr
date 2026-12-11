@@ -216,10 +216,29 @@ a:hover {
     gap: 0.6rem;
     height: var(--topbar-h);
     padding: 0 1.25rem;
-    background-color: color-mix(in srgb, var(--bw-bg) 88%, transparent);
-    -webkit-backdrop-filter: blur(10px);
-    backdrop-filter: blur(10px);
+    background-color: var(--bw-bg);
     border-bottom: 1px solid var(--bw-border);
+}
+
+@media (prefers-reduced-transparency: no-preference) {
+    @supports (backdrop-filter: blur(10px)) or (-webkit-backdrop-filter: blur(10px)) {
+        .app-shell {
+            background: radial-gradient(ellipse at 2% 0, var(--bw-accent-soft), transparent 33rem);
+        }
+
+        .app-sidebar {
+            background-color: color-mix(in srgb, var(--bw-sidebar) 89%, transparent);
+        }
+
+        .app-topbar {
+            background-color: color-mix(in srgb, var(--bw-bg) 88%, transparent);
+        }
+
+        .app-sidebar, .app-topbar {
+            -webkit-backdrop-filter: blur(12px);
+            backdrop-filter: blur(12px);
+        }
+    }
 }
 
 .topbar-icon-btn {

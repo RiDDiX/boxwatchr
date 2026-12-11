@@ -175,40 +175,40 @@ class AntivirusTests(AdminTestCase):
 
     def test_render_every_scanner(self):
         settings, errors = rspamd_admin.validate_settings(self.av(
-            clamav={"enabled": True, "servers": "clamav:3310"},
+            clamav={"enabled": True, "servers": "/run/clamav/clamd.sock"},
             icap={"enabled": True, "product": "eset", "servers": "10.0.0.5:1344", "scheme": ""},
-            kaspersky_se={"enabled": "on", "servers": "kse.lan:9999", "use_https": "", "auth_string": "dXNlcjpwdw=="},
+            kaspersky_se={"enabled": "on", "servers": "kse.lan:9999", "use_https": "on", "auth_string": "dXNlcjpwdw=="},
             virustotal={"enabled": True, "apikey": self.KEY, "minimum_engines": "5"},
             metadefender={"enabled": True, "apikey": "abc123"},
-            oletools={"enabled": True, "servers": "[fd00::5]:10050"},
+            oletools={"enabled": True, "servers": "/run/olefy/olefy.sock"},
         ))
         self.assertEqual(errors, [])
         files = rspamd_admin.render_files(settings)
         self.assertEqual(files["antivirus.conf"], HEADER + (
-            'clamav {\n  type = "clamav";\n  servers = "clamav:3310";\n  symbol = "CLAM_VIRUS";\n'
+            'clamav {\n  type = "clamav";\n  servers = "/run/clamav/clamd.sock";\n  symbol = "CLAM_VIRUS";\n'
             "  scan_mime_parts = true;\n  max_size = 20000000;\n}\n"
-            'icap {\n  type = "icap";\n  scheme = "scan";\n  servers = "10.0.0.5:1344";\n  symbol = "ICAP_VIRUS";\n}\n'
-            'kaspersky_se {\n  type = "kaspersky_se";\n  servers = "kse.lan:9999";\n  use_https = false;\n'
+            'icap {\n  type = "icap";\n  scheme = "scan";\n  servers = "10.0.0.5:1344";\n  ssl = true;\n  no_ssl_verify = false;\n  symbol = "ICAP_VIRUS";\n}\n'
+            'kaspersky_se {\n  type = "kaspersky_se";\n  servers = "kse.lan:9999";\n  use_https = true;\n'
             '  symbol = "KASPERSKY_VIRUS";\n  auth_string = "dXNlcjpwdw==";\n}\n'
             'virustotal {\n  type = "virustotal";\n  apikey = "%s";\n  minimum_engines = 5;\n}\n'
             'metadefender {\n  type = "metadefender";\n  apikey = "abc123";\n}\n' % self.KEY
         ))
         self.assertEqual(files["external_services.conf"], HEADER + (
-            'oletools {\n  type = "oletools";\n  servers = "[fd00::5]:10050";\n  scan_mime_parts = true;\n'
+            'oletools {\n  type = "oletools";\n  servers = "/run/olefy/olefy.sock";\n  scan_mime_parts = true;\n'
             '  timeout = 5.0;\n}\n'))
         self.assertNotIn("action", files["antivirus.conf"])
 
     def test_validation(self):
         cases = [
-            (dict(clamav={"enabled": True, "servers": ""}), "ClamAV servers must be host:port"),
-            (dict(clamav={"enabled": True, "servers": "clamav"}), "ClamAV servers must be host:port"),
-            (dict(clamav={"enabled": True, "servers": "clamav:99999"}), "ClamAV servers must be host:port"),
-            (dict(clamav={"enabled": True, "servers": "clamav:\u00b3"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": ""}), "ClamAV servers must be absolute Unix socket paths"),
+            (dict(clamav={"enabled": True, "servers": "clamav"}), "ClamAV servers must be absolute Unix socket paths"),
+            (dict(clamav={"enabled": True, "servers": "clamav:99999"}), "ClamAV servers must be absolute Unix socket paths"),
+            (dict(clamav={"enabled": True, "servers": "clamav:\u00b3"}), "ClamAV servers must be absolute Unix socket paths"),
             (dict(clamav={"enabled": True, "servers": "clamav:\u0663\u0663\u0661\u0660"}), "ClamAV servers"),
-            (dict(clamav={"enabled": True, "servers": "clamav:0"}), "ClamAV servers must be host:port"),
-            (dict(clamav={"enabled": True, "servers": "clamav:003310"}), "ClamAV servers must be host:port"),
+            (dict(clamav={"enabled": True, "servers": "clamav:0"}), "ClamAV servers must be absolute Unix socket paths"),
+            (dict(clamav={"enabled": True, "servers": "clamav:003310"}), "ClamAV servers must be absolute Unix socket paths"),
             (dict(clamav={"enabled": True, "servers": 'clamav:3310"; .include "/x'}), "ClamAV servers"),
-            (dict(oletools={"enabled": False, "servers": "olefy"}), "oletools servers must be host:port"),
+            (dict(oletools={"enabled": True, "servers": "olefy:10050"}), "oletools servers must be absolute Unix socket paths"),
             (dict(virustotal={"enabled": True, "apikey": ""}), "VirusTotal needs an API key."),
             (dict(metadefender={"enabled": True, "apikey": 'k"; x'}), "contains characters that are not allowed"),
             (dict(virustotal={"enabled": True, "apikey": KEY_WITH_DOLLAR}), "contains characters that are not allowed"),
@@ -236,7 +236,7 @@ class AntivirusTests(AdminTestCase):
         self.assertTrue(rspamd_admin.save_settings(form())[0])
         self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "antivirus.conf")))
         self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "external_services.conf")))
-        clamav = {"enabled": True, "servers": "clamav:3310"}
+        clamav = {"enabled": True, "servers": "/run/clamav/clamd.sock"}
         self.assertTrue(rspamd_admin.save_settings(self.av(clamav=clamav))[0])
         self.assertIn("clamav {", self.read("antivirus.conf"))
         self.assertFalse(os.path.exists(os.path.join(config.RSPAMD_LOCAL_D, "external_services.conf")))
@@ -258,10 +258,30 @@ class AntivirusTests(AdminTestCase):
         self.assertEqual(rspamd_admin.restore_managed_files(), ["antivirus.conf"])
         self.assertIn("clamav {", self.read("antivirus.conf"))
 
+    def test_scanner_transport_blocks_legacy_network_settings(self):
+        unsafe_options = (
+            {"clamav": {"servers": "clamav:3310"}},
+            {"clamav": {"servers": "clamav:3310", "enabled": False}},
+            {"custom": {"type": "oletools", "servers": "olefy:10050"}},
+            {"icap": {"servers": "icap:1344"}},
+            {"icap": {"servers": "icap:1344", "ssl": True, "no_ssl_verify": True}},
+            {"kaspersky_se": {"servers": "scan:9999", "use_https": False}},
+            {"virustotal": {"url": "http://scan.example"}},
+        )
+        for options in unsafe_options:
+            with self.subTest(options=options):
+                self.assertTrue(rspamd_admin.scanner_transport_error(options))
+        self.assertFalse(rspamd_admin.scanner_transport_error({
+            "clamav": {"servers": "/run/clamav/clamd.sock"},
+            "oletools": {"servers": "/run/olefy/olefy.sock"},
+            "icap": {"servers": "icap:1344", "ssl": True},
+            "kaspersky_se": {"servers": "scan:9999", "use_https": True},
+        }))
+
     def test_save_writes_scanners_and_never_logs_keys(self):
         with self.assertLogs("boxwatchr.rspamd_admin", "INFO") as cm:
             ok, errors, _output = rspamd_admin.save_settings(self.av(
-                virustotal={"enabled": True, "apikey": self.KEY}, oletools={"enabled": True, "servers": "olefy:10050"}))
+                virustotal={"enabled": True, "apikey": self.KEY}, oletools={"enabled": True, "servers": "/run/olefy/olefy.sock"}))
         self.assertTrue(ok, errors)
         self.assertIn(self.KEY, self.read("antivirus.conf"))
         self.assertIn("oletools {", self.read("external_services.conf"))
@@ -466,12 +486,17 @@ class StatusTests(unittest.TestCase):
             def json(self):
                 return {"score": 1.0, "action": "no action", "symbols": {"BW_BLOCKLIST_DOMAIN": {}}}
 
-        def post(url, data=None, headers=None, timeout=None):
+        def request(session, method, url, *, data, headers, timeout, verify, allow_redirects):
+            self.assertEqual(method, "POST")
+            self.assertEqual(url, "https://127.0.0.1:11333/checkv2")
+            self.assertEqual(verify, config.RSPAMD_TLS_CERT)
+            self.assertFalse(allow_redirects)
+            self.assertFalse(session.trust_env)
             sent.update(headers)
             return Response()
 
-        original = spam.requests.post
-        spam.requests.post = post
+        original = spam.requests.Session.request
+        spam.requests.Session.request = request
         try:
             result = spam.check_message(b"x", sender="a@b.example",
                                         recipients=["c@d.example", "bad\r\nx@y", "e@f.example", "\u00fc@g.example"])
@@ -482,7 +507,7 @@ class StatusTests(unittest.TestCase):
             spam.check_message(b"x")
             self.assertEqual(sent, {"Content-Type": "text/plain"})
         finally:
-            spam.requests.post = original
+            spam.requests.Session.request = original
 
     def test_bayes_learns(self):
         stat = {"statfiles": [

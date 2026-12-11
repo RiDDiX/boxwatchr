@@ -12,7 +12,7 @@
 &#xD;
 First start: open the dashboard, enter the setup token from the container log and add your IMAP account.</Overview>
   <Category>Network:Other Productivity: Tools:Utilities</Category>
-  <WebUI>http://[IP]:[PORT:8143]</WebUI>
+  <WebUI>https://[IP]:[PORT:8143]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/RiDDiX/boxwatchr/main/contrib/unraid/boxwatchr.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/RiDDiX/boxwatchr/main/images/logo/256px_with_bg.png</Icon>
   <ExtraParams>--restart unless-stopped</ExtraParams>
@@ -31,7 +31,10 @@ First start: open the dashboard, enter the setup token from the container log an
   <Config Name="RSPAMD_PASSWORD" Target="RSPAMD_PASSWORD" Default="" Mode="" Description="Password of the rspamd web interface. Leave empty to have one generated and stored in the data folder (data/rspamd-ui-password)." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="RSPAMD_UI_EXPOSE" Target="RSPAMD_UI_EXPOSE" Default="false" Mode="" Description="true makes the rspamd web interface reachable on the rspamd port below." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="rspamd port" Target="11334" Default="11334" Mode="tcp" Description="The rspamd web interface. Only used with RSPAMD_UI_EXPOSE=true." Type="Port" Display="advanced" Required="false" Mask="false">11334</Config>
-  <Config Name="SECURE_COOKIES" Target="SECURE_COOKIES" Default="false" Mode="" Description="true when the dashboard is only reached over HTTPS (reverse proxy with TLS)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="WEB_TLS_CERT" Target="WEB_TLS_CERT" Default="" Mode="" Description="PEM certificate chain inside the container for the HTTPS dashboard." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="WEB_TLS_KEY" Target="WEB_TLS_KEY" Default="" Mode="" Description="Private key path inside the container, readable by PUID." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="WEB_TLS_NAME" Target="WEB_TLS_NAME" Default="" Mode="" Description="Name or IP verified in the dashboard certificate by the health check." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="WEB_TLS_CA" Target="WEB_TLS_CA" Default="" Mode="" Description="Optional PEM CA bundle path inside the container for the HTTPS health check." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="TRUST_PROXY" Target="TRUST_PROXY" Default="false" Mode="" Description="true behind a reverse proxy, so the login rate limit sees the real client address." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="ALLOW_LOCAL_IMAP" Target="ALLOW_LOCAL_IMAP" Default="false" Mode="" Description="true allows IMAP servers on loopback or link-local addresses." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
 </Container>

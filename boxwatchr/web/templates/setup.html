@@ -20,6 +20,27 @@
 </div>
 {% endif %}
 
+<details class="card mb-4" {% if browser_setup %}open{% endif %}>
+    <summary class="p-3 fw-semibold">Connect a mailbox with browser sign-in</summary>
+    <form method="post" action="{{ url_for('setup_post') }}" class="card-body pt-0">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="browser_setup" value="1">
+        <p class="form-text">Set up dashboard access before connecting Gmail, Outlook or another OAuth provider.</p>
+        <div class="row g-3 mb-3">
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="browser_setup_token">Setup token</label>
+                <input type="password" id="browser_setup_token" name="setup_token" class="form-control font-monospace" autocomplete="off" required>
+                <div class="form-text">{{ setup_token_hint }}</div>
+            </div>
+            <div class="col-12 col-md-6">
+                <label class="form-label" for="browser_dashboard_password">Dashboard password</label>
+                <input type="password" id="browser_dashboard_password" name="web_password" class="form-control" autocomplete="new-password" required>
+            </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Continue to Add Account</button>
+    </form>
+</details>
+
 <form method="post" action="/setup" id="setup-form">
 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
 
@@ -28,8 +49,8 @@
             <h2 class="card-subtitle">Setup Token</h2>
             <div class="row g-3">
                 <div class="col-12 col-md-6">
-                    <label class="form-label">Setup Token <span class="text-danger">*</span></label>
-                    <input type="text" name="setup_token" id="setup_token" class="form-control font-monospace" value="{{ request.form.setup_token or '' }}" autocomplete="off" required>
+                    <label class="form-label" for="setup_token">Setup Token <span class="text-danger">*</span></label>
+                    <input type="password" name="setup_token" id="setup_token" class="form-control font-monospace" autocomplete="off" required>
                     <div class="form-text">{{ setup_token_hint }}</div>
                 </div>
             </div>
@@ -38,7 +59,7 @@
 
     <div class="card mb-4">
         <div class="card-body">
-            <h2 class="card-subtitle">IMAP Account</h2>
+            <h2 class="card-subtitle">Manual IMAP account</h2>
             <div class="row g-3 mb-3">
                 <div class="col-12 col-md-6">
                     <label class="form-label">Account Name</label>

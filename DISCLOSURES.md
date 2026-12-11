@@ -28,14 +28,14 @@ The following connections only happen once you turn the feature on or configure 
 | `https://hashlookup.circl.lu` (CIRCL) | Attachment hash lookups (`hash_lookup_enabled`) | The SHA-256 of attachments, never the files. Cached 7 days. |
 | `https://mb-api.abuse.ch` (MalwareBazaar, abuse.ch) | Attachment hash lookups | The same SHA-256, with your Auth-Key if you set one. |
 | `https://www.virustotal.com` | Attachment hash lookups with a VirusTotal key | The same SHA-256 and your API key. |
-| Your Ollama server (the LLM URL, by default the optional `ollama` container on the compose network) | Local LLM (`llm_enabled`) | From, Reply-To, To, Subject and Date of each message and the first 2000 characters of its text. Nothing leaves your network unless you point the URL elsewhere. |
+| Your Ollama server (the LLM URL, by default the optional `https://ollama-tls:11443` Compose endpoint) | Local LLM (`llm_enabled`) | From, Reply-To, To, Subject and Date of each message and the first 2000 characters of its text. Nothing leaves your network unless you point the URL elsewhere. |
 | Your notification channels: webhook URL, ntfy server (ntfy.sh by default), Telegram Bot API (`api.telegram.org`), your Matrix homeserver | A channel is enabled | The event text: account name, sender, subject and score of a message for the mail events, counts for the digest. |
 | Your SMTP server | E-mail channels, the digest mail, mailto unsubscribes | The same notification text, or the unsubscribe mail. |
-| `login.microsoftonline.com`, `accounts.google.com` and `oauth2.googleapis.com` | An account signs in with OAuth2 | The authorization code exchange and token refreshes, with your app's client id and secret. |
+| `login.microsoftonline.com`, `accounts.google.com`, `oauth2.googleapis.com`, or the administrator’s configured IMAP OAuth provider | An account signs in with OAuth2 | The authorization code exchange and token refreshes, with your app's client id and secret. |
 | Your OpenID Connect provider (the issuer URL) | Single sign-on is configured | Discovery, the code exchange and the userinfo request of a login. |
 | Your CardDAV server | You import an address book | The URL, user and password you enter; the contacts come back. |
 | The `List-Unsubscribe` link of a newsletter | You click Unsubscribe | A one-click `POST` with `List-Unsubscribe=One-Click` and a `boxwatchr/<version>` User-Agent. |
-| Your scanners on the rspamd page | ClamAV is switched on there | Besides rspamd's own scans: the files of encrypted archives that boxwatchr opened with a password from the message, over the compose network. |
+| Your scanners on the rspamd page | ClamAV is switched on there | Besides rspamd's own scans: the files of encrypted archives that boxwatchr opened with a password from the message, over a local Unix socket. |
 
 ---
 
@@ -123,6 +123,7 @@ These services are installed into the Docker image at build time and run as back
 | rspamd | Apache 2.0 | Spam scoring engine; scores incoming messages and provides Bayes learning |
 | Redis | BSD-3-Clause | In-memory data store used by rspamd to persist Bayes training data |
 | Unbound | BSD-3-Clause | Local DNS resolver used by rspamd to query DNS blocklists without leaking queries to upstream resolvers |
+| OpenSSL | Apache 2.0 | Generates local TLS certificates for the dashboard and rspamd |
 | Supervisor | Repoze Public License | Process manager that starts and monitors all services inside the container |
 | zbar (`libzbar0t64`) | LGPL-2.1-or-later | QR code decoding library used by pyzbar |
 | Tesseract OCR (`tesseract-ocr`, `-eng`, `-deu`) | Apache 2.0 | Text recognition in images. Only in images built with `WITH_OCR=true`; the published image doesn't contain it. |
@@ -135,6 +136,7 @@ These services are installed into the Docker image at build time and run as back
 |---|---|---|---|
 | clamav | `clamav/clamav:stable` | GPL-2.0 | Virus scanner rspamd (and boxwatchr, for encrypted archives) hands attachments to. freshclam inside it downloads signatures from the ClamAV mirrors. |
 | olefy | `ghcr.io/mailcow/olefy:1.15` | Apache 2.0 (olefy), BSD-2-Clause (oletools) | Macro analysis of Office documents for rspamd |
+| ollama-tls | `nginx:stable-alpine` plus OpenSSL | BSD-2-Clause (nginx), Apache 2.0 (OpenSSL) | TLS endpoint for the Compose Ollama service |
 | ollama | `ollama/ollama:latest` | MIT | Local language model server for the optional LLM check. `ollama pull` downloads models from the Ollama registry; each model comes with its own license. |
 
 ---

@@ -30,5 +30,5 @@ To try it without installing, use **Tools > Developer Tools > Debug Add-ons > Lo
 - One token belongs to one boxwatchr account. The add-on holds one address and token, so the list entries and moves go to that account. Bayes training is shared by all accounts either way.
 - The server takes 60 reports a minute per token. With a bigger selection the add-on waits a minute and carries on.
 - Messages over 25 MB are refused.
-- The token is sent with every request. Use an `https://` address unless boxwatchr is only reachable on your own network. If your reverse proxy asks for a login, let `/api/report` through without it; the token is its authentication.
-- Permissions: reading messages (to send the raw message), the context menu, notifications, storage for the address and token, and access to any http/https address because you choose the boxwatchr address yourself.
+- Use the dashboard's final HTTPS address, with a certificate Thunderbird trusts. If you have an older HTTP address saved, update it in the add-on's options. If the reverse proxy asks for a login, exclude `/api/report` from that prompt because the report already authenticates with its token.
+- The add-on needs permission to read messages, add context menu entries, show notifications, store the address and token, and connect to the HTTPS address you choose.

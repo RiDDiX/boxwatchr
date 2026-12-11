@@ -1,8 +1,12 @@
 import json
+import smtplib
+import ssl
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
+
+from apprise import Apprise
 
 import support
 from boxwatchr import config, database, notify
@@ -28,8 +32,8 @@ class FakeApprise:
         self.sent = []
         FakeApprise.instances.append(self)
 
-    def add(self, url):
-        self.urls.append(url)
+    def add(self, urls):
+        self.urls.extend(urls)
         return True
 
     def notify(self, title, body):
@@ -104,9 +108,12 @@ class ChannelTests(NotifyTestCase):
             ("pager", {}),
             ("webhook", {}),
             ("webhook", {"url": "http://127.0.0.1:8080/hook"}),
+            ("ntfy", {"server": "http://ntfy.example", "topic": "t"}),
             ("ntfy", {"server": "https://ntfy.sh"}),
             ("telegram", {"bot_token": "x"}),
+            ("telegram", {"bot_token": "123:ABC?verify=no", "chat_id": "123"}),
             ("matrix", {"homeserver": "matrix.org", "room": "#r:matrix.org", "user": "bot"}),
+            ("matrix", {"homeserver": "http://matrix.example", "room": "#r:matrix.example", "token": "test"}),
             ("email", {}),
         ]
         for kind, cfg in cases:
@@ -120,14 +127,14 @@ class ChannelTests(NotifyTestCase):
         self.assertIn("%3Aevent=quarantined", url)
         self.assertEqual(notify._apprise_url("ntfy", {"server": "", "topic": "mail alerts", "token": "tk"}),
                          "ntfys://ntfy.sh/mail%20alerts?token=tk")
-        self.assertEqual(notify._apprise_url("ntfy", {"server": "http://ntfy.lan:8080", "topic": "t"}),
-                         "ntfy://ntfy.lan:8080/t")
+        self.assertEqual(notify._apprise_url("ntfy", {"server": "https://ntfy.lan:8080", "topic": "t"}),
+                         "ntfys://ntfy.lan:8080/t")
         self.assertEqual(notify._apprise_url("telegram", {"bot_token": "123:ABC", "chat_id": "-100"}),
                          "tgram://123:ABC/-100")
         self.assertEqual(notify._apprise_url("matrix", {"homeserver": "https://matrix.org", "room": "#ops:matrix.org", "token": "syt"}),
-                         "matrixs://syt@matrix.org/%23ops%3Amatrix.org")
+                         "matrixs://syt@matrix.org/%23ops%3Amatrix.org?discovery=no")
         self.assertEqual(notify._apprise_url("matrix", {"homeserver": "matrix.lan", "room": "!r:x", "user": "bot", "password": "p@ss"}),
-                         "matrixs://bot:p%40ss@matrix.lan/%21r%3Ax")
+                         "matrixs://bot:p%40ss@matrix.lan/%21r%3Ax?discovery=no")
 
     def test_test_message_records_result(self):
         cid = notify.save_channel(None, "webhook", "Hook", {"url": "https://hooks.example/x"}, [])
@@ -163,10 +170,29 @@ class ChannelTests(NotifyTestCase):
         smtp.assert_called_once_with("smtp.example", 587, timeout=notify.SMTP_TIMEOUT)
         client = smtp.return_value
         client.starttls.assert_called_once()
+        context = client.starttls.call_args.kwargs["context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         client.login.assert_called_once_with("bw", "pw")
         message = client.send_message.call_args[0][0]
         self.assertEqual(message["To"], "me@example.org")
         self.assertEqual(message["From"], "bw@example.org")
+
+    def test_smtp_refuses_legacy_plaintext_and_requires_starttls(self):
+        config.save({"smtp_host": "smtp.example", "smtp_user": "bw", "smtp_password": "pw", "smtp_tls": "none"})
+        with mock.patch.object(notify.smtplib, "SMTP") as smtp, mock.patch.object(notify.smtplib, "SMTP_SSL") as smtp_ssl:
+            with self.assertRaisesRegex(notify.NotifyError, "STARTTLS or SSL"):
+                notify.send_mail("test@example.org", "s", "b")
+            smtp.assert_not_called()
+            smtp_ssl.assert_not_called()
+            config.save({"smtp_tls": "starttls"})
+            client = smtp.return_value
+            client.starttls.side_effect = smtplib.SMTPNotSupportedError("private diagnostic")
+            with self.assertRaisesRegex(notify.NotifyError, "required STARTTLS") as caught:
+                notify.send_mail("test@example.org", "s", "b")
+            self.assertNotIn("private diagnostic", str(caught.exception))
+            client.login.assert_not_called()
+            client.send_message.assert_not_called()
 
     def test_send_mail_needs_settings(self):
         with self.assertRaises(notify.NotifyError):
@@ -185,8 +211,23 @@ class ChannelTests(NotifyTestCase):
         notify.test(cid)
         urls = [url for instance in FakeApprise.instances[-2:] for url in instance.urls]
         self.assertEqual(len(urls), 2)
-        self.assertTrue(urls[0].endswith("&redirect=no"))
-        self.assertEqual(urls[1], "tgram://123:ABC/-100?redirect=no")
+        self.assertTrue(urls[0].endswith("&verify=yes&redirect=no"))
+        self.assertEqual(urls[1], "tgram://123:ABC/-100?verify=yes&redirect=no")
+
+    def test_apprise_enforces_verified_tls_and_pins_matrix(self):
+        sender = Apprise()
+        with mock.patch.object(notify.apprise, "Apprise", return_value=sender), \
+                mock.patch.object(sender, "notify", return_value=True):
+            notify._send("webhook", {"url": "https://hooks.example/path?verify=no&redirect=yes"}, "s", "b")
+            notify._send("matrix", {"homeserver": "https://matrix.example", "room": "#r:matrix.example",
+                                    "user": "bot", "password": "pw"}, "s", "b")
+        webhook, matrix = sender.services
+        for service in (webhook, matrix):
+            self.assertTrue(service.secure)
+            self.assertTrue(service.verify_certificate)
+            self.assertFalse(service.redirects)
+        self.assertEqual(matrix.base_url, "https://matrix.example")
+        self.assertFalse(matrix.discovery)
 
 
 class EventTests(NotifyTestCase):

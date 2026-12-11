@@ -1,8 +1,10 @@
 import base64
 import hashlib
 import io
+import os
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -66,10 +68,11 @@ def rar5(encrypted_file=False, encrypted_headers=False):
 
 class FakeClamd:
     def __init__(self):
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
+        self.directory = tempfile.TemporaryDirectory()
+        self.address = os.path.join(self.directory.name, "clamd.sock")
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.bind(self.address)
         self.sock.listen(5)
-        self.address = self.sock.getsockname()
         self.scanned = []
         threading.Thread(target=self.serve, daemon=True).start()
 
@@ -101,6 +104,7 @@ class FakeClamd:
 
     def close(self):
         self.sock.close()
+        self.directory.cleanup()
 
 
 class SmugglingTests(unittest.TestCase):
@@ -225,27 +229,30 @@ class ClamavTests(unittest.TestCase):
         port = closed.getsockname()[1]
         closed.close()
         self.assertEqual(att.clamav_scan(("127.0.0.1", port), b"x"), "unknown")
+        self.assertEqual(att.clamav_scan(self.clamd.address + ".missing", b"x"), "unknown")
 
     def test_server_from_rspamd_settings(self):
         self.settings(False, "clamav:3310")
         self.assertIsNone(att._clamav_server())
         self.settings(True, "clamav:3310, other:3310")
-        self.assertEqual(att._clamav_server(), ("clamav", 3310))
+        self.assertIsNone(att._clamav_server())
         self.settings(True, "[::1]:3310")
-        self.assertEqual(att._clamav_server(), ("::1", 3310))
+        self.assertIsNone(att._clamav_server())
+        self.settings(True, "/run/clamav/clamd.sock, /run/other.sock")
+        self.assertEqual(att._clamav_server(), "/run/clamav/clamd.sock")
 
     def test_scan_encrypted(self):
-        self.settings(True, "127.0.0.1:%s" % self.clamd.address[1])
+        self.settings(True, self.clamd.address)
         clean = encrypted_zip({"a.txt": b"fine"})
         bad = encrypted_7z({"evil.exe": b"EICAR"})
         self.assertEqual(att.scan_encrypted([("zip", clean)], ["nope", "s3cret"]), "clean")
         self.assertEqual(att.scan_encrypted([("zip", clean), ("7z", bad)], ["s3cret"]), "infected")
         self.assertEqual(att.scan_encrypted([("zip", clean)], ["nope"]), "unknown")
-        self.settings(False, "127.0.0.1:%s" % self.clamd.address[1])
+        self.settings(False, self.clamd.address)
         self.assertEqual(att.scan_encrypted([("zip", clean)], ["s3cret"]), "unknown")
 
     def test_scan_encrypted_limits(self):
-        self.settings(True, "127.0.0.1:%s" % self.clamd.address[1])
+        self.settings(True, self.clamd.address)
         clean = encrypted_zip({"a.txt": b"fine"})
         bad = encrypted_zip({"evil.exe": b"EICAR"})
         self.assertEqual(att.scan_encrypted([("zip", clean)] * att.MAX_ARCHIVES + [("zip", bad)], ["s3cret"]), "clean")
@@ -322,6 +329,20 @@ class HashTests(unittest.TestCase):
         self.vt = FakeResponse(200, {"data": {"attributes": {"last_analysis_stats": {"malicious": 0}}}})
         self.assertEqual(att.hash_verdict("dd"), "unknown")
         self.assertEqual(self.calls.count("www.virustotal.com"), 2)
+
+    def test_api_keys_stay_on_the_lookup_origin(self):
+        redirect = requests.Response()
+        redirect.status_code = 307
+        redirect._content_consumed = True
+        redirect.headers["Location"] = "https://elsewhere.example/api"
+        self.bazaar = self.vt = redirect
+        database.set_config("hash_mb_key", "mbkey")
+        database.set_config("hash_vt_key", "vtkey")
+
+        for lookup in (att._malwarebazaar, att._virustotal):
+            with self.subTest(lookup=lookup.__name__), self.assertRaisesRegex(ValueError, "allowed HTTPS origin"):
+                lookup("abcd")
+        self.assertEqual(self.calls, ["mb-api.abuse.ch", "www.virustotal.com"])
 
     def test_unknown_is_cached_for_a_day_errors_an_hour(self):
         self.assertEqual(att.hash_verdict("ee"), "unknown")
@@ -415,7 +436,7 @@ class EnrichTests(unittest.TestCase):
         clamd = FakeClamd()
         try:
             rspamd_admin.load_settings = lambda: {"antivirus": {"clamav": {"enabled": True,
-                                                                           "servers": "127.0.0.1:%s" % clamd.address[1]}}}
+                                                                           "servers": clamd.address}}}
             mail = build_mail("Kennwort lautet: s3cret", attachment(encrypted_7z({"x.exe": b"EICAR"}), "doc.7z"))
             self.assertEqual(att.enrich({}, mail)["archive_scan_result"], "infected")
         finally:

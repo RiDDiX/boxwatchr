@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from boxwatchr import config, database
+from boxwatchr import config, database, netcheck
 from boxwatchr.detect.common import (MAX_PIXELS, enabled, now_text, parse_time, source_down, source_failed, source_ok,
                                      time_left, warn_once)
 
@@ -307,16 +307,17 @@ def _clamav_server():
     if not clamav.get("enabled"):
         return None
     server = str(clamav.get("servers") or "").split(",")[0].strip()
-    host, _, port = server.rpartition(":")
-    if not host or not port.isdigit():
-        return None
-    return host.strip("[]"), int(port)
+    return server if server.startswith("/") else None
 
 
 def clamav_scan(server, data, timeout=CLAMAV_TIMEOUT):
     """clean, infected or unknown for data, sent to clamd with INSTREAM."""
+    if not isinstance(server, str) or not server.startswith("/"):
+        return "unknown"
     try:
-        with socket.create_connection(server, timeout=timeout) as sock:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(server)
             sock.sendall(b"zINSTREAM\0")
             for start in range(0, len(data), _CHUNK):
                 chunk = data[start:start + _CHUNK]
@@ -399,7 +400,8 @@ def _store_verdict(sha256, verdict, source, detail):
 
 
 def _circl(sha256, timeout=HASH_TIMEOUT):
-    response = requests.get(CIRCL_URL % sha256, timeout=timeout, headers={"Accept": "application/json"})
+    response = netcheck.https_lookup(requests.get, CIRCL_URL % sha256, cross_origin=True, timeout=timeout,
+                                    headers={"Accept": "application/json"})
     if response.status_code == 404:
         return "unknown", ""
     response.raise_for_status()
@@ -411,8 +413,8 @@ def _circl(sha256, timeout=HASH_TIMEOUT):
 
 def _malwarebazaar(sha256, timeout=HASH_TIMEOUT):
     key = _key("hash_mb_key")
-    response = requests.post(MALWAREBAZAAR_URL, data={"query": "get_info", "hash": sha256}, timeout=timeout,
-                             headers={"Auth-Key": key} if key else {})
+    response = netcheck.https_lookup(requests.post, MALWAREBAZAAR_URL, data={"query": "get_info", "hash": sha256},
+                                    timeout=timeout, headers={"Auth-Key": key} if key else {})
     response.raise_for_status()
     data = response.json()
     status = data.get("query_status") if isinstance(data, dict) else None
@@ -421,14 +423,14 @@ def _malwarebazaar(sha256, timeout=HASH_TIMEOUT):
         return "malicious", str(entries[0].get("signature") or "") if isinstance(entries[0], dict) else ""
     if status in ("hash_not_found", "no_results"):
         return "unknown", ""
-    raise ValueError("MalwareBazaar answered %s" % status)
+    raise ValueError("MalwareBazaar returned an unexpected response.")
 
 
 def _virustotal(sha256, timeout=HASH_TIMEOUT):
     key = _key("hash_vt_key")
     if not key:
         return None
-    response = requests.get(VIRUSTOTAL_URL % sha256, timeout=timeout, headers={"x-apikey": key})
+    response = netcheck.https_lookup(requests.get, VIRUSTOTAL_URL % sha256, timeout=timeout, headers={"x-apikey": key})
     if response.status_code == 404:
         return "unknown", ""
     response.raise_for_status()
@@ -457,7 +459,7 @@ def hash_verdict(sha256):
         try:
             result = lookup(sha256, timeout)
         except (requests.RequestException, ValueError, AttributeError, TypeError) as e:
-            warn_once("hash-" + source, "Hash lookup at %s failed: %s", source, e)
+            warn_once("hash-" + source, "Hash lookup at %s failed (%s).", source, type(e).__name__)
             source_failed("hash-" + source)
             failed = True
             continue

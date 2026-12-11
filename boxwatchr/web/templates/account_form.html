@@ -8,89 +8,81 @@
 <div class="alert alert-danger py-2 px-3 small mb-4">{{ error }}</div>
 {% endif %}
 
-<form method="post" action="{{ form_action }}">
+<form method="post" action="{{ form_action }}" class="auth-fields">
 <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
 <input type="hidden" name="account_options" value="1">
+{% if is_new %}<input type="hidden" name="draft" value="{{ draft }}">{% endif %}
 
-    <div class="card mb-4 auth-fields">
+    <div class="card mb-4">
         <div class="card-body">
-            <h2 class="card-subtitle">Connection</h2>
+            <fieldset class="mb-4">
+                <legend class="card-subtitle">How do you sign in to this mailbox?</legend>
+                <div class="account-provider-grid">
+                    {% for p, provider in [('google', providers.google), ('microsoft', providers.microsoft)] + (providers.items() | rejectattr('0', 'in', ['google', 'microsoft']) | list) + [('password', {'label': 'Manual IMAP'})] %}
+                    <label class="account-provider">
+                        <input type="radio" name="connection" value="{{ p }}" class="form-check-input" required
+                            {% if (options.auth_type == 'password' and p == 'password') or (options.auth_type == 'oauth2' and options.oauth_provider == p) %}checked{% endif %}>
+                        <span>
+                            <strong>{{ provider.label }}</strong>
+                            <span class="account-provider-detail">{{ "Server and password" if p == 'password' else "Browser sign-in" }}</span>
+                        </span>
+                    </label>
+                    {% endfor %}
+                </div>
+            </fieldset>
             <div class="row g-3 mb-3">
                 <div class="col-12 col-md-6">
-                    <label class="form-label">Account Name</label>
-                    <input type="text" name="account_name" class="form-control" value="{{ account.get('name', '') }}" placeholder="e.g. Personal, Work">
-                </div>
-            </div>
-            <div class="row g-3 mb-3">
-                <div class="col-12 col-md-6">
-                    <label class="form-label">IMAP Host</label>
-                    <input type="text" name="imap_host" id="imap_host" class="form-control" value="{{ account.get('host', '') }}" required>
-                </div>
-                <div class="col-6 col-md-2">
-                    <label class="form-label">Port</label>
-                    <input type="number" name="imap_port" id="imap_port" class="form-control" value="{{ account.get('port', 993) }}">
-                </div>
-                <div class="col-6 col-md-2">
-                    <label class="form-label">TLS Mode</label>
-                    <select name="tls_mode" id="tls_mode" class="form-select">
-                        {% for mode in tls_modes %}
-                        <option value="{{ mode }}" {% if mode == account.get('tls_mode', 'ssl') %}selected{% endif %}>{{ mode }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-            </div>
-            <div class="row g-3 mb-3">
-                <div class="col-12 col-md-4">
-                    <label class="form-label" for="auth_type">Sign-in</label>
-                    <select name="auth_type" id="auth_type" class="form-select">
-                        {% for t in auth_types %}
-                        <option value="{{ t }}"{% if t == options.auth_type %} selected{% endif %}>{{ "Password" if t == "password" else "OAuth2 (Microsoft 365, Gmail)" }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div class="col-12 col-md-4 oauth-only">
-                    <label class="form-label" for="oauth_provider">OAuth2 provider</label>
-                    <select name="oauth_provider" id="oauth_provider" class="form-select">
-                        <option value="">-</option>
-                        {% for p in providers %}
-                        <option value="{{ p }}"{% if p == options.oauth_provider %} selected{% endif %}>{{ {"microsoft": "Microsoft 365 / Outlook.com", "google": "Google / Gmail"}.get(p, p) }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-            </div>
-            <div class="row g-3 mb-3 oauth-only">
-                <div class="col-12 col-md-6">
-                    <label class="form-label" for="oauth_client_id">OAuth2 client id</label>
-                    <input type="text" name="oauth_client_id" id="oauth_client_id" class="form-control" autocomplete="off" placeholder="{{ 'Leave blank to keep the saved one' if options.oauth_provider else 'From your app registration' }}">
-                </div>
-                <div class="col-12 col-md-6">
-                    <label class="form-label" for="oauth_client_secret">OAuth2 client secret</label>
-                    <input type="password" name="oauth_client_secret" id="oauth_client_secret" class="form-control" autocomplete="new-password" placeholder="Leave blank to keep the saved one">
-                </div>
-                <div class="col-12 form-text mt-1">
-                    Register an app with the redirect URI <code>{{ request.host_url.rstrip('/') }}/oauth2/callback</code>
-                    (Microsoft Entra ID: delegated permission IMAP.AccessAsUser.All and offline_access; Google Cloud: a
-                    web OAuth client with the scope https://mail.google.com/). Without a client id here the one from the
-                    settings is used. Save, then connect the account below.
-                </div>
-            </div>
-            <div class="row g-3 mb-3">
-                <div class="col-12 col-md-6">
-                    <label class="form-label">Username</label>
+                    <label class="form-label" for="imap_username"><span class="oauth-only">Mailbox email address</span><span class="password-only">Username</span></label>
                     <input type="text" name="imap_username" id="imap_username" class="form-control" value="{{ account.get('username', '') }}" autocomplete="username" required>
                 </div>
-                <div class="col-12 col-md-6 password-only">
-                    <label class="form-label">Password</label>
-                    <input type="password" name="imap_password" id="imap_password" class="form-control" autocomplete="new-password" {% if is_new %}required{% else %}placeholder="Leave blank to keep current"{% endif %}>
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="account_name">Account name</label>
+                    <input type="text" name="account_name" id="account_name" class="form-control" value="{{ account.get('name', '') }}" placeholder="e.g. Personal, Work">
                 </div>
             </div>
-            <div class="mb-3">
-                <button type="button" id="test-btn" class="btn btn-sm btn-outline-secondary"{% if account.get('id') %} data-account-id="{{ account.id }}"{% endif %}>Test Credentials</button>
-                <span id="test-status" class="small ms-2"></span>
-            </div>
-            <div class="row g-3">
+            <div class="row g-3 mb-3 password-only">
                 <div class="col-12 col-md-6">
-                    <label class="form-label">Watch Folder</label>
+                    <label class="form-label" for="imap_host">IMAP host</label>
+                    <input type="text" name="imap_host" id="imap_host" class="form-control" value="{{ account.get('host', '') }}">
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label" for="imap_port">Port</label>
+                    <input type="number" name="imap_port" id="imap_port" class="form-control" value="{{ account.get('port', 993) }}" min="1" max="65535">
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label" for="tls_mode">TLS mode</label>
+                    <select name="tls_mode" id="tls_mode" class="form-select">
+                        {% for mode in tls_modes %}
+                        <option value="{{ mode }}" {% if mode == account.get('tls_mode', 'ssl') %}selected{% endif %}>{{ mode | upper }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="imap_password">Password</label>
+                    <input type="password" name="imap_password" id="imap_password" class="form-control" autocomplete="new-password" {% if is_new %}data-required{% else %}placeholder="Leave blank to keep current"{% endif %}>
+                </div>
+            </div>
+            <details class="oauth-only mb-3">
+                <summary>OAuth app registration</summary>
+                <p class="form-text">Use the shared app under <a href="{{ url_for('settings_security') }}#oauth-apps">Settings → Security</a> or enter a registration for this mailbox. Register <code>{{ url_for('oauth2_callback', _external=True) }}</code> as the app's callback URL.</p>
+                <div class="row g-3">
+                    <div class="col-12 col-md-6">
+                        <label class="form-label" for="oauth_client_id">Client ID</label>
+                        <input type="text" name="oauth_client_id" id="oauth_client_id" class="form-control" autocomplete="off">
+                    </div>
+                    <div class="col-12 col-md-6">
+                        <label class="form-label" for="oauth_client_secret">Client secret</label>
+                        <input type="password" name="oauth_client_secret" id="oauth_client_secret" class="form-control" autocomplete="new-password" placeholder="Leave blank to keep the saved one">
+                    </div>
+                </div>
+            </details>
+            <div class="mb-3{% if is_new %} password-only{% endif %}">
+                <button type="button" id="test-btn" class="btn btn-sm btn-outline-secondary"{% if account.get('id') %} data-account-id="{{ account.id }}"{% endif %}>Test Credentials</button>
+                <span id="test-status" class="small ms-2" role="status"></span>
+            </div>
+            <div class="row g-3{% if is_new %} password-only{% endif %}">
+                <div class="col-12 col-md-6">
+                    <label class="form-label" for="imap_folder">Watch Folder</label>
                     <select name="imap_folder" id="imap_folder" class="form-select">
                         {% set current_folder = account.get('folder', 'INBOX') %}
                         {% if folders %}
@@ -101,20 +93,29 @@
                             <option value="{{ current_folder }}" selected>{{ current_folder }}</option>
                         {% endif %}
                     </select>
-                    {% if not folders %}<div class="form-text">Test credentials to load the folder list from the server.</div>{% endif %}
+                    {% if not folders %}<div class="form-text password-only">Test credentials to load the folder list from the server.</div>{% endif %}
                 </div>
                 <div class="col-6 col-md-3">
-                    <label class="form-label">Poll Interval (seconds)</label>
-                    <input type="number" name="poll_interval" class="form-control" value="{{ account.get('poll_interval', 60) }}" min="10" max="3600">
+                    <label class="form-label" for="poll_interval">Poll Interval (seconds)</label>
+                    <input type="number" name="poll_interval" id="poll_interval" class="form-control" value="{{ account.get('poll_interval', 60) }}" min="10" max="3600">
                     <div class="form-text">Used when the server has no IDLE support.</div>
                 </div>
             </div>
         </div>
     </div>
 
+    {% if is_new %}
+    <div class="d-flex gap-2 mb-4">
+        <button type="submit" class="btn btn-primary"><span class="oauth-only">Continue to sign-in</span><span class="password-only">Save account</span></button>
+        <a href="/accounts" class="btn btn-outline-secondary">Cancel</a>
+    </div>
+    <details class="card mb-4" id="processing">
+        <summary class="p-3 fw-semibold">Folders and processing</summary>
+    {% else %}
     <div class="card mb-4" id="processing">
+    {% endif %}
         <div class="card-body">
-            <h2 class="card-subtitle">Folders and processing</h2>
+            {% if not is_new %}<h2 class="card-subtitle">Folders and processing</h2>{% endif %}
             <div class="row g-3">
                 {% for key, label, help in [
                     ("sent_folder", "Sent folder", "Mail you sent: its recipients become trusted contacts and replies to it are recognised."),
@@ -163,7 +164,7 @@
                 </div>
             </div>
         </div>
-    </div>
+    {% if is_new %}</details>{% else %}</div>{% endif %}
 
     {% if not is_new %}
     <div class="card mb-4" id="reporting">
@@ -211,26 +212,29 @@
     </div>
     {% endif %}
 
-    <div class="d-flex gap-2">
+    {% if not is_new %}
+    <div class="d-flex gap-2 flex-wrap">
         <button type="submit" class="btn btn-primary">Save</button>
+        <button type="submit" name="connect" value="1" class="btn btn-outline-primary oauth-only">Save and sign in</button>
         <a href="/accounts" class="btn btn-outline-secondary">Cancel</a>
     </div>
+    {% endif %}
 </form>
 
 {% if not is_new and options.auth_type == "oauth2" %}
 <div class="card my-4" id="sign-in">
     <div class="card-body">
-        <h2 class="card-subtitle">OAuth2 sign-in</h2>
+        <h2 class="card-subtitle">Browser sign-in</h2>
         {% if oauth_connected %}
-        <p class="small mb-3"><span class="badge text-bg-success">connected</span> boxwatchr holds a refresh token for {{ options.oauth_provider }} and signs in with XOAUTH2.</p>
+        <p class="small mb-3"><span class="badge text-bg-success">Connected</span></p>
         {% else %}
-        <p class="small mb-3"><span class="badge text-bg-warning">not connected</span> The watcher can't sign in until you connect the account.</p>
+        <p class="small mb-3">Sign-in is pending. Connect to start watching this mailbox.</p>
         {% endif %}
-        {% if options.oauth_provider %}
+        {% if options.oauth_provider in providers %}
         <form method="post" action="/oauth2/{{ options.oauth_provider }}/start">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="account_id" value="{{ account.id }}">
-            <button type="submit" class="btn btn-outline-primary btn-sm"><i class="bi bi-box-arrow-up-right me-1"></i>{{ "Connect again" if oauth_connected else "Connect" }} with {{ options.oauth_provider }}</button>
+            <button type="submit" class="btn btn-outline-primary btn-sm"><i class="bi bi-box-arrow-up-right me-1" aria-hidden="true"></i>{{ "Connect again" if oauth_connected else "Connect" }} with {{ providers[options.oauth_provider].label }}</button>
         </form>
         {% else %}
         <p class="small text-warning mb-0">Pick the provider above and save first.</p>

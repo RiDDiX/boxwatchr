@@ -3,62 +3,26 @@ set -e
 
 USER_LOCAL_D=/app/config/rspamd/local.d
 
-# rspamd resolves upstream names through unbound, which does not know Docker
-# service names. Replace host names in servers = "host:port" lines of the
-# scanner configs with the address Docker's resolver gives for them.
-# A container that gets a new address needs an rspamd restart to be found.
-resolve_scanner_hosts() {
-    for f in "$1/antivirus.conf" "$1/external_services.conf"; do
-        [ -f "$f" ] || continue
-        name=${f##*/}
-        out=""
-        while IFS= read -r line || [ -n "$line" ]; do
-            val=$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*servers[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')
-            if [ -n "$val" ]; then
-                new=""
-                changed=""
-                set -f
-                for item in $(printf '%s' "$val" | tr ',' ' '); do
-                    host=${item%:*}
-                    port=""
-                    [ "$host" != "$item" ] && port=":${item##*:}"
-                    case "$host" in
-                        *[!0-9.]*)
-                            case "$host" in
-                                \[*|/*) ;;
-                                *)
-                                    ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')
-                                    if [ -n "$ip" ]; then
-                                        item="$ip$port"
-                                        changed=1
-                                    else
-                                        echo "WARNING: cannot resolve scanner host '$host' from $name. Is its container running?" >&2
-                                    fi ;;
-                            esac ;;
-                    esac
-                    new="${new:+$new,}$item"
-                done
-                set +f
-                if [ -n "$changed" ]; then
-                    prefix=${line%%\"*}
-                    rest=${line#*\"}
-                    rest=${rest#*\"}
-                    line="$prefix\"$new\"$rest # $val"
-                fi
-            fi
-            out="$out$line
-"
-        done < "$f"
-        printf '%s' "$out" > "$f"
+check_scanner_transports() {
+    for module in antivirus external_services; do
+        # Check the effective UCL so a saved legacy file cannot send mail in cleartext.
+        if dump=$(rspamadm --var=LOCAL_CONFDIR="${1%/local.d}" configdump -j "$module" 2>/dev/null) &&
+            printf '%s' "$dump" | python3 -c 'import json, sys; from boxwatchr.rspamd_admin import scanner_transport_error; sys.exit(scanner_transport_error(json.load(sys.stdin)))'; then
+            continue
+        fi
+        echo "ERROR: $module needs verified TLS or a supported Unix socket. Check $USER_LOCAL_D/$module.conf." >&2
+        if [ "$1" != /etc/rspamd/local.d ]; then
+            return 1
+        fi
+        printf 'enabled = false;\n' > "$1/$module.conf"
     done
 }
 
 # Fill an rspamd local.d directory. Order matters, later files win:
 #   1. baked defaults from the image
 #   2. generated files the user may override (greylist.conf, classifier-bayes.conf)
-#   3. *.conf and *.inc from /app/config/rspamd/local.d (only when $2 is "user"),
-#      with scanner host names in antivirus.conf/external_services.conf resolved
-#   4. generated files that must win (worker-controller.inc, redis.conf, options.inc)
+#   3. *.conf and *.inc from /app/config/rspamd/local.d (only when $2 is "user")
+#   4. settings that must win (TLS worker listeners, redis.conf, options.inc)
 build_rspamd_local_d() {
     dir=$1
     rm -rf "$dir"
@@ -89,7 +53,7 @@ EOF
             fi
         done
     fi
-    resolve_scanner_hosts "$dir"
+    cp /usr/share/boxwatchr/rspamd-local.d/worker-*.inc "$dir"/
 
     case "$RSPAMD_UI_EXPOSE" in
         true|TRUE|True|1|yes) bind="*:11334" ;;
@@ -102,7 +66,10 @@ EOF
 # Do not edit it manually. Set RSPAMD_PASSWORD and RSPAMD_UI_EXPOSE in the .env file instead.
 password = "$hash";
 enable_password = "$hash";
-bind_socket = "$bind";
+bind_socket = "$bind ssl";
+ssl_cert = "/run/boxwatchr/rspamd-cert.pem";
+ssl_key = "/run/boxwatchr/rspamd-key.pem";
+secure_ip = [];
 allow_file_and_shm_inputs = false;
 EOF
 
@@ -116,6 +83,8 @@ dns {
 }
 map_watch_interval = 60s;
 EOF
+
+    check_scanner_transports "$dir"
 }
 
 # supervisord starts rspamd through here so every (re)start picks up the
@@ -140,6 +109,29 @@ if [ "$1" = "rspamd-configtest" ]; then
     status=0
     rspamadm --var=LOCAL_CONFDIR="$tmp" configtest || status=$?
     exit "$status"
+fi
+
+if [ "$1" = "local-certificate" ]; then
+    dir=$2
+    mkdir -p "$dir"
+    if [ ! -e "$dir/cert.pem" ] && [ ! -e "$dir/key.pem" ]; then
+        umask 077
+        tmp=$(mktemp -d "$dir/.tls.XXXXXX")
+        trap 'rm -rf "$tmp"' EXIT
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+            -days 365 -subj '/CN=localhost' \
+            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1' \
+            -addext 'basicConstraints=critical,CA:FALSE' \
+            -addext 'extendedKeyUsage=serverAuth' \
+            -keyout "$tmp/key.pem" -out "$tmp/cert.pem"
+        chmod 0644 "$tmp/cert.pem"
+        mv "$tmp/key.pem" "$tmp/cert.pem" "$dir/"
+    fi
+    if [ ! -s "$dir/key.pem" ] || [ ! -s "$dir/cert.pem" ]; then
+        echo "ERROR: Missing local TLS certificate or key in $dir." >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 PUID=${PUID:-1000}
@@ -191,6 +183,7 @@ if [ -z "$user" ]; then
         echo "ERROR: could not create a user with PUID $PUID."
         exit 1
     fi
+    user=boxwatchr
 else
     echo "INFO: PUID $PUID already exists as user '$user', running boxwatchr as that user."
     # The supervisor socket is group-owned by PGID, so the user needs that group.
@@ -213,6 +206,22 @@ chmod 0755 /app/config/rspamd/maps
 if [ "$(stat -c %U /app/data/redis)" != "redis" ]; then
     chown -R -h redis:redis /app/data/redis
 fi
+
+if [ -z "$WEB_TLS_CERT" ] && [ -z "$WEB_TLS_KEY" ]; then
+    runuser -u "$user" -- "$0" local-certificate /app/data/web-tls
+    echo "INFO: dashboard TLS certificate: /app/data/web-tls/cert.pem"
+    runuser -u "$user" -- openssl x509 -in /app/data/web-tls/cert.pem -noout -fingerprint -sha256
+elif [ -z "$WEB_TLS_CERT" ] || [ -z "$WEB_TLS_KEY" ]; then
+    echo "ERROR: Set WEB_TLS_CERT and WEB_TLS_KEY together." >&2
+    exit 1
+fi
+
+runuser -u "$user" -- "$0" local-certificate /app/data/rspamd-tls
+install -d -m 0755 /run/boxwatchr
+runuser -u "$user" -- cat /app/data/rspamd-tls/cert.pem > /run/boxwatchr/rspamd-cert.pem
+(umask 077; runuser -u "$user" -- cat /app/data/rspamd-tls/key.pem > /run/boxwatchr/rspamd-key.pem)
+chgrp _rspamd /run/boxwatchr/rspamd-key.pem
+chmod 0640 /run/boxwatchr/rspamd-key.pem
 
 # A backup restore cannot write /app/data/redis, so it leaves the redis dump
 # in /app/data/restore. Swap it in before redis starts. The staging directory

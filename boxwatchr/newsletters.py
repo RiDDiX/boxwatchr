@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import requests
 
-from boxwatchr import __version__, audit, blocklists, config, database, imap, notify, rules
+from boxwatchr import __version__, audit, blocklists, config, database, imap, netcheck, notify, rules
 from boxwatchr.logger import get_logger
 
 logger = get_logger("boxwatchr.newsletters")
@@ -59,11 +59,12 @@ def classify(headers):
     for target in re.findall(r"<([^>]+)>", h.get("list-unsubscribe", "")):
         target = target.strip()
         scheme = target.split(":", 1)[0].lower()
-        if scheme in ("http", "https") and (not unsubscribe_http or unsubscribe_http.startswith("http:")):
+        if scheme in ("http", "https") and (not unsubscribe_http or unsubscribe_http.lower().startswith("http:")):
             unsubscribe_http = target
         elif scheme == "mailto" and not unsubscribe_mailto:
             unsubscribe_mailto = target
-    one_click = bool(unsubscribe_http) and ONE_CLICK_VALUE.lower() in h.get("list-unsubscribe-post", "").lower()
+    one_click = (unsubscribe_http.lower().startswith("https://")
+                 and ONE_CLICK_VALUE.lower() in h.get("list-unsubscribe-post", "").lower())
 
     precedence = h.get("precedence", "").strip().lower()
     is_newsletter = bool(
@@ -168,9 +169,12 @@ def one_click(url):
         try:
             response = requests.post(url, data=ONE_CLICK_VALUE, headers=headers, timeout=TIMEOUT, allow_redirects=False)
         except requests.RequestException as e:
-            return str(e) or e.__class__.__name__
+            return netcheck.request_error(e)
         if response.is_redirect:
-            url = urljoin(url, response.headers.get("Location", ""))
+            try:
+                url = urljoin(url, response.headers["Location"])
+            except ValueError:
+                return "The unsubscribe server returned an invalid redirect."
             continue
         if 200 <= response.status_code < 300:
             return None
@@ -190,7 +194,7 @@ def _mailto(target):
     params = {k.lower(): v for k, v in parse_qsl(parts.query)}
     addresses = getaddresses([to])
     if "\n" in to or "\r" in to or len(addresses) != 1 or "@" not in addresses[0][1] or "," in to or ";" in to:
-        raise notify.NotifyError("the unsubscribe address %r is not usable" % to)
+        raise notify.NotifyError("The unsubscribe address is invalid.")
     notify.send_mail(addresses[0][1], _one_line(params.get("subject")) or "unsubscribe",
                      params.get("body") or "unsubscribe")
 
@@ -206,7 +210,7 @@ def unsubscribe(account_id, list_id, sender):
         try:
             error = one_click(row["unsubscribe_http"])
         except Exception as e:
-            error = str(e) or e.__class__.__name__
+            error = "The one-click unsubscribe request failed (%s)." % type(e).__name__
         if error is None:
             _set_status(account_id, list_id, sender, "unsubscribed")
             logger.info("Unsubscribed from %s (%s) with one click", sender, list_id or "no list id")
@@ -215,8 +219,10 @@ def unsubscribe(account_id, list_id, sender):
     if row["unsubscribe_mailto"]:
         try:
             _mailto(row["unsubscribe_mailto"])
+        except notify.NotifyError as e:
+            error = str(e)
         except Exception as e:
-            error = str(e) or e.__class__.__name__
+            error = "The unsubscribe email could not be sent (%s)." % type(e).__name__
         else:
             _set_status(account_id, list_id, sender, "requested")
             logger.info("Sent an unsubscribe mail for %s (%s)", sender, list_id or "no list id")

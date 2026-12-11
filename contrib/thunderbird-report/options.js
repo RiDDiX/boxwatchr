@@ -19,8 +19,8 @@ form.addEventListener("submit", async (event) => {
     status.textContent = "Not a valid address.";
     return;
   }
-  if (address.protocol !== "https:" && address.protocol !== "http:") {
-    status.textContent = "The address must start with https:// or http://.";
+  if (address.protocol !== "https:" || address.username || address.password) {
+    status.textContent = "Enter an HTTPS dashboard address.";
     return;
   }
   const base = (address.origin + address.pathname).replace(/\/+$/, "");

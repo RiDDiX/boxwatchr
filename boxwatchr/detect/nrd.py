@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from boxwatchr import database
+from boxwatchr import database, netcheck
 from boxwatchr.detect.common import (TIME_FORMAT, days_since, enabled, now_text, parse_time, registrable,
                                      source_down, source_failed, source_ok, time_left, warn_once)
 
@@ -60,10 +60,11 @@ def registration_date(data):
 
 def _fetch(domain):
     try:
-        response = requests.get(RDAP_URL % domain, timeout=time_left(TIMEOUT),
-                                headers={"Accept": "application/rdap+json, application/json"})
-    except requests.RequestException as e:
-        warn_once("rdap", "RDAP lookup failed: %s", e)
+        response = netcheck.https_lookup(requests.get, RDAP_URL % domain, cross_origin=True, timeout=time_left(TIMEOUT),
+                                         headers={"Accept": "application/rdap+json, application/json"})
+    except (requests.RequestException, ValueError) as e:
+        error = netcheck.request_error(e) if isinstance(e, requests.RequestException) else str(e)
+        warn_once("rdap", "RDAP lookup failed: %s", error)
         source_failed("rdap")
         return "", "unreachable"
     source_ok("rdap")

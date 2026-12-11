@@ -327,7 +327,68 @@
 
 /* ---------------- Account form ---------------- */
 
-.auth-fields:has(#auth_type option[value="password"]:checked) .oauth-only,
-.auth-fields:has(#auth_type option[value="oauth2"]:checked) .password-only {
+.auth-fields:has(input[name="connection"][value="password"]:checked) .oauth-only,
+.auth-fields:not(:has(input[name="connection"][value="password"]:checked)) .password-only {
     display: none;
+}
+
+.account-provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 0.75rem;
+}
+
+.account-provider {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.65rem;
+    padding: 0.9rem;
+    border: 1px solid var(--bw-border-strong);
+    border-radius: 0.7rem;
+    background-color: var(--bw-surface-2);
+    cursor: pointer;
+}
+
+.account-provider > input {
+    flex-shrink: 0;
+}
+
+.account-provider:has(input:checked) {
+    background-color: var(--bw-surface-3);
+    background-color: color-mix(in srgb, var(--bw-accent) 14%, var(--bw-surface));
+    border-color: var(--bw-accent);
+}
+
+@media (prefers-reduced-transparency: no-preference) {
+    .account-provider:where(:not(:has(input:checked))) {
+        background-color: color-mix(in srgb, var(--bw-surface-2) 85%, transparent);
+        -webkit-backdrop-filter: blur(10px);
+        backdrop-filter: blur(10px);
+    }
+}
+
+.account-provider:focus-within {
+    outline: 2px solid var(--bw-accent);
+    outline-offset: 3px;
+}
+
+.account-provider-detail {
+    display: block;
+    color: var(--bw-text-muted);
+    font-size: 0.85rem;
+}
+
+@media (max-width: 575.98px) {
+    .account-provider-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .account-provider {
+        padding: 0.65rem;
+        overflow-wrap: anywhere;
+    }
+
+    .account-provider:last-child:nth-child(odd) {
+        grid-column: 1 / -1;
+    }
 }
