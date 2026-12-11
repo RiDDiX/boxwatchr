@@ -65,6 +65,7 @@
             <details class="oauth-only mb-3">
                 <summary>OAuth app registration</summary>
                 <p class="form-text">Use the shared app under <a href="{{ url_for('settings_security') }}#oauth-apps">Settings → Security</a> or enter a registration for this mailbox. Register <code>{{ url_for('oauth2_callback', _external=True) }}</code> as the app's callback URL.</p>
+                {% include "_oauth_registration_links.html" %}
                 <div class="row g-3">
                     <div class="col-12 col-md-6">
                         <label class="form-label" for="oauth_client_id">Client ID</label>

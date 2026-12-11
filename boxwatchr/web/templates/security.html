@@ -122,6 +122,7 @@
     <div class="card-body">
         <h2 class="card-subtitle">OAuth2 apps for IMAP accounts</h2>
         <p class="small text-secondary">Used by accounts that sign in with OAuth2 and leave the client id on their own form blank. Redirect URI to register: <code>{{ oauth_redirect_uri }}</code></p>
+        {% include "_oauth_registration_links.html" %}
         <form method="post" action="/settings/security/oauth" class="row g-3">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
             {% for provider, registration in oauth_apps.items() %}

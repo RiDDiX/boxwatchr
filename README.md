@@ -315,19 +315,19 @@ The redirect URI is `https://<your dashboard>/oauth2/callback`. The account form
 
 **Microsoft 365 and Outlook.com:**
 
-1. In the Azure portal, **Microsoft Entra ID > App registrations > New registration**. Supported account types: "Accounts in any organizational directory" for Microsoft 365, with "and personal Microsoft accounts" to include Outlook.com addresses. boxwatchr signs in through the `common` endpoint by default; for an app limited to a single tenant (`AADSTS50194` otherwise), set **Microsoft tenant** under **Settings > Security** to your tenant id or domain (or `organizations`, `consumers`).
+1. Open [Microsoft Entra app registrations](https://aka.ms/AppRegistrations) and select **New registration**. Supported account types: "Accounts in any organizational directory" for Microsoft 365, with "and personal Microsoft accounts" to include Outlook.com addresses. boxwatchr signs in through the `common` endpoint by default; for an app limited to a single tenant (`AADSTS50194` otherwise), set **Microsoft tenant** under **Settings > Security** to your tenant id or domain (or `organizations`, `consumers`).
 2. Redirect URI: platform **Web**, the URI above.
 3. **API permissions > Add a permission**: the delegated permissions `IMAP.AccessAsUser.All` and `offline_access`. Grant admin consent if your tenant asks for it.
-4. **Certificates & secrets > New client secret**. Copy the secret's value (not its ID) and the app's **Application (client) ID**.
+4. Open **Certificates & secrets > Client secrets > New client secret**. Copy the secret's **Value** and the app's **Application (client) ID**.
 5. IMAP has to be enabled for the mailbox (Exchange admin center, mailbox, **Manage email apps**).
 
 boxwatchr asks for the scope `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`.
 
 **Google / Gmail:**
 
-1. In the Google Cloud console, create a project, then **APIs & Services > OAuth consent screen**. User type **Internal** for a Google Workspace domain, otherwise **External**. Add the scope `https://mail.google.com/`.
-2. With **External** and publishing status **Testing**, add your Gmail address as a test user. Google lets refresh tokens of apps in Testing expire after 7 days, so after that you have to connect again; publishing the app (unverified is fine for your own account) avoids it.
-3. **Credentials > Create credentials > OAuth client ID**, type **Web application**, with the redirect URI above as an **Authorized redirect URI**. Copy the client ID and secret.
+1. In the Google Cloud console, create a project and configure the consent screen under **Google Auth Platform > Branding**. Set **Audience** to **Internal** for a Google Workspace domain, otherwise **External**. Add the scope `https://mail.google.com/` under **Data Access**.
+2. With **External** and publishing status **Testing**, add your Gmail address under **Audience > Test users**. Google lets refresh tokens of apps in Testing expire after 7 days, so after that you have to connect again; publishing the app (unverified is fine for your own account) avoids it.
+3. Open [Google Auth Platform > Clients](https://console.cloud.google.com/auth/clients), choose **Create client**, select **Web application**, and add the redirect URI above under **Authorized redirect URIs**. Copy the client ID and secret.
 
 boxwatchr asks for `https://mail.google.com/` with offline access, so Google returns a refresh token on every consent.
 
