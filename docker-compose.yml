@@ -1,6 +1,13 @@
 services:
   boxwatchr:
     image: ghcr.io/riddix/boxwatchr:latest
+    # Codex or Claude Code for the LLM step: build the image with the
+    # command-line tools in it (see README, "Second opinion from an LLM").
+    # build:
+    #   context: .
+    #   args:
+    #     LLM_CLIS: "codex claude"
+    # pull_policy: build
     container_name: boxwatchr
     restart: unless-stopped
     # Past supervisord's 30 s stop, so a slow flush is not killed.
@@ -19,6 +26,9 @@ services:
     env_file:
       - path: ./config/.env
         required: false
+    # Claude Code sign-in from `claude setup-token`, instead of the terminal sign-in.
+    # environment:
+    #   CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN}
 
   # Optional scanners, started only with: docker compose --profile av up -d
   # Turn them on afterwards on the rspamd page ("Antivirus and content

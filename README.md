@@ -489,7 +489,7 @@ boxwatchr works these out for every message before the rules run, stores them wi
 | `backscatter` | yes/no | A bounce for a Message-ID you never sent | a scanned Sent folder | no |
 | `thread_hijack` | yes/no | A "Re:", "AW:", "Fwd:" ... subject without `In-Reply-To`/`References`, or referring only to mail this account never sent or got | a scanned Sent folder (only the first case works without it) | no |
 | `ocr_text_hit` | text | Text read from the images of an image-only mail, when it contains a keyword of the sextortion or advance-fee presets | `ocr_enabled` and an image built with OCR | empty |
-| `llm_verdict` | text | `spam`, `ham` or `unsure` from a local model | `llm_enabled`, `llm_url`, `llm_model` | empty |
+| `llm_verdict` | text | `spam`, `ham` or `unsure` from a language model | `llm_enabled`, `llm_provider`, `llm_url`, `llm_model` | empty |
 | `llm_reason` | text | The model's one-sentence reason | the same | empty |
 
 Lookalikes compare a skeleton of both names (Cyrillic and Greek letters that look Latin, digits that pass for letters, `rn` for `m`) and allow a similarity of 85% or two edits on the registrable domain. An exact match is never a lookalike, nor is the same name under another TLD (`posteo.de` and `posteo.net`) or a sender at a big mailbox provider (gmail.com, googlemail.com, outlook.com, hotmail.com, live.com, yahoo.com, icloud.com, me.com, mail.com, gmx.de, gmx.net, web.de, t-online.de, posteo.de, posteo.net, proton.me, protonmail.com, aol.com, fastmail.com, zoho.com, yandex.com).
@@ -504,9 +504,9 @@ Checks that ask a service on the internet skip it for 30 minutes after 3 failure
 | Sending country and network | `geo_enabled` | A DNS TXT query for the sending IP (`<reversed IP>.origin.asn.cymru.com`) to Team Cymru, through the container's resolver. Cached a day. |
 | Attachment hash lookups | `hash_lookup_enabled` | The SHA-256 of up to 10 attachments per message, never the files: CIRCL hashlookup (known good files), MalwareBazaar, and VirusTotal when you set its key. Verdicts are kept 7 days, unknown ones a day. |
 | Text in images (OCR) | `ocr_enabled` | Nothing; tesseract runs in the container. Needs an image built with `WITH_OCR=true`, see [OCR and a local LLM](#ocr-and-a-local-llm). |
-| Second opinion from a local LLM | `llm_enabled` | From, Reply-To, To, Subject, Date and the first 2000 characters of the text, to the **LLM URL** you enter (an Ollama server). |
+| Second opinion from an LLM | `llm_enabled` | From, Reply-To, To, Subject, Date and the first 2000 characters of the text, to the **LLM URL** you enter (an Ollama server), or to OpenAI or Anthropic with the Codex or Claude Code provider. |
 
-Under **Lookups and models** are the **LLM URL** (an Ollama server, `https://ollama-tls:11443` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)** (`hash_mb_key`; MalwareBazaar may refuse lookups without one, and the abuse.ch blocklist feeds use it when they have no key of their own). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
+Under **Lookups and models** are the **LLM provider** (Ollama, Codex or Claude Code, see [OCR and a local LLM](#ocr-and-a-local-llm)), the **LLM URL** (an Ollama server, `https://ollama-tls:11443` for the compose service) and **LLM model**, and the optional **VirusTotal API key** (`hash_vt_key`, a file needs 3 engines to count as malicious; zero detections is never "clean") and **abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)** (`hash_mb_key`; MalwareBazaar may refuse lookups without one, and the abuse.ch blocklist feeds use it when they have no key of their own). Both keys are stored encrypted and never shown again. Every outside lookup has a timeout and gives the neutral value when it fails; a failing source is logged at most once an hour.
 
 ---
 
@@ -983,6 +983,8 @@ The response should include `CLAM_VIRUS` with `Eicar-Test-Signature` under `symb
 
 Every move a rule, a report or a campaign makes is recorded with the folder the message came from. The **Quarantine** page lists that mail: filter by account, folder, sender or subject, minimum score and status (**Held** or **Released**), and open a message for a safe preview. The preview is the message's text and a cleaned copy of its HTML in a sandboxed frame: no scripts, no remote images, no fonts, nothing loads from anywhere.
 
+The same preview is on every message's detail page and in the drawer of the email list. boxwatchr does not store message bodies: the preview is fetched live from the mailbox, from the quarantine folder, the folder of the last move or the folder the message arrived in. A message stored before boxwatchr recorded the folder's UIDVALIDITY and without a Message-ID is found only when sender, subject and date match exactly one message. Once the message is gone from the server, or its account is disabled or cannot sign in, the preview says so. Messages larger than 10 MiB are not previewed.
+
 Per message, or for a selection with **With selected...**:
 
 - **Release** moves the message back to the folder it came from. It gets a `release` history entry, so the watcher doesn't run the rules on it again.
@@ -1163,7 +1165,22 @@ docker compose --profile llm up -d
 docker compose exec ollama ollama pull llama3.2:3b
 ```
 
-Then under **Settings > Processing** enter the **LLM URL** `https://ollama-tls:11443` and the **LLM model** (`llama3.2:3b`), and switch on **Second opinion from a local LLM**. The model gets From, Reply-To, To, Subject, Date and the first 2000 characters of the text and has 20 seconds to answer with JSON; anything else counts as no answer. The Compose proxy presents a certificate trusted only for `ollama-tls`; Ollama itself listens on loopback inside the proxy’s network namespace. The endpoint is available on the Compose network with TLS. Set `LLM_CA_BUNDLE` to an in-container CA PEM for a different Ollama server using a private CA. Small models need 4 to 8 GB of RAM and are slow without a GPU, and every message waits for the answer, so try it in [shadow mode](#shadow-mode-and-move-limits) before a rule acts on it. Any other Ollama server works too; the URL is yours, so private addresses are allowed here.
+Then under **Settings > Processing** select **Ollama** as **LLM provider**, enter the **LLM URL** `https://ollama-tls:11443` and the **LLM model** (`llama3.2:3b`), and switch on **Second opinion from an LLM**. The model gets From, Reply-To, To, Subject, Date and the first 2000 characters of the text and has 20 seconds to answer with JSON; anything else counts as no answer. The Compose proxy presents a certificate trusted only for `ollama-tls`; Ollama itself listens on loopback inside the proxy’s network namespace. The endpoint is available on the Compose network with TLS. Set `LLM_CA_BUNDLE` to an in-container CA PEM for a different Ollama server using a private CA. Small models need 4 to 8 GB of RAM and are slow without a GPU, and every message waits for the answer, so try it in [shadow mode](#shadow-mode-and-move-limits) before a rule acts on it. Any other Ollama server works too; the URL is yours, so private addresses are allowed here.
+
+**Codex or Claude Code.** Instead of Ollama, the LLM step can use your own ChatGPT subscription through the official Codex command-line tool, or your own Claude subscription through the official Claude Code command-line tool. No API key is involved: boxwatchr runs the unmodified tool in the container, and the tool does the sign-in itself and keeps its credentials in `/app/data/codex` or `/app/data/claude`. boxwatchr never reads, copies or sends them. The tools add a few hundred MB each, so the published image leaves them out; build your own:
+
+```
+docker build --build-arg LLM_CLIS="codex claude" -t boxwatchr:llm .
+```
+
+`LLM_CLIS=codex` or `LLM_CLIS=claude` installs only one of them; `CODEX_VERSION` and `CLAUDE_VERSION` pin their versions, and the build checks each download against the sha256 in `CODEX_SHA256_AMD64`/`_ARM64` and `CLAUDE_SHA256_AMD64`/`_ARM64`, so a different version needs its hashes passed too. The `docker-compose.yml` has the matching `build:` lines commented out. Then under **Settings > Processing** select **Codex** or **Claude Code** as **LLM provider**, leave **LLM model** empty for the tool's default model, save, and sign in under **LLM sign-in**:
+
+- Codex: **Sign in with ChatGPT** shows a link and a one-time code. Open the link in any browser, sign in and enter the code; the page notices when the sign-in is done. **Sign out** removes it again.
+- Claude Code: run the command the page shows in a terminal on the Docker host, for example `docker exec -it -u 1000:1000 -e HOME=/app/data/claude -e CLAUDE_CONFIG_DIR=/app/data/claude boxwatchr claude auth login`, and follow its link. Or run `claude setup-token` on any computer and set the token as `CLAUDE_CODE_OAUTH_TOKEN` in `config/.env` or in the `environment:` of the compose file.
+
+**Test the saved provider** sends a short made-up order mail and shows the verdict or the error. Each mail starts the tool once, with a limit of 60 seconds, in an empty temporary directory, and the answer has to match a JSON schema. Claude Code runs without built-in tools, MCP servers, skills, plugins and hooks; the only tool its model gets is the one that returns the answer. Codex has no switch for all of its tools, so boxwatchr turns off by name every feature that gives the model one (shell, file viewing, web search, apps, plugins, browser, sub-agents and others) and runs it in its read-only sandbox; what its model keeps is a JavaScript runner without file or network access, a patch tool that the read-only sandbox blocks, and MCP lookups with no MCP server configured. So neither model gets a way to run commands or read files. The tools handle one message at a time, a few seconds each, so a retro-scan over many messages takes a while and uses your subscription quota for every message; a message that waits more than 60 seconds for its turn gets no verdict. The usage limits of your subscription apply, and the 5-hour and weekly windows are shared with your own use of ChatGPT or Claude. When the tool reports a limit, is not signed in or fails otherwise, the log says so, and after 3 failures in a row the step is paused for 30 minutes. An answer that is not the expected JSON is logged too, but does not pause the step. With these providers, From, Reply-To, To, Subject, Date and the first 2000 characters of each mail's text go to OpenAI or Anthropic under your account. This is meant for your own personal subscription on your own instance.
+
+`llm_verdict` is model output that the sender of a mail can try to influence, so don't make it the only condition of a rule that allows or releases mail.
 
 ---
 
@@ -1222,7 +1239,7 @@ Add, edit, enable, disable, delete and restart account watchers. An account's ed
 | Group | What's there |
 |---|---|
 | **General** | Log level, log retention, email history retention, dry run, check for updates, and whether a new account's first scan is a baseline |
-| **Processing** | Shadow mode for every account, the detection switches, the retro-scan window, the LLM URL and model, the VirusTotal and abuse.ch keys |
+| **Processing** | Shadow mode for every account, the detection switches, the retro-scan window, the LLM provider, URL and model, the Codex and Claude Code sign-in, the VirusTotal and abuse.ch keys |
 | **Protection** | Links to Presets, Lists, Feeds and rspamd |
 | **Notifications** | Channels, digest, SMTP |
 | **Security** | Web password, two-factor login, single sign-on, sessions, API tokens |
@@ -1283,10 +1300,11 @@ These go in `config/.env` and control container-level behavior. Put `BOXWATCHR_B
 | `TRUST_PROXY` | `false` | `true` trusts the nearest proxy's client IP in `X-Forwarded-For` |
 | `IMAP_OAUTH_PROVIDERS` | *(unset)* | Additional trusted IMAP OAuth providers as JSON |
 | `LLM_CA_BUNDLE` | *(unset)* | Optional CA PEM for the Ollama HTTPS client |
+| `CLAUDE_CODE_OAUTH_TOKEN` | *(unset)* | Optional Claude Code sign-in from `claude setup-token`; handed only to the `claude` tool |
 | `ALLOW_LOCAL_IMAP` | `false` | `true` allows loopback and link-local IMAP hosts in Test Credentials and the account forms |
 | `DNS_FORWARDERS` | *(unset)* | Comma-separated IPv4 resolvers (optional `@port`) the built-in resolver forwards every query to, instead of resolving on its own |
 
-One build argument, not read from `.env`: `WITH_OCR=true` adds tesseract to an image you build yourself (see [OCR and a local LLM](#ocr-and-a-local-llm)). The two compose profiles are `av` (ClamAV, olefy) and `llm` (Ollama).
+Two build arguments, not read from `.env`: `WITH_OCR=true` adds tesseract and `LLM_CLIS="codex claude"` the Codex and Claude Code command-line tools to an image you build yourself (see [OCR and a local LLM](#ocr-and-a-local-llm)). The two compose profiles are `av` (ClamAV, olefy) and `llm` (Ollama).
 
 ---
 
@@ -1457,11 +1475,11 @@ Other things worth knowing:
 - The rspamd controller (which can retrain Bayes and change settings) only listens inside the container unless you set `RSPAMD_UI_EXPOSE=true`.
 - API tokens are stored as SHA-256 hashes with only their last four characters in clear, and have a scope (`report`, `read` or `admin`). A `report` token can only report messages for its own account, at most 60 a minute. Requests with a token take no session cookie, so they need no CSRF token.
 - The OAuth2 and OIDC callbacks trust nothing but a single-use state value that expires after 10 minutes, and use PKCE.
-- The quarantine preview shows mail in a sandboxed frame with its own Content-Security-Policy: no scripts, no remote images, no fonts.
+- The message preview (quarantine, detail page and drawer) shows mail in a sandboxed frame with its own Content-Security-Policy: no scripts, no remote images, no fonts, no forms. Inline styles keep only an allowlist of font, text, color, spacing, border, size and display properties and no positioning, so a message cannot draw over the page.
 - URLs you or a message hand to boxwatchr (feeds, webhooks, ntfy, Matrix, CardDAV, unsubscribe links) are refused when they point at the container itself, a loopback or a link-local address. Feeds and unsubscribe links are checked again on every redirect. The LLM URL is the exception: it usually is a container next door.
 - The dashboard sends a strict Content-Security-Policy and the usual security headers. Bootstrap, the icons and Chart.js are bundled in the image; no page loads anything from a CDN.
 - The update check asks the GitHub Releases API of this fork (`RiDDiX/boxwatchr`) for the latest version, at most once an hour, in the background. It never holds up a page, and you can turn it off under Settings > General.
-- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for updates is on, the boxwatchr and rspamd release lookups on GitHub. Only when you turn them on: rdap.org (sender domains), Team Cymru's DNS (sending IPs), CIRCL hashlookup, MalwareBazaar and VirusTotal (attachment hashes), your Ollama server (headers and text), your notification channels and SMTP server, the OAuth2 providers of your accounts, your OIDC provider, your CardDAV server, and the unsubscribe links and addresses of newsletters you unsubscribe from. [DISCLOSURES.md](DISCLOSURES.md) lists them with what they receive.
+- Outbound connections: your IMAP servers, DNS lookups by the internal resolver (rspamd's DNS blocklists), the blocklist feeds you have enabled, the scanners you set up on the rspamd page (VirusTotal and MetaDefender receive hashes of attachments), and, while Check for updates is on, the boxwatchr and rspamd release lookups on GitHub. Only when you turn them on: rdap.org (sender domains), Team Cymru's DNS (sending IPs), CIRCL hashlookup, MalwareBazaar and VirusTotal (attachment hashes), your Ollama server, or OpenAI or Anthropic through the Codex or Claude Code tool (headers and text), your notification channels and SMTP server, the OAuth2 providers of your accounts, your OIDC provider, your CardDAV server, and the unsubscribe links and addresses of newsletters you unsubscribe from. [DISCLOSURES.md](DISCLOSURES.md) lists them with what they receive.
 
 boxwatchr uses verified HTTPS for rspamd scanning, training and controller requests. Local ClamAV and olefy traffic uses Unix sockets. Sessions use Secure, HttpOnly and SameSite=Lax cookies so provider callbacks can return to the dashboard with their session.
 

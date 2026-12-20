@@ -1,10 +1,16 @@
+import atexit
 import importlib.metadata
 import os
 import platform
 import re
+import shutil
 import sqlite3
-from flask import abort, flash, redirect, render_template, request, url_for
+import subprocess
+import threading
+import time
+from flask import abort, flash, jsonify, redirect, render_template, request, url_for
 from boxwatchr import blocklists, config, database, netcheck, spam
+from boxwatchr.detect import common, llm
 from boxwatchr.database import bulk_set_config, get_config
 from boxwatchr.web.app import app, _require_auth, _require_csrf, _days, _LEVELS, APP_VERSION, logger
 
@@ -32,9 +38,11 @@ PROCESSING_FLAGS = (
     ("hash_lookup_enabled", "Attachment hash lookups",
      "Sends the SHA-256 of attachments (never the files) to CIRCL hashlookup and MalwareBazaar."),
     ("ocr_enabled", "Text in images (OCR)", "Needs an image built with WITH_OCR=true."),
-    ("llm_enabled", "Second opinion from a local LLM", "Sends subject and body text to the URL below."),
+    ("llm_enabled", "Second opinion from an LLM",
+     "Sends the main headers and the first 2000 characters of the text to the provider below: "
+     "your Ollama URL, OpenAI (Codex) or Anthropic (Claude Code)."),
 )
-_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,100}$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
 # Optional API keys for the attachment hash lookups: (config key, label).
 LOOKUP_KEYS = (("hash_vt_key", "VirusTotal API key"), ("hash_mb_key", "abuse.ch Auth-Key (MalwareBazaar, URLhaus, ThreatFox)"))
 
@@ -56,11 +64,18 @@ def _general_context():
 
 
 def _processing_context():
+    claude_home = os.path.join(config.DATA_DIR, "claude")
     return {
         "flags": [(key, label, hint, config.enabled(key)) for key, label, hint in PROCESSING_FLAGS],
         "retro_scan_days": config.get("retro_scan_days"),
+        "llm_provider": config.get("llm_provider"),
+        "llm_providers": [(key, llm.NAMES[key]) for key in llm.PROVIDERS],
         "llm_url": config.get("llm_url"),
         "llm_model": config.get("llm_model"),
+        "codex_status": llm.cli_status("codex"),
+        "claude_status": llm.cli_status("claude"),
+        "claude_login": "docker exec -it -u %s:%s -e HOME=%s -e CLAUDE_CONFIG_DIR=%s boxwatchr claude auth login" % (
+            os.getuid(), os.getgid(), claude_home, claude_home),
         "lookup_keys": [(key, label, bool(get_config(key, ""))) for key, label in LOOKUP_KEYS],
     }
 
@@ -179,16 +194,20 @@ def settings_processing_save():
     except ValueError:
         errors.append("Retro-scan days must be a number from 0 to 365.")
         retro_days = 7
+    llm_provider = form.get("llm_provider", "ollama")
+    if llm_provider not in llm.PROVIDERS:
+        errors.append("Select Ollama, Codex or Claude Code as the LLM provider.")
     llm_url = form.get("llm_url", "").strip()
-    if llm_url:
+    if llm_url and llm_provider == "ollama":
         try:
             netcheck.require_https(llm_url, userinfo=True)
         except ValueError as e:
             errors.append(str(e))
     llm_model = form.get("llm_model", "").strip()
     if llm_model and not _MODEL_RE.match(llm_model):
-        errors.append("The model name may only contain letters, digits and . _ : / -")
-    if form.get("llm_enabled") == "1" and not (llm_url and llm_model):
+        errors.append("The model name must start with a letter or digit and may only contain letters, digits and . _ : / -")
+    # Codex and Claude Code use their own default model when none is set.
+    if form.get("llm_enabled") == "1" and llm_provider == "ollama" and not (llm_url and llm_model):
         errors.append("The LLM needs a URL and a model.")
     if errors:
         for error in errors:
@@ -196,7 +215,8 @@ def settings_processing_save():
         return settings_page("processing", "settings_processing.html", **_processing_context()), 400
 
     values = {key: "true" if form.get(key) == "1" else "false" for key, _label, _hint in PROCESSING_FLAGS}
-    values.update({"retro_scan_days": str(retro_days), "llm_url": llm_url, "llm_model": llm_model})
+    values.update({"retro_scan_days": str(retro_days), "llm_provider": llm_provider, "llm_url": llm_url,
+                   "llm_model": llm_model})
     values.update({key: form.get(key, "").strip() for key, _label in LOOKUP_KEYS})
     previous_abuse_key = config.get("hash_mb_key")
     config.save(values)
@@ -210,3 +230,130 @@ def settings_processing_save():
     logger.info("Processing settings saved")
     flash("Settings saved.", "success")
     return redirect(url_for("settings_group", group="processing"))
+
+
+# The one pending Codex device sign-in, in memory only: a restart ends it.
+_codex_login = {}
+_codex_lock = threading.Lock()
+CODEX_LOGIN_SECONDS = 900  # the one-time code expires after 15 minutes
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4,}-[A-Z0-9]{4,}\b")
+_TEST_HEADERS = "From: Example Shop <orders@shop.example>\nSubject: Your order has shipped"
+_TEST_TEXT = "Hello, your order 1042 is on its way and arrives on Friday. Thank you for shopping with us."
+
+
+def device_code(output):
+    """(verification URL, one-time code) from codex login --device-auth output, or None."""
+    text = _ANSI_RE.sub("", output)
+    url = re.search(r"https://\S+", text)
+    code = url and _DEVICE_CODE_RE.search(text, url.end())
+    return (url.group(0), code.group(0)) if code else None
+
+
+def _stop_codex_login():
+    """Ends the pending sign-in; call it holding _codex_lock."""
+    timer = _codex_login.pop("timer", None)
+    if timer is not None:
+        timer.cancel()
+    proc = _codex_login.pop("proc", None)
+    if proc is not None and proc.poll() is None:
+        llm.kill_group(proc)
+
+
+atexit.register(_stop_codex_login)
+
+
+def _read_codex_login(proc, output):
+    for line in proc.stdout:
+        if len(output) < 200:
+            output.append(line)
+    proc.wait()
+
+
+def _expire_codex_login(proc):
+    # Once it has exited, its PID may belong to something else.
+    if proc.poll() is None:
+        llm.kill_group(proc)
+
+
+@app.route("/settings/processing/codex-login", methods=["POST"])
+@_require_auth
+@_require_csrf
+def settings_codex_login():
+    binary = shutil.which("codex")
+    if binary is None:
+        return jsonify({"error": "Codex is not installed in this image. Build it with LLM_CLIS=codex."}), 400
+    with _codex_lock:
+        _stop_codex_login()
+        proc = subprocess.Popen([binary, "login", "--device-auth"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                cwd=llm.cli_home("codex"), env=llm.cli_env("codex"), start_new_session=True)
+        output = []
+        reader = threading.Thread(target=_read_codex_login, args=(proc, output), daemon=True)
+        reader.start()
+        timer = threading.Timer(CODEX_LOGIN_SECONDS, _expire_codex_login, args=(proc,))
+        timer.daemon = True
+        timer.start()
+        _codex_login.update(proc=proc, timer=timer)
+    found = None
+    for _ in range(100):  # 20 s for the code to appear
+        found = device_code("".join(output))
+        if found or not reader.is_alive():
+            break
+        time.sleep(0.2)
+    found = found or device_code("".join(output))
+    with _codex_lock:
+        current = _codex_login.get("proc") is proc
+        if current and not found:
+            _stop_codex_login()
+    if not current:
+        return jsonify({"error": "This sign-in was cancelled or replaced by a newer one."}), 409
+    if found:
+        logger.info("Codex sign-in started")
+        return jsonify({"url": found[0], "code": found[1]})
+    return jsonify({"error": "Codex did not show a sign-in code: %s" % (llm._error_line("".join(output)) or "no output")}), 502
+
+
+@app.route("/settings/processing/codex-login")
+@_require_auth
+def settings_codex_login_state():
+    with _codex_lock:
+        proc = _codex_login.get("proc")
+        code = None if proc is None else proc.poll()
+    if proc is not None and code is None:
+        return jsonify({"pending": True, "status": ""})
+    state = {"pending": False, "status": llm.cli_status("codex")}
+    if code:
+        state["error"] = "The Codex sign-in did not complete (%s)." % (
+            "the code expired" if code < 0 else "exit status %s" % code)
+    return jsonify(state)
+
+
+@app.route("/settings/processing/codex-logout", methods=["POST"])
+@_require_auth
+@_require_csrf
+def settings_codex_logout():
+    with _codex_lock:
+        _stop_codex_login()
+    try:
+        ok = llm.cli_run("codex", ["logout"], 15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    logger.info("Codex sign-out %s", "done" if ok else "failed")
+    flash("Signed out of Codex." if ok else "Codex could not sign out.", "success" if ok else "danger")
+    return redirect(url_for("settings_group", group="processing"))
+
+
+@app.route("/settings/processing/llm-test", methods=["POST"])
+@_require_auth
+@_require_csrf
+def settings_llm_test():
+    """Ask the saved provider about a fixed harmless sample."""
+    answer, error = llm.query(_TEST_HEADERS, _TEST_TEXT)
+    if error:
+        return jsonify({"error": error})
+    verdict, reason = llm.parse_answer(answer)
+    if not verdict:
+        return jsonify({"error": "The answer was not the expected JSON object: %s" % " ".join(answer.split())[:200]})
+    common.source_ok("llm")  # a working provider is no longer skipped
+    return jsonify({"verdict": verdict, "reason": reason})

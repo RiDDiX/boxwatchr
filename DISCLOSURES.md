@@ -29,6 +29,8 @@ The following connections only happen once you turn the feature on or configure 
 | `https://mb-api.abuse.ch` (MalwareBazaar, abuse.ch) | Attachment hash lookups | The same SHA-256, with your Auth-Key if you set one. |
 | `https://www.virustotal.com` | Attachment hash lookups with a VirusTotal key | The same SHA-256 and your API key. |
 | Your Ollama server (the LLM URL, by default the optional `https://ollama-tls:11443` Compose endpoint) | Local LLM (`llm_enabled`) | From, Reply-To, To, Subject and Date of each message and the first 2000 characters of its text. Nothing leaves your network unless you point the URL elsewhere. |
+| OpenAI, through the official `codex` command-line tool | LLM provider Codex (`llm_provider` `codex`, image built with `LLM_CLIS`) | The same headers and text, under your ChatGPT account. The tool also does its own sign-in and token refreshes; boxwatchr runs it with its analytics switch off (`analytics.enabled=false`), and other traffic of the tool is left as it is. |
+| Anthropic, through the official `claude` command-line tool | LLM provider Claude Code (`llm_provider` `claude`, image built with `LLM_CLIS`) | The same headers and text, under your Claude account. The tool also does its own sign-in and token refreshes; boxwatchr sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which switches off its telemetry, error reporting and auto-updates. |
 | Your notification channels: webhook URL, ntfy server (ntfy.sh by default), Telegram Bot API (`api.telegram.org`), your Matrix homeserver | A channel is enabled | The event text: account name, sender, subject and score of a message for the mail events, counts for the digest. |
 | Your SMTP server | E-mail channels, the digest mail, mailto unsubscribes | The same notification text, or the unsubscribe mail. |
 | `login.microsoftonline.com`, `accounts.google.com`, `oauth2.googleapis.com`, or the administrator’s configured IMAP OAuth provider | An account signs in with OAuth2 | The authorization code exchange and token refreshes, with your app's client id and secret. |
@@ -48,6 +50,7 @@ All passwords stored by boxwatchr are protected at rest.
 - The web dashboard password is stored as a PBKDF2-SHA256 hash with 600,000 iterations, never in plaintext.
 - API tokens and TOTP recovery codes are stored as SHA-256 hashes; only the last four characters of a token are kept in clear to tell them apart.
 - A CardDAV password is only kept, encrypted, for the duration of the import job.
+- The optional Codex and Claude Code command-line tools keep their own sign-in in `data/codex` and `data/claude` (mode 0700, owned by the user boxwatchr runs as). boxwatchr never reads, copies or sends these files; it only starts the tools. A `CLAUDE_CODE_OAUTH_TOKEN` set in the container environment is visible there like any other variable; boxwatchr passes it only to the `claude` tool, and never to `codex`.
 
 The encryption key is a random Fernet key generated on first use and stored in `data/secret.key`, readable only by the user boxwatchr runs as. It is never transmitted outside the container, and a backup only contains it when you tick that option. Anyone who can read both `data/secret.key` and the database can decrypt the stored secrets, so protect and back up the `data/` folder accordingly. If the key file is lost, the stored secrets cannot be recovered and have to be entered again.
 
@@ -127,6 +130,8 @@ These services are installed into the Docker image at build time and run as back
 | Supervisor | Repoze Public License | Process manager that starts and monitors all services inside the container |
 | zbar (`libzbar0t64`) | LGPL-2.1-or-later | QR code decoding library used by pyzbar |
 | Tesseract OCR (`tesseract-ocr`, `-eng`, `-deu`) | Apache 2.0 | Text recognition in images. Only in images built with `WITH_OCR=true`; the published image doesn't contain it. |
+| Codex command-line tool (`openai/codex` release binary) | Apache 2.0 | LLM provider Codex. Only in images built with `LLM_CLIS` containing `codex`. |
+| Claude Code (native binary from `downloads.claude.ai`, checksum from its release manifest) | Proprietary, © Anthropic PBC, [Commercial Terms of Service](https://www.anthropic.com/legal/commercial-terms) | LLM provider Claude Code. Only in images built with `LLM_CLIS` containing `claude`. |
 
 ### Optional Containers
 

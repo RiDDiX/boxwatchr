@@ -55,7 +55,6 @@ OCR_ENABLED = False
 GEO_ENABLED = False
 NRD_ENABLED = False
 HASH_LOOKUP_ENABLED = False
-LLM_ENABLED = False
 
 # Settings read on demand through get(). Values are strings, as stored in
 # the config table; the keys in SECRET_KEYS are stored Fernet-encrypted.
@@ -72,6 +71,7 @@ DEFAULTS = {
     "create_missing_folders": "true",
     "retro_scan_days": "7",
     "llm_enabled": "false",
+    "llm_provider": "ollama",  # ollama, codex or claude
     "llm_url": "",
     "llm_model": "",
     "ocr_enabled": "false",
@@ -141,7 +141,7 @@ def load():
     global IMAP_HOST, IMAP_PORT, IMAP_USERNAME, IMAP_PASSWORD
     global IMAP_FOLDER, IMAP_POLL_INTERVAL, IMAP_TLS_MODE
     global LOG_LEVEL, DRYRUN, WEB_PASSWORD, DB_PRUNE_DAYS, EMAIL_PRUNE_DAYS, CHECK_FOR_UPDATES, BASELINE_NEW_ACCOUNTS
-    global SHADOW_MODE_GLOBAL, RETRO_SCAN_DAYS, OCR_ENABLED, GEO_ENABLED, NRD_ENABLED, HASH_LOOKUP_ENABLED, LLM_ENABLED
+    global SHADOW_MODE_GLOBAL, RETRO_SCAN_DAYS, OCR_ENABLED, GEO_ENABLED, NRD_ENABLED, HASH_LOOKUP_ENABLED
 
     try:
         setup_complete = get_config("setup_complete", "false") == "true"
@@ -154,7 +154,7 @@ def load():
         check_updates = get_config("check_for_updates", "true") == "true"
         baseline = get_config("baseline_new_accounts", "true") == "true"
         flags = {key: get_config(key, DEFAULTS[key]) == "true" for key in (
-            "shadow_mode_global", "ocr_enabled", "geo_enabled", "nrd_enabled", "hash_lookup_enabled", "llm_enabled")}
+            "shadow_mode_global", "ocr_enabled", "geo_enabled", "nrd_enabled", "hash_lookup_enabled")}
         retro_scan_days = int(get_config("retro_scan_days", DEFAULTS["retro_scan_days"]))
     except (sqlite3.Error, ValueError) as e:
         from boxwatchr.logger import get_logger
@@ -192,7 +192,6 @@ def load():
     GEO_ENABLED = flags["geo_enabled"]
     NRD_ENABLED = flags["nrd_enabled"]
     HASH_LOOKUP_ENABLED = flags["hash_lookup_enabled"]
-    LLM_ENABLED = flags["llm_enabled"]
     # Open the dashboard only after its authentication settings are in place.
     SETUP_COMPLETE = setup_complete
 

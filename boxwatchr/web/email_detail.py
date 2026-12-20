@@ -6,6 +6,7 @@ from boxwatchr.database import db_connection, get_rules
 from boxwatchr.rules import check_rule, validate_rule
 from boxwatchr.web.app import app, _require_auth, _score_class, _matched_rule_names, get_selected_account_id, logger
 from boxwatchr.web.emails import BULK_ACTIONS
+from boxwatchr.web.quarantine import preview_response
 from boxwatchr.web.rule_form import OPERATOR_LABELS, stored_check_args
 
 # Values a detection field has when its check found nothing or was off.
@@ -148,6 +149,16 @@ def email_detail(email_id):
     except Exception as e:
         logger.warning("Could not trace the rules for email %s: %s", email_id, e)
         trace = []
+    try:
+        history = timeline(row)
+    except Exception as e:
+        logger.warning("Could not build the history of email %s: %s", email_id, e)
+        history = []
+    try:
+        enrich = enrich_rows(row["enrich"])
+    except Exception as e:
+        logger.warning("Could not list the detection results of email %s: %s", email_id, e)
+        enrich = []
 
     symbols = symbol_rows(row["rspamd_symbols"])
     email = dict(row)
@@ -165,8 +176,8 @@ def email_detail(email_id):
         email=email,
         explain=explain,
         trace=trace,
-        timeline=timeline(row),
-        enrich=enrich_rows(row["enrich"]),
+        timeline=history,
+        enrich=enrich,
         logs=[dict(r) for r in log_rows],
         newer=newer,
         older=older,
@@ -176,3 +187,13 @@ def email_detail(email_id):
         operator_labels=OPERATOR_LABELS,
         symbol_top=max((abs(s or 0) for _n, s in symbols), default=0) or 1,
     )
+
+
+@app.route("/emails/<email_id>/preview")
+@_require_auth
+def email_preview(email_id):
+    with db_connection() as conn:
+        row = conn.execute("SELECT * FROM emails WHERE id = ?", (email_id,)).fetchone()
+    if row is None:
+        abort(404)
+    return preview_response(row)

@@ -8,6 +8,7 @@ A message moved back gets a "release" or "undo" history entry, so the
 watcher knows it when it shows up again and does not run the rules on it.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from boxwatchr import audit, config, database, imap, reports, spam
@@ -16,6 +17,9 @@ from boxwatchr.logger import get_logger
 logger = get_logger("boxwatchr.quarantine")
 
 UNDO_MINUTES = 10
+
+# A CR or LF in a SEARCH value would end the command; a trailing {n} would open a literal.
+_UNSAFE_SEARCH = re.compile(r"[\x00-\x1f\x7f]|\{\d+\+?\}\Z")
 
 
 def _now():
@@ -46,9 +50,12 @@ def _account(row):
 
 
 def find_uid(client, row, folder):
-    """UID of the row's message in the selected folder, or None."""
-    if row["message_id"]:
-        uids = imap.search_message_id(client, row["message_id"])
+    """UID of the row's message in the selected folder, or None. A stored
+    Message-ID that clean_message_id rejects is never searched for; such a
+    message is found like one without a Message-ID."""
+    message_id = imap.clean_message_id(row["message_id"])
+    if message_id:
+        uids = imap.search_message_id(client, message_id)
         return max(uids) if uids else None
     if folder == row["folder"]:
         try:
@@ -61,8 +68,9 @@ def find_uid(client, row, folder):
 
 
 def _search_headers(client, row):
-    """Without a Message-ID: the one message whose Subject, From and Date
-    match the row. None when none or several do."""
+    """Without a usable Message-ID: the one message whose Subject, From and
+    Date match the row. None when none or several do, or when a value is not
+    safe to send inline."""
     criteria = []
     if row["subject"]:
         criteria += ["SUBJECT", row["subject"]]
@@ -73,7 +81,7 @@ def _search_headers(client, row):
             criteria += ["SENTON", datetime.strptime(row["date_received"][:10], "%Y-%m-%d").date()]
         except ValueError:
             pass
-    if not criteria:
+    if not criteria or any(isinstance(c, str) and _UNSAFE_SEARCH.search(c) for c in criteria):
         return None
     text = "".join(c for c in criteria if isinstance(c, str))
     uids = client.search(criteria) if text.isascii() else client.search(criteria, "UTF-8")

@@ -4,7 +4,7 @@ import email.policy
 import html
 from html.parser import HTMLParser
 from flask import abort, flash, make_response, redirect, render_template, request, url_for
-from boxwatchr import audit, database, imap, spam
+from boxwatchr import audit, database, imap, reports, spam, watchers
 from boxwatchr.database import db_connection, get_all_accounts
 from boxwatchr.web.emails import like_pattern
 from boxwatchr.web.app import (
@@ -14,10 +14,14 @@ from boxwatchr.web.app import (
 _PAGE_SIZE = 50
 _BULK_MAX = 200
 _PREVIEW_MAX = 1024 * 1024
+_FETCH_MAX = 10 * 1024 * 1024
+# What _fetch_raw returns for a message larger than _FETCH_MAX.
+TOO_LARGE = object()
 
 # The preview is a separate document in a sandboxed iframe. Nothing in it
 # may load from anywhere: no scripts, no remote images, no fonts.
-_PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'self'"
+_PREVIEW_CSP = ("default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox; "
+                "base-uri 'none'; form-action 'none'")
 
 _ALLOWED_TAGS = {
     "a", "abbr", "address", "b", "blockquote", "br", "caption", "center", "code", "col", "colgroup", "dd", "del",
@@ -37,7 +41,28 @@ _ALLOWED_ATTRS = {
     "rowspan", "style", "title", "valign", "width",
 }
 _SAFE_IMAGE_PREFIXES = ("data:image/png;", "data:image/gif;", "data:image/jpeg;", "data:image/webp;")
-_UNSAFE_CSS = ("url(", "expression", "@import", "behavior", "javascript:", "\\", "image-set", "-moz-binding")
+# Comments and braces would let the browser split declarations differently than this filter does.
+_UNSAFE_CSS = ("url(", "src(", "image(", "image-set", "cross-fade(", "element(", "expression", "@import", "behavior",
+               "javascript:", "\\", "-moz-binding", "/*", "*/", "{", "}")
+# Inline style keeps only these properties, so nothing can be positioned
+# over the preview. font-*, margin-*, padding-* and border-* count as their family.
+_CSS_PROPERTIES = {
+    "color", "background-color", "text-align", "text-decoration", "line-height", "width", "height", "max-width",
+    "vertical-align", "white-space", "display",
+}
+_CSS_FAMILIES = {"font", "margin", "padding", "border"}
+
+
+def _clean_style(value):
+    kept = []
+    for declaration in value.split(";"):
+        prop, colon, _rest = declaration.partition(":")
+        prop = prop.strip().lower()
+        if not colon or not (prop in _CSS_PROPERTIES or prop.split("-")[0] in _CSS_FAMILIES):
+            continue
+        if not any(bad in declaration.lower() for bad in _UNSAFE_CSS):
+            kept.append(declaration.strip())
+    return "; ".join(kept)
 
 
 class _Sanitizer(HTMLParser):
@@ -62,8 +87,8 @@ class _Sanitizer(HTMLParser):
             name = (name or "").lower()
             value = value or ""
             if name == "style":
-                low = value.lower()
-                if any(bad in low for bad in _UNSAFE_CSS):
+                value = _clean_style(value)
+                if not value:
                     continue
             elif name not in _ALLOWED_ATTRS:
                 continue
@@ -153,26 +178,43 @@ def message_preview(raw):
 
 
 def _fetch_raw(row):
-    """The raw message from the quarantine folder, or None when it is gone."""
+    """The raw message, None when it is gone or TOO_LARGE above _FETCH_MAX.
+    Looks in the quarantine folder, the folder of the last move, then the
+    folder it was recorded in."""
+    from boxwatchr import quarantine
     account = get_account_dict(row["account_id"])
     if account is None:
         return None
-    folder = row["quarantine_folder"] or row["folder"]
-    client = imap.connect(account=account)
+    # The watcher does not sign in for these either.
+    if not account["enabled"]:
+        raise ValueError("account %s is disabled" % account["name"])
+    if any(w["account_id"] == account["id"] and w["state"] == "auth_failed" for w in watchers.status()):
+        raise ValueError("sign-in to account %s failed, check its settings" % account["name"])
+    moves = [e.get("destination") for e in reports.row_history(row) if e.get("action") == "move"]
+    folders = [f for f in (row["quarantine_folder"], moves[-1] if moves else None, row["folder"]) if f]
+    # A page request waits on this login, so not the default 60 s.
+    client = imap.connect(account=account, timeout=15)
     try:
-        imap.select_folder(client, folder, readonly=True)
-        uids = []
-        message_id = imap.clean_message_id(row["message_id"])
-        if message_id:
-            uids = imap.search_message_id(client, message_id)
-        elif folder == row["folder"] and not str(row["uid"]).startswith("-"):
-            uids = [int(row["uid"])]
-        if not uids:
-            return None
-        response = imap.fetch_message(client, uids[0])
-        if not response:
-            return None
-        return response[uids[0]].get(b"BODY[]")
+        for folder in dict.fromkeys(folders):
+            try:
+                info = imap.select_folder(client, folder, readonly=True)
+            except Exception:  # noqa: S112 - select_folder logs it; the next folder may still hold the message
+                continue
+            # The stored UID only names this message while UIDVALIDITY is unchanged.
+            stale = row["uidvalidity"] is None or info.get(b"UIDVALIDITY") != row["uidvalidity"]
+            try:
+                uid = quarantine.find_uid(client, dict(row, uid="") if stale else row, folder)
+                if uid is None:
+                    continue
+                size = (client.fetch([uid], ["RFC822.SIZE"]).get(uid) or {}).get(b"RFC822.SIZE") or 0
+            except Exception as e:
+                logger.warning("Could not search %s for message %s: %s", folder, row["id"], e)
+                continue
+            if size > _FETCH_MAX:
+                return TOO_LARGE
+            response = imap.fetch_message(client, uid)
+            return response[uid].get(b"BODY[]") if response else None
+        return None
     finally:
         try:
             client.logout()
@@ -277,16 +319,27 @@ def quarantine_detail(email_id):
 @app.route("/quarantine/<email_id>/preview")
 @_require_auth
 def quarantine_preview(email_id):
-    row = _row(email_id)
+    return preview_response(_row(email_id))
+
+
+def preview_response(row):
+    """The sanitized preview document of the row's message, fetched live from the server."""
     try:
         raw = _fetch_raw(row)
     except Exception as e:
-        logger.warning("Could not fetch quarantined message %s for the preview: %s", email_id, e)
+        logger.warning("Could not fetch message %s for the preview: %s", row["id"], e)
         raw = None
+    blocked, attachments = 0, []
     if raw is None:
-        body, blocked, attachments = "<p><em>The message could not be fetched from the server.</em></p>", 0, []
+        body = "<p><em>The message could not be fetched from the server.</em></p>"
+    elif raw is TOO_LARGE:
+        body = "<p><em>The message is larger than 10 MiB, too large to preview.</em></p>"
     else:
-        body, blocked, attachments = message_preview(raw)
+        try:
+            body, blocked, attachments = message_preview(raw)
+        except Exception as e:
+            logger.warning("Could not render message %s for the preview: %s", row["id"], e)
+            body = "<p><em>The message could not be rendered.</em></p>"
     note = ""
     if blocked:
         note = "<p class=\"note\">%d image(s) blocked.</p>" % blocked
@@ -308,8 +361,10 @@ def quarantine_preview(email_id):
 
 def _learn(row, kind):
     raw = _fetch_raw(row)
+    if raw is TOO_LARGE:
+        raise ValueError("the message is larger than 10 MiB")
     if raw is None:
-        raise ValueError("the message is no longer in %s" % (row["quarantine_folder"] or row["folder"]))
+        raise ValueError("the message could not be found on the server")
     learned = (spam.learn_spam if kind == "spam" else spam.learn_ham)(raw, email_id=row["id"])
     if not learned:
         raise ValueError(spam.last_learn_error() or "rspamd did not learn it")

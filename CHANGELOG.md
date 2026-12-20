@@ -9,6 +9,26 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+### Added
+
+- Every message's detail page and drawer show the message itself in the same sandboxed preview as the quarantine. It is fetched live from the mailbox and not stored.
+- The LLM check can use your own ChatGPT or Claude subscription instead of Ollama, through the official Codex or Claude Code command-line tool (new setting `llm_provider`). Build the image with `--build-arg LLM_CLIS="codex claude"`. Settings > Processing signs Codex in with a ChatGPT device code and shows the terminal command for Claude Code; the tools keep their sign-in in `data/codex` and `data/claude`. The tools run in an empty temporary directory, for up to 60 seconds per mail and one mail at a time, with an answer schema and without any tool that runs commands, reads files or searches the web.
+- **Test the saved provider** on Settings > Processing asks the LLM about a short sample mail and shows the verdict or the error.
+
+### Fixed
+
+- The preview looks for a message in the quarantine folder, the folder of its last move and the folder it arrived in. Messages without a Message-ID are found by subject, sender and date, as release and delete do. A stored UID is only used while the folder's UIDVALIDITY is unchanged.
+- Spam and ham learning from the quarantine finds a message in its quarantine folder, the folder it was last moved to or its original folder.
+- Messages larger than 10 MiB are not downloaded for the preview or for learning.
+- A message that cannot be parsed shows a notice in the preview, and a broken history or detection entry no longer breaks the detail page.
+- An Ollama error answer is logged with its HTTP status; only a redirect still asks for the direct HTTPS URL. The answer is read up to 64 KiB.
+
+### Security
+
+- Inline styles in the preview keep only an allowlist of font, text, color, spacing, border, size and display properties and no positioning, so a message cannot place content over the page.
+- The preview's Content-Security-Policy adds `sandbox`, `base-uri 'none'` and `form-action 'none'`. The dashboard's adds `base-uri 'self'` and `object-src 'none'`.
+- An LLM model name has to start with a letter or digit.
+
 ## [3.1.0] - 2026-12-11
 
 ### Added

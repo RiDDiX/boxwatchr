@@ -153,6 +153,26 @@ class FindUidTests(unittest.TestCase):
         self.assertIsNone(quarantine.find_uid(client, self.ROW, "Junk"))
         self.assertIsNone(quarantine.find_uid(client, dict(self.ROW, subject="", sender="", date_received=""), "Junk"))
 
+    def test_an_unusable_message_id_falls_back_and_is_never_searched(self):
+        for message_id in ("<a b@x>", "<{5}@x>"):
+            client = mock.Mock()
+            client.search.return_value = [4]
+            row = dict(self.ROW, message_id=message_id)
+            self.assertEqual(quarantine.find_uid(client, row, "INBOX"), 4)
+            client.search.assert_called_once_with(["UID", "4", "UNDELETED"])
+
+            client = mock.Mock()
+            client.search.return_value = [12]
+            self.assertEqual(quarantine.find_uid(client, row, "Junk"), 12)
+            client.search.assert_called_once_with(["SUBJECT", "Hello", "FROM", "bob@bad.example",
+                                                   "SENTON", date(2026, 1, 2)])
+
+    def test_a_header_that_could_break_the_search_command_is_never_sent(self):
+        client = mock.Mock()
+        for row in (dict(self.ROW, subject="Hi\r\nA1 EXPUNGE"), dict(self.ROW, sender="bob@x{5}", date_received="")):
+            self.assertIsNone(quarantine.find_uid(client, row, "Junk"))
+        client.search.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

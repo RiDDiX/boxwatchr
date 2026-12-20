@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -25,6 +26,8 @@ from boxwatchr.web import presets as presets_web, report_api, rspamd_admin as rs
 from boxwatchr import presets, rspamd_admin  # noqa: E402
 from boxwatchr import newsletters, oauth2, oidc, rescan, sessions, totp  # noqa: E402
 from boxwatchr.web import api_stats, email_detail as email_detail_web  # noqa: E402
+from boxwatchr.web import settings as settings_web  # noqa: E402
+from boxwatchr.detect import llm  # noqa: E402
 
 app.config["TESTING"] = True
 web_app._PBKDF2_ITERATIONS = 1000  # the real 600000 rounds make every login slow
@@ -2029,6 +2032,152 @@ class OAuthAccountTests(WebTestCase):
                              imap_username="me@example.com", oauth_client_secret="without-a-client")
         self.assertIn("Enter the OAuth2 client ID with its client secret.", response.get_data(as_text=True))
         self.assertEqual(len(database.get_all_accounts()), before)
+
+
+# Output of `codex login --device-auth` 0.179.0, piped; only the code is changed.
+CODEX_DEVICE_OUTPUT = (
+    "\nWelcome to Codex [v\x1b[90m0.179.0\x1b[0m]\n\x1b[90mOpenAI's command-line coding agent\x1b[0m\n\n"
+    "Follow these steps to sign in with ChatGPT using device code authorization:\n\n"
+    "1. Open this link in your browser and sign in to your account\n"
+    "   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n\n"
+    "2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n"
+    "   \x1b[94mK7QX-4MZPD\x1b[0m\n\n"
+    "\x1b[90mContinue only if you started this login in Codex. If a website or another person gave you this code, "
+    "cancel.\x1b[0m\n"
+)
+
+
+class FakeLogin:
+    started = []
+
+    def __init__(self, argv, **kwargs):
+        FakeLogin.started.append((argv, kwargs))
+        self.stdout = io.StringIO(CODEX_DEVICE_OUTPUT)
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+class LlmSettingsTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        FakeLogin.started.clear()
+        for patch in (mock.patch.object(llm, "cli_status", side_effect=lambda provider: "not signed in"),
+                      mock.patch.object(llm, "kill_group", side_effect=lambda proc: proc.kill()),
+                      mock.patch.object(settings_web.shutil, "which", side_effect=lambda name: "/usr/bin/" + name),
+                      mock.patch.object(settings_web.subprocess, "Popen", FakeLogin)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(settings_web._stop_codex_login)
+
+    def test_provider_is_validated(self):
+        for provider, extra in (("codex", {}), ("claude", {"llm_model": "sonnet"})):
+            r = self.post("/settings/processing", llm_provider=provider, llm_enabled="1", llm_url="http://ignored", **extra)
+            self.assertEqual(r.status_code, 302, provider)
+            self.assertEqual(config.get("llm_provider"), provider)
+        for bad in ({"llm_provider": "openai"}, {"llm_provider": "ollama", "llm_enabled": "1"},
+                    {"llm_provider": "ollama", "llm_url": "http://ollama.example", "llm_model": "llama3.2"},
+                    {"llm_provider": "codex", "llm_model": "--dangerously-bypass-approvals-and-sandbox"}):
+            self.assertEqual(self.post("/settings/processing", **bad).status_code, 400, bad)
+        self.assertEqual(config.get("llm_provider"), "claude")
+        r = self.post("/settings/processing", llm_provider="ollama", llm_enabled="1", llm_url="https://ollama.example",
+                      llm_model="llama3.2:3b")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual((config.get("llm_provider"), config.get("llm_url")), ("ollama", "https://ollama.example"))
+        html = self.c.get("/settings/processing").get_data(as_text=True)
+        self.assertIn('<option value="ollama" selected>', html)
+        self.assertIn("CLAUDE_CONFIG_DIR=%s" % os.path.join(config.DATA_DIR, "claude"), html)
+        self.assertIn("scripts/llm.js", html)
+
+    def test_device_code_is_read_from_the_real_output(self):
+        self.assertEqual(settings_web.device_code(CODEX_DEVICE_OUTPUT), ("https://auth.openai.com/codex/device", "K7QX-4MZPD"))
+        self.assertIsNone(settings_web.device_code(CODEX_DEVICE_OUTPUT.split("2.")[0]))
+        self.assertIsNone(settings_web.device_code("ABCD-EFGHI first, then https://auth.openai.com/codex/device"))
+
+    def test_codex_device_sign_in(self):
+        r = self.c.post("/settings/processing/codex-login", headers={"X-CSRF-Token": self.tok})
+        self.assertEqual(r.get_json(), {"url": "https://auth.openai.com/codex/device", "code": "K7QX-4MZPD"})
+        argv, kwargs = FakeLogin.started[0]
+        self.assertEqual(argv, ["/usr/bin/codex", "login", "--device-auth"])
+        self.assertEqual(kwargs["env"]["CODEX_HOME"], os.path.join(config.DATA_DIR, "codex"))
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(self.c.get("/settings/processing/codex-login").get_json(), {"pending": True, "status": ""})
+        # A second start replaces the first, so only one sign-in is ever pending.
+        first, first_timer = settings_web._codex_login["proc"], settings_web._codex_login["timer"]
+        self.c.post("/settings/processing/codex-login", headers={"X-CSRF-Token": self.tok})
+        self.assertEqual(first.returncode, -9)
+        self.assertTrue(first_timer.finished.is_set())  # cancelled
+        settings_web._codex_login["proc"].returncode = 0
+        self.assertEqual(self.c.get("/settings/processing/codex-login").get_json(),
+                         {"pending": False, "status": "not signed in"})
+        self.assertEqual(self.c.post("/settings/processing/codex-login").status_code, 403)
+
+    def test_codex_sign_in_that_fails_or_is_cancelled(self):
+        self.c.post("/settings/processing/codex-login", headers={"X-CSRF-Token": self.tok})
+        settings_web._codex_login["proc"].returncode = 1
+        self.assertEqual(self.c.get("/settings/processing/codex-login").get_json(), {
+            "pending": False, "status": "not signed in", "error": "The Codex sign-in did not complete (exit status 1)."})
+        settings_web._codex_login["proc"].returncode = -9  # killed by the 15-minute timer
+        self.assertIn("the code expired", self.c.get("/settings/processing/codex-login").get_json()["error"])
+        self.c.post("/settings/processing/codex-login", headers={"X-CSRF-Token": self.tok})
+        proc, timer = settings_web._codex_login["proc"], settings_web._codex_login["timer"]
+        with mock.patch.object(llm, "cli_run", return_value=mock.Mock(returncode=0)):
+            self.c.post("/settings/processing/codex-logout", data={"_csrf_token": self.tok})
+        self.assertEqual((proc.returncode, timer.finished.is_set()), (-9, True))
+        self.assertEqual(self.c.get("/settings/processing/codex-login").get_json(),
+                         {"pending": False, "status": "not signed in"})
+
+    def test_a_replaced_sign_in_does_not_report_a_tool_failure(self):
+        class SlowLogin(FakeLogin):  # shows no code until it is killed
+            def __init__(self, argv, **kwargs):
+                super().__init__(argv, **kwargs)
+                self.killed = threading.Event()
+                self.stdout = iter(lambda: self.killed.wait(5) and "", "")
+
+            def kill(self):
+                super().kill()
+                self.killed.set()
+
+        def second_click(_seconds):
+            with settings_web._codex_lock:
+                settings_web._stop_codex_login()
+                settings_web._codex_login["proc"] = FakeLogin(["codex"])
+        with mock.patch.object(settings_web.subprocess, "Popen", SlowLogin), \
+                mock.patch.object(settings_web.time, "sleep", side_effect=second_click):
+            r = self.c.post("/settings/processing/codex-login", headers={"X-CSRF-Token": self.tok})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("replaced by a newer one", r.get_json()["error"])
+
+    def test_test_button_asks_the_saved_provider(self):
+        with mock.patch.object(llm, "query", return_value=('{"verdict": "ham", "reason": "An order mail."}', None)) as query:
+            r = self.c.post("/settings/processing/llm-test", headers={"X-CSRF-Token": self.tok})
+        self.assertEqual(r.get_json(), {"verdict": "ham", "reason": "An order mail."})
+        self.assertIn("Subject:", query.call_args[0][0])
+        with mock.patch.object(llm, "query", return_value=(None, "Codex is not signed in.")):
+            r = self.c.post("/settings/processing/llm-test", headers={"X-CSRF-Token": self.tok})
+        self.assertEqual(r.get_json(), {"error": "Codex is not signed in."})
+        with mock.patch.object(llm, "query", return_value=("```json {} ```", None)):
+            r = self.c.post("/settings/processing/llm-test", headers={"X-CSRF-Token": self.tok})
+        self.assertIn("not the expected JSON", r.get_json()["error"])
+
+    def test_llm_routes_require_login_and_csrf(self):
+        self.set_password("pw")
+        client = app.test_client()
+        for method, path in (("post", "/settings/processing/llm-test"), ("post", "/settings/processing/codex-login"),
+                             ("get", "/settings/processing/codex-login"), ("post", "/settings/processing/codex-logout")):
+            self.assertEqual(getattr(client, method)(path).status_code, 302, path)
+        self.login(client, "pw")
+        for path in ("/settings/processing/llm-test", "/settings/processing/codex-login", "/settings/processing/codex-logout"):
+            self.assertEqual(client.post(path).status_code, 403, path)
+        self.assertEqual(FakeLogin.started, [])
 
 
 if __name__ == "__main__":

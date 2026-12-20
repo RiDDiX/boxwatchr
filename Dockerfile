@@ -49,6 +49,40 @@ RUN if [ "$WITH_OCR" = "true" ]; then \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
+# The official Codex and Claude Code command-line tools for the LLM step,
+# signed in to your own ChatGPT or Claude subscription. Each adds a few
+# hundred MB, so they are opt-in:
+#   docker build --build-arg LLM_CLIS="codex claude" .
+ARG LLM_CLIS=""
+# The sha256 values must be updated together with CODEX_VERSION and CLAUDE_VERSION.
+ARG CODEX_VERSION=0.179.0
+ARG CODEX_SHA256_AMD64=8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74
+ARG CODEX_SHA256_ARM64=822d7addc8c196cb61a6e34a6f5f95bbd8a60932c348784e70d6535582097a04
+ARG CLAUDE_VERSION=2.1.353
+ARG CLAUDE_SHA256_AMD64=6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399
+ARG CLAUDE_SHA256_ARM64=c0a351036fc325af165946ea617f801764388bfa24adf211f778fcbcefb5b75c
+RUN set -e; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) codex_arch=x86_64; claude_arch=x64; codex_sum=$CODEX_SHA256_AMD64; claude_sum=$CLAUDE_SHA256_AMD64 ;; \
+        arm64) codex_arch=aarch64; claude_arch=arm64; codex_sum=$CODEX_SHA256_ARM64; claude_sum=$CLAUDE_SHA256_ARM64 ;; \
+        *) if [ -n "$LLM_CLIS" ]; then echo "ERROR: LLM_CLIS needs amd64 or arm64, not $(dpkg --print-architecture)." >&2; exit 1; fi ;; \
+    esac; \
+    for tool in $LLM_CLIS; do \
+        case "$tool" in \
+            codex) \
+                curl -fsSL "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${codex_arch}-unknown-linux-musl.tar.gz" -o /tmp/codex.tar.gz; \
+                echo "$codex_sum  /tmp/codex.tar.gz" | sha256sum -c -; \
+                tar -xzOf /tmp/codex.tar.gz "codex-${codex_arch}-unknown-linux-musl" > /usr/local/bin/codex; \
+                rm /tmp/codex.tar.gz ;; \
+            claude) \
+                curl -fsSL "https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}/linux-${claude_arch}/claude" -o /tmp/claude; \
+                echo "$claude_sum  /tmp/claude" | sha256sum -c -; \
+                mv /tmp/claude /usr/local/bin/claude ;; \
+            *) echo "ERROR: LLM_CLIS takes codex and claude, got '$tool'." >&2; exit 1 ;; \
+        esac; \
+        chmod 0755 "/usr/local/bin/$tool"; \
+    done
+
 # Copy the supervisord config into the location supervisord expects.
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 

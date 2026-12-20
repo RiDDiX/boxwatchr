@@ -1,3 +1,4 @@
+import email
 import io
 import json
 import os
@@ -22,6 +23,8 @@ from boxwatchr import newsletters as newsletters_core  # noqa: E402
 from boxwatchr.detect import senders as detect_senders  # noqa: E402
 from boxwatchr.web import login as login_web, maintenance, quarantine as quarantine_web, report_api  # noqa: E402
 from boxwatchr.web import security as security_web, training as training_web  # noqa: E402
+from boxwatchr.web import email_detail as email_detail_web  # noqa: E402
+from test_rescan import FakeClient, message  # noqa: E402
 
 app.config["TESTING"] = True
 web_app._PBKDF2_ITERATIONS = 1000
@@ -122,7 +125,8 @@ class RouteTests(Base):
             r = self.c.get(path)
             self.assertEqual(r.status_code, 302, path)
             self.assertTrue(r.headers["Location"].endswith(target), path)
-        for path in ("/settings/nope", "/quarantine/missing", "/quarantine/missing/preview", "/rescan/jobs/x.json",
+        for path in ("/settings/nope", "/quarantine/missing", "/quarantine/missing/preview", "/emails/missing/preview",
+                     "/rescan/jobs/x.json",
                      "/rescan?job=missing", "/settings/notifications?edit=missing"):
             self.assertEqual(self.c.get(path).status_code, 404, path)
 
@@ -134,7 +138,7 @@ class RouteTests(Base):
         database.set_config("web_password", web_app._hash_password("pw"))
         config.reload()
         anon = app.test_client()
-        for path in GET_ROUTES + ["/rescan/jobs/x.json", "/quarantine/x/preview"]:
+        for path in GET_ROUTES + ["/rescan/jobs/x.json", "/quarantine/x/preview", "/emails/x/preview"]:
             r = anon.get(path)
             self.assertEqual(r.status_code, 302, path)
             self.assertIn("/login", r.headers["Location"], path)
@@ -190,6 +194,25 @@ class SanitizerTests(unittest.TestCase):
         body, _, _ = quarantine_web.message_preview(b"Subject: x\r\n\r\n<b>plain</b> text\r\n")
         self.assertTrue(body.startswith("<pre>&lt;b&gt;plain&lt;/b&gt; text"))
 
+    def test_hostile_snippets(self):
+        for snippet, expected in (
+            ('<div style="position:fixed;inset:0;z-index:99;color:red">x</div>', '<div style="color:red">x</div>'),
+            ('<p style="z-index:2147483647">x</p>', "<p>x</p>"),
+            ('<p style="color:red;background-color:url(https://t.example/a)">x</p>', '<p style="color:red">x</p>'),
+            ('<p style="width:expression(alert(1))">x</p>', "<p>x</p>"),
+            ('<p style="font-family:\\61 x">x</p>', "<p>x</p>"),
+            ('<img src="data:image/svg+xml;base64,PHN2Zy8+">', '<span class="blocked">[image blocked]</span>'),
+            ("<p>a<script>alert(1)</script>b</p>", "<p>ab</p>"),
+            ('<p onmouseover="alert(1)">x</p>', "<p>x</p>"),
+            ('<td style="COLOR:#333; padding:4px;border:1px solid #ccc; Font-Size:12px">x</td>',
+             '<td style="COLOR:#333; padding:4px; border:1px solid #ccc; Font-Size:12px">x</td>'),
+            ('<p style="height:1px /*; width:2px */ position:fixed">x</p>', "<p>x</p>"),
+            ('<p style="color:red}p{position:fixed;color:blue">x</p>', '<p style="color:blue">x</p>'),
+            ("<p style=\"border-image-source:src('http://x')\">x</p>", "<p>x</p>"),
+            ("<p style=\"background-color:image('a.png');color:red\">x</p>", '<p style="color:red">x</p>'),
+        ):
+            self.assertEqual(quarantine_web.sanitize_html(snippet)[0], expected, snippet)
+
 
 class QuarantineTests(Base):
     def setUp(self):
@@ -236,6 +259,30 @@ class QuarantineTests(Base):
         with mock.patch.object(quarantine_web, "_fetch_raw", side_effect=OSError("down")):
             self.assertIn("could not be fetched", self.c.get("/quarantine/q1/preview").get_data(as_text=True))
 
+    def test_every_message_has_a_preview(self):
+        for path in ("/emails/plain", "/emails/plain?embed=1"):
+            html = self.page(path)
+            self.assertIn('src="/emails/plain/preview"', html, path)
+            self.assertIn('sandbox=""', html, path)
+        with mock.patch.object(email_detail_web, "timeline", side_effect=ValueError("bad history")):
+            self.page("/emails/plain")
+        raw = b"Subject: x\r\nContent-Type: text/html\r\n\r\n<p style=\"position:fixed\">Hi</p>"
+        with mock.patch.object(quarantine_web, "_fetch_raw", return_value=raw):
+            r = self.c.get("/emails/plain/preview")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<p>Hi</p>", r.get_data(as_text=True))
+        csp = r.headers["Content-Security-Policy"]
+        for part in ("default-src 'none'", "sandbox", "base-uri 'none'", "form-action 'none'"):
+            self.assertIn(part, csp)
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
+        nested = b"".join(b"Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n" % (i, i) for i in range(3000))
+        for result, text in ((None, "could not be fetched"), (quarantine_web.TOO_LARGE, "too large to preview"),
+                             (nested + b"\r\nx", "could not be rendered")):
+            with mock.patch.object(quarantine_web, "_fetch_raw", return_value=result):
+                r = self.c.get("/emails/plain/preview")
+            self.assertEqual(r.status_code, 200, text)
+            self.assertIn(text, r.get_data(as_text=True))
+
     def test_release_paths(self):
         r = self.post("/quarantine/q1/release")
         self.assertEqual(r.status_code, 302)
@@ -260,7 +307,10 @@ class QuarantineTests(Base):
         self.assertEqual(database.get_audit(email_id="q1")[-1]["action"], "learn_spam")
         with mock.patch.object(quarantine_web, "_fetch_raw", return_value=None):
             self.post("/quarantine/q1/learn_ham")
-        self.assertIn("no longer in Junk", self.page("/quarantine/q1"))
+        self.assertIn("could not be found on the server", self.page("/quarantine/q1"))
+        with mock.patch.object(quarantine_web, "_fetch_raw", return_value=quarantine_web.TOO_LARGE):
+            self.post("/quarantine/q1/learn_ham")
+        self.assertIn("larger than 10 MiB", self.page("/quarantine/q1"))
 
     def test_failure_and_dry_run_are_flashed(self):
         quarantine_core.release.side_effect = ValueError("folder gone")
@@ -293,6 +343,106 @@ class QuarantineTests(Base):
         self.post("/quarantine/bulk", action="undo", ids=["q1"], account_id=A1)
         self.post("/quarantine/bulk", action="release", account_id=A1)
         self.assertEqual(self.calls, [])
+
+
+class SearchingClient(FakeClient):
+    """FakeClient whose SUBJECT and FROM search matches substrings, as IMAP does."""
+
+    def __init__(self, folders, broken=()):
+        super().__init__(folders)
+        self.broken = broken
+        self.logouts = 0
+
+    def search(self, criteria, charset=None):
+        if self.selected in self.broken:
+            raise OSError("SEARCH failed")
+        if criteria[0] not in ("SUBJECT", "FROM"):
+            return super().search(criteria)
+        wanted = [(k, v) for k, v in zip(criteria[::2], criteria[1::2], strict=True) if k in ("SUBJECT", "FROM")]
+        return sorted(uid for uid, (raw, _e) in self.folders[self.selected].items()
+                      if all(v.lower() in str(email.message_from_bytes(raw)[k]).lower() for k, v in wanted))
+
+    def logout(self):
+        self.logouts += 1
+
+
+class FetchRawTests(Base):
+    def fetch(self, folders, email_id, broken=(), **fields):
+        self.client = SearchingClient(folders, broken)
+        self.patch(quarantine_web.imap, "connect", return_value=self.client)
+        add_email(email_id, **fields)
+        return quarantine_web._fetch_raw(database.get_email(email_id))
+
+    def test_found_where_the_last_move_put_it(self):
+        msg = message("Win now", "<m1@x>")
+        history = json.dumps([{"action": "move", "destination": "Junk"}, {"action": "move", "destination": "Archive"}])
+        self.assertEqual(self.fetch({"INBOX": {}, "Junk": {}, "Archive": {4: msg}}, "m1", message_id="<m1@x>",
+                                    history=history), msg[0])
+
+    def test_a_missing_folder_does_not_stop_the_search(self):
+        msg = message("Win now", "<m2@x>")
+        self.assertEqual(self.fetch({"INBOX": {7: msg}}, "m2", message_id="<m2@x>", quarantine_folder="Gone"), msg[0])
+
+    def test_stored_uid_only_with_the_same_uidvalidity(self):
+        folders = {"INBOX": {3: message("Win now", "<a@x>"), 4: message("Other", "<b@x>")}}
+        self.assertEqual(self.fetch(folders, "u1", uid="3", uidvalidity=1), folders["INBOX"][3][0])
+        self.assertIsNone(self.fetch(folders, "u2", account_id=A2, uid="3", uidvalidity=7))
+        self.assertIsNone(self.fetch(folders, "u3", uid="-3", uidvalidity=1))
+
+    def test_too_large(self):
+        with mock.patch.object(quarantine_web, "_FETCH_MAX", 10):
+            result = self.fetch({"INBOX": {1: message("Win now", "<big@x>")}}, "big", message_id="<big@x>")
+        self.assertIs(result, quarantine_web.TOO_LARGE)
+        self.assertEqual(self.client.fetches, [[1], [1]])  # Message-ID check, then RFC822.SIZE; no body
+
+    def test_header_search_never_picks_one_of_several(self):
+        inbox = {1: message("Win now", "<a@x>"), 2: message("Win now or never", "<b@x>"),
+                 3: message("Win now", "<c@x>", sender="eve@other.example")}
+        self.assertIsNone(self.fetch({"INBOX": inbox}, "h1", sender="bob@bad.example"))
+        del inbox[2]
+        self.assertEqual(self.fetch({"INBOX": inbox}, "h2", sender="bob@bad.example"), inbox[1][0])
+
+    def test_quarantine_folder_then_last_move_then_origin(self):
+        order = ["Junk", "Archive", "INBOX"]
+        copies = {name: message("Win now in " + name, "<p@x>") for name in order}
+        history = json.dumps([{"action": "move", "destination": "Archive"}])
+        for i, name in enumerate(order):
+            folders = {f: ({1: copies[f]} if j >= i else {}) for j, f in enumerate(order)}
+            self.assertEqual(self.fetch(folders, "p%d" % i, message_id="<p@x>", quarantine_folder="Junk",
+                                        history=history), copies[name][0], name)
+
+    def test_logout_on_every_path(self):
+        msg = message("Win now", "<l@x>")
+        self.fetch({"INBOX": {1: msg}}, "l1", message_id="<l@x>")
+        self.assertEqual(self.client.logouts, 1)
+        self.assertIsNone(self.fetch({"INBOX": {}}, "l2", message_id="<l@x>"))
+        self.assertEqual(self.client.logouts, 1)
+        with mock.patch.object(quarantine_web.imap, "fetch_message", side_effect=OSError("down")), \
+                self.assertRaises(OSError):
+            self.fetch({"INBOX": {1: msg}}, "l3", message_id="<l@x>")
+        self.assertEqual(self.client.logouts, 1)
+
+    def test_a_failing_search_does_not_stop_the_search(self):
+        msg = message("Win now", "<f@x>")
+        with self.assertLogs(quarantine_web.logger, "WARNING") as logs:
+            result = self.fetch({"Junk": {1: msg}, "INBOX": {2: msg}}, "f1", broken=("Junk",), message_id="<f@x>",
+                                quarantine_folder="Junk")
+        self.assertEqual(result, msg[0])
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("Win now", logs.output[0])
+
+    def test_no_sign_in_for_a_disabled_or_failed_account(self):
+        connect = self.patch(quarantine_web.imap, "connect")
+        add_email("d1", message_id="<d@x>")
+        add_email("d2", account_id=A2, message_id="<d@x>")
+        database.update_account_enabled(A1, False)
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            quarantine_web._fetch_raw(database.get_email("d1"))
+        self.assertIn("could not be fetched", self.page("/emails/d1/preview"))
+        self.patch(watchers, "status", return_value=[{"account_id": A2, "state": "auth_failed"}])
+        with self.assertRaisesRegex(ValueError, "sign-in"):
+            quarantine_web._fetch_raw(database.get_email("d2"))
+        connect.assert_not_called()
 
 
 class RescanTests(Base):

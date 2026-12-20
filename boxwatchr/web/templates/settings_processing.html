@@ -25,12 +25,23 @@
                     <div class="form-text">Number of days checked when you start a retro-scan. Set to 0 to disable the retro-scan action.</div>
                 </div>
                 <div class="col-12 col-md-4">
+                    <label class="form-label" for="llm_provider">LLM provider</label>
+                    <select id="llm_provider" name="llm_provider" class="form-select">
+                        {% for key, name in llm_providers %}
+                        <option value="{{ key }}"{% if key == llm_provider %} selected{% endif %}>{{ name }}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text">Codex and Claude Code use your own ChatGPT or Claude subscription. Sign in below.</div>
+                </div>
+                <div class="col-12 col-md-4">
                     <label class="form-label" for="llm_url">LLM HTTPS URL</label>
                     <input type="url" id="llm_url" name="llm_url" class="form-control" value="{{ llm_url }}" placeholder="https://ollama-tls:11443">
+                    <div class="form-text">Ollama only.</div>
                 </div>
                 <div class="col-12 col-md-4">
                     <label class="form-label" for="llm_model">LLM model</label>
                     <input type="text" id="llm_model" name="llm_model" class="form-control" value="{{ llm_model }}" placeholder="llama3.2:3b">
+                    <div class="form-text">Required for Ollama. Empty for Codex and Claude Code: the tool's default model.</div>
                 </div>
                 {% for key, label, saved in lookup_keys %}
                 <div class="col-12 col-md-6">
@@ -47,6 +58,39 @@
             </div>
         </div>
     </div>
-    <button type="submit" class="btn btn-primary">Save</button>
+    <button type="submit" class="btn btn-primary mb-4">Save</button>
 </form>
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="card-subtitle">LLM sign-in</h2>
+        <p class="small text-secondary">Codex and Claude Code are the official command-line tools, signed in to your own ChatGPT or Claude subscription. They keep the sign-in in their own folders under <code>/app/data</code>; boxwatchr never reads it. The usage limits of the subscription apply.</p>
+        <h3 class="h6">Codex (ChatGPT)</h3>
+        <p class="small mb-2">Status: <span id="codex-status">{{ codex_status }}</span></p>
+        {% if codex_status == "not installed" %}
+        <p class="small text-secondary">Build the image with <code>LLM_CLIS=codex</code> to use it.</p>
+        {% else %}
+        <div class="d-flex flex-wrap gap-2 mb-2">
+            <button type="button" id="codex-login-btn" class="btn btn-outline-primary btn-sm">Sign in with ChatGPT</button>
+            <form method="post" action="/settings/processing/codex-logout">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-secondary btn-sm">Sign out</button>
+            </form>
+        </div>
+        <p id="codex-login" class="small" hidden>Open <a id="codex-login-url" href="#" target="_blank" rel="noopener noreferrer"></a>, sign in and enter the code <code id="codex-login-code"></code>. The code is valid for 15 minutes; this page updates when the sign-in is done.</p>
+        {% endif %}
+        <h3 class="h6 mt-3">Claude Code (Claude)</h3>
+        <p class="small mb-2">Status: {{ claude_status }}</p>
+        {% if claude_status == "not installed" %}
+        <p class="small text-secondary">Build the image with <code>LLM_CLIS=claude</code> to use it.</p>
+        {% else %}
+        <p class="small mb-1">Sign in once from a terminal on the Docker host and follow the link it shows:</p>
+        <pre class="small mb-1"><code>{{ claude_login }}</code></pre>
+        <p class="small text-secondary">Or run <code>claude setup-token</code> on any computer and set the token as <code>CLAUDE_CODE_OAUTH_TOKEN</code> in the container environment.</p>
+        {% endif %}
+        <h3 class="h6 mt-3">Test</h3>
+        <button type="button" id="llm-test-btn" class="btn btn-outline-primary btn-sm">Test the saved provider</button>
+        <span id="llm-test-status" class="small ms-2"></span>
+    </div>
+</div>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scripts/llm.js') }}"></script>{% endblock %}

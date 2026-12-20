@@ -50,6 +50,15 @@
 <div class="explain"><i class="bi bi-lightbulb"></i><div>{{ explain }}</div></div>
 {% endif %}
 
+<div class="card mb-3">
+    <div class="card-header"><h3 class="card-title-sm">Message</h3><span class="small text-secondary">fetched live from the mailbox</span></div>
+    <div class="card-body p-0">
+        <iframe class="w-100 border-0 quarantine-preview" style="min-height: 60vh" sandbox="" referrerpolicy="no-referrer" loading="lazy" title="Message preview"
+                src="/emails/{{ email.id }}/preview"></iframe>
+    </div>
+    <div class="card-footer small text-secondary">Preview with scripts, forms and remote images removed. Links are not clickable; hover to see where they lead.</div>
+</div>
+
 <div class="row g-3">
     <div class="col-12{% if not embed %} col-xl-7{% endif %}">
         <div class="card mb-3">

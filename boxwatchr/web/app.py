@@ -42,9 +42,11 @@ KEY_MISSING_MESSAGE = (
     "so no new password can be saved. Restore the key file, or delete the accounts and add them again."
 )
 
+# No form-action: the OAuth2 sign-in forms post to routes that redirect to
+# the provider, and browsers apply form-action to that redirect too.
 _CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-    "script-src 'self'; frame-ancestors 'self'"
+    "script-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
 )
 
 def _csrf_token():

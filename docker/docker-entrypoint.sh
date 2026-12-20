@@ -175,7 +175,8 @@ fi
 # Everything below runs as root and changes owners and modes, so none of
 # these may point somewhere else.
 for path in /app/config/rspamd /app/config/rspamd/local.d /app/config/rspamd/maps \
-            /app/data/redis /app/data/rspamd-ui-password /app/data/.rspamd-install; do
+            /app/data/redis /app/data/rspamd-ui-password /app/data/.rspamd-install \
+            /app/data/codex /app/data/claude; do
     if [ -L "$path" ]; then
         echo "ERROR: $path is a symbolic link. Replace it with a real directory or file."
         exit 1
@@ -183,6 +184,12 @@ for path in /app/config/rspamd /app/config/rspamd/local.d /app/config/rspamd/map
 done
 
 mkdir -p /app/data/redis /app/config/rspamd/local.d /app/config/rspamd/maps
+# Sign-ins of the LLM command-line tools (build arg LLM_CLIS), owned by PUID below.
+for tool in codex claude; do
+    if command -v "$tool" > /dev/null; then
+        install -d -m 0700 "/app/data/$tool"
+    fi
+done
 
 rm -f /app/data/.preflight
 if ! touch /app/data/.preflight 2>/dev/null; then
