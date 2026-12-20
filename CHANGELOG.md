@@ -9,6 +9,8 @@ Versions up to 1.0.15 come from the upstream project, [nulcraft/boxwatchr](https
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-20
+
 ### Added
 
 - Every message's detail page and drawer show the message itself in the same sandboxed preview as the quarantine. It is fetched live from the mailbox and not stored.
